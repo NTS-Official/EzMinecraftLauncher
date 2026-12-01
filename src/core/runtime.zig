@@ -282,7 +282,16 @@ pub fn install(
         const dest = try std.fs.path.join(allocator, &.{ runtime_dir, relative });
         defer allocator.free(dest);
 
-        try http.downloadFile(allocator, entry.url, dest, entry.sha1, entry.size);
+        // A file of the expected size is assumed intact: that is what makes a
+        // second install (or a re-run after an interrupted one) cheap, and the
+        // launcher writes nothing else into runtimes/<component>.
+        const already_present = blk: {
+            const stat = std.fs.cwd().statFile(dest) catch break :blk false;
+            break :blk stat.size == entry.size;
+        };
+        if (!already_present) {
+            try http.downloadFile(allocator, entry.url, dest, entry.sha1, entry.size);
+        }
 
         done_bytes += entry.size;
         done_files += 1;

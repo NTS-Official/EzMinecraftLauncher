@@ -28,6 +28,7 @@ const Theme = theme_mod.Theme;
 
 pub const Page = enum {
     home,
+    versions,
     instances,
     settings,
     logs,
@@ -35,6 +36,7 @@ pub const Page = enum {
     fn title(self: Page) []const u8 {
         return switch (self) {
             .home => "主页",
+            .versions => "版本",
             .instances => "实例",
             .settings => "设置",
             .logs => "日志",
@@ -44,6 +46,7 @@ pub const Page = enum {
     fn subtitle(self: Page) []const u8 {
         return switch (self) {
             .home => "离线模式 · Minecraft 26.x",
+            .versions => "已安装的版本：校验、修复、开新实例",
             .instances => "管理已安装的版本与隔离目录",
             .settings => "外观、账户、Java 与日志",
             .logs => "启动过程与运行日志",
@@ -52,8 +55,9 @@ pub const Page = enum {
 
     fn icon(self: Page) []const u8 {
         return switch (self) {
-            // Segoe Fluent Icons: Home, Library, Settings, Page.
+            // Segoe Fluent Icons: Home, Library, Folder, Settings, Page.
             .home => "\u{E80F}",
+            .versions => "\u{E8B7}",
             .instances => "\u{E8F1}",
             .settings => "\u{E713}",
             .logs => "\u{E7C3}",
@@ -61,7 +65,7 @@ pub const Page = enum {
     }
 };
 
-const nav_pages = [_]Page{ .home, .instances, .settings, .logs };
+const nav_pages = [_]Page{ .home, .versions, .instances, .settings, .logs };
 
 /// Every interactive element of the current frame. Rebuilt by each paint.
 const Hit = union(enum) {
@@ -92,10 +96,16 @@ const Hit = union(enum) {
     instance_java_next,
     instance_check,
     instance_name,
+    instance_jvm,
+    jvm_args,
     log_clear,
     log_autoscroll,
     memory_dec,
     memory_inc,
+    version_row: usize,
+    version_verify,
+    version_launch,
+    version_new_instance,
 };
 
 const HitRect = struct {
@@ -110,6 +120,8 @@ const Focus = union(enum) {
     game_root,
     memory,
     instance_name,
+    instance_jvm,
+    jvm_args,
 };
 
 // ------------------------------------------------------------------ text field
@@ -244,6 +256,8 @@ pub const App = struct {
     game_root: TextField,
     memory: TextField,
     instance_name: TextField,
+    instance_jvm: TextField,
+    jvm_args: TextField,
 
     // data
     version_ids: std.ArrayListUnmanaged([]const u8) = .{},
@@ -251,6 +265,8 @@ pub const App = struct {
     instances: []mcl.instances.Instance = &.{},
     store: ?mcl.instances.Store = null,
     selected_instance: usize = 0,
+    /// Selected row on the 版本 page (an index into `version_ids`).
+    version_index: usize = 0,
     java_line: []const u8 = "",
     java_major: u32 = 0,
     /// Every Java runtime found on this machine, so the user can pick one.
@@ -478,6 +494,7 @@ fn reloadInstances(self: *App) void {
     if (self.selectedInstance()) |inst| {
         self.version.set(inst.version_id);
         self.instance_name.set(inst.name);
+        self.instance_jvm.set(inst.jvm_args);
         self.setConfigString(&self.config.selected_instance, inst.id);
     }
 }
@@ -503,6 +520,23 @@ fn renameSelectedInstance(self: *App) void {
         return;
     };
     self.logger.log(.info, "instances", "实例 {s} 改名为 {s}", .{ inst.id, inst.name });
+    self.invalidate();
+}
+
+/// 实例级 JVM 参数：空字符串表示沿用全局设置。
+fn saveSelectedJvmArgs(self: *App) void {
+    const store = if (self.store) |*s| s else return;
+    const inst = self.selectedInstance() orelse return;
+    const args = std.mem.trim(u8, self.instance_jvm.slice(), " \t");
+    if (std.mem.eql(u8, args, inst.jvm_args)) return;
+    const replacement = self.allocator.dupe(u8, args) catch return;
+    self.allocator.free(inst.jvm_args);
+    inst.jvm_args = replacement;
+    store.save(self.allocator, inst) catch |err| {
+        self.logger.log(.err, "instances", "保存 JVM 参数失败: {s}", .{@errorName(err)});
+        return;
+    };
+    self.logger.log(.info, "instances", "实例 {s} 的 JVM 参数：{s}", .{ inst.id, if (args.len == 0) "（沿用全局）" else args });
     self.invalidate();
 }
 
@@ -1034,6 +1068,7 @@ fn paintContent(self: *App, u: f32, size: Size) void {
 
     switch (self.page) {
         .home => self.paintHome(u, body),
+        .versions => self.paintVersions(u, body),
         .instances => self.paintInstances(u, body),
         .settings => self.paintSettings(u, body),
         .logs => self.paintLogs(u, body),
@@ -1192,6 +1227,166 @@ fn paintHome(self: *App, u: f32, body: Rect) void {
 }
 
 // ------------------------------------------------------------- instances page
+
+fn paintVersions(self: *App, u: f32, body: Rect) void {
+    const r = &self.renderer;
+    const p = &self.theme.palette;
+    const gap = 12 * u;
+    const list_w = @min(320 * u, body.w * 0.42);
+    const count = self.version_ids.items.len;
+
+    const list_card = Rect{ .x = body.x, .y = body.y, .w = list_w, .h = body.h };
+    widgets.card(r, &self.theme, list_card, u, false);
+    const list_inner = list_card.inset(12 * u);
+    self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w, .h = 22 * u }, "已安装版本", u);
+
+    const rows_area = Rect{
+        .x = list_inner.x,
+        .y = list_inner.y + 32 * u,
+        .w = list_inner.w,
+        .h = list_inner.h - 32 * u,
+    };
+    const row_h = 44 * u;
+    const visible = @max(@as(usize, @intFromFloat(@floor(rows_area.h / row_h))), 1);
+
+    if (count == 0) {
+        widgets.label(
+            r,
+            &self.theme,
+            rows_area,
+            "在游戏目录下没有找到 26.x 版本",
+            tokens.typography.body,
+            theme_mod.color(p.text_tertiary),
+            u,
+            .left,
+        );
+    } else {
+        if (self.version_index >= count) self.version_index = count - 1;
+        var index: usize = 0;
+        while (index < count and index < visible) : (index += 1) {
+            const id = self.version_ids.items[index];
+            const rect = Rect{
+                .x = rows_area.x,
+                .y = rows_area.y + @as(f32, @floatFromInt(index)) * row_h,
+                .w = rows_area.w,
+                .h = row_h - 4 * u,
+            };
+            widgets.listRow(r, &self.theme, rect, .{
+                .selected = index == self.version_index,
+                .hovered = sameHit(self.hot, .{ .version_row = index }),
+            }, u);
+            widgets.label(
+                r,
+                &self.theme,
+                .{ .x = rect.x + 12 * u, .y = rect.y + 12 * u, .w = rect.w - 24 * u, .h = 20 * u },
+                id,
+                tokens.typography.body_strong,
+                theme_mod.color(if (index == self.version_index) p.text_primary else p.text_secondary),
+                u,
+                .left,
+            );
+            self.pushHit(rect, .{ .version_row = index });
+        }
+        widgets.scrollbar(r, &self.theme, rows_area, 0, visible, count, u);
+    }
+
+    // ---- detail
+    const detail = Rect{
+        .x = list_card.right() + gap,
+        .y = body.y,
+        .w = body.w - list_w - gap,
+        .h = body.h,
+    };
+    widgets.card(r, &self.theme, detail, u, false);
+    const inner = detail.inset(20 * u);
+
+    if (count == 0) {
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 32 * u },
+            "（没有版本）",
+            tokens.typography.subtitle,
+            theme_mod.color(p.text_primary),
+            u,
+            .left,
+        );
+        return;
+    }
+
+    const id = self.version_ids.items[self.version_index];
+    widgets.label(
+        r,
+        &self.theme,
+        .{ .x = inner.x, .y = inner.y - 4 * u, .w = inner.w, .h = 32 * u },
+        id,
+        tokens.typography.subtitle,
+        theme_mod.color(p.text_primary),
+        u,
+        .left,
+    );
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var jar_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const json_path = std.fmt.bufPrint(&path_buf, "{s}\\{s}\\{s}.json", .{ self.dirs.versions, id, id }) catch "";
+    const jar_path = std.fmt.bufPrint(&jar_buf, "{s}\\{s}\\{s}.jar", .{ self.dirs.versions, id, id }) catch "";
+
+    var size_buf: [64]u8 = undefined;
+    const jar_size: []const u8 = if (std.fs.cwd().statFile(jar_path)) |stat| blk: {
+        break :blk std.fmt.bufPrint(&size_buf, "{d:.1} MiB", .{@as(f64, @floatFromInt(stat.size)) / (1024.0 * 1024.0)}) catch "—";
+    } else |_| "未下载";
+
+    const rows = [_]struct { label: []const u8, value: []const u8 }{
+        .{ .label = "目录", .value = json_path },
+        .{ .label = "客户端 jar", .value = jar_size },
+        .{ .label = "Java", .value = self.java_line },
+    };
+    var y = inner.y + 40 * u;
+    for (rows) |row| {
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = inner.x, .y = y, .w = 82 * u, .h = 20 * u },
+            row.label,
+            tokens.typography.caption,
+            theme_mod.color(p.text_tertiary),
+            u,
+            .left,
+        );
+        self.labelElided(
+            r,
+            .{ .x = inner.x + 88 * u, .y = y, .w = inner.w - 88 * u, .h = 20 * u },
+            row.value,
+            tokens.typography.caption,
+            theme_mod.color(p.text_secondary),
+            u,
+        );
+        y += 28 * u;
+    }
+
+    const busy = self.running and !self.progress.finished;
+    const button_y = inner.bottom() - 36 * u;
+    const launch_rect = Rect{ .x = inner.x, .y = button_y, .w = 104 * u, .h = 36 * u };
+    widgets.button(r, &self.theme, launch_rect, "启动游戏", .accent, .{
+        .hovered = sameHit(self.hot, .version_launch),
+        .disabled = busy,
+    }, u);
+    self.pushHit(launch_rect, .version_launch);
+
+    const verify_rect = Rect{ .x = launch_rect.right() + 10 * u, .y = button_y, .w = 110 * u, .h = 36 * u };
+    widgets.button(r, &self.theme, verify_rect, "校验并修复", .standard, .{
+        .hovered = sameHit(self.hot, .version_verify),
+        .disabled = busy,
+    }, u);
+    self.pushHit(verify_rect, .version_verify);
+
+    const new_rect = Rect{ .x = verify_rect.right() + 10 * u, .y = button_y, .w = 110 * u, .h = 36 * u };
+    widgets.button(r, &self.theme, new_rect, "新建实例", .standard, .{
+        .hovered = sameHit(self.hot, .version_new_instance),
+        .disabled = busy,
+    }, u);
+    self.pushHit(new_rect, .version_new_instance);
+}
 
 fn paintInstances(self: *App, u: f32, body: Rect) void {
     const r = &self.renderer;
@@ -1423,6 +1618,19 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
         }, u);
         self.pushHit(toggle, .instance_check);
     }
+    row_y += 28 * u;
+
+    // JVM 参数 — per-instance extra arguments; empty means "use the global set".
+    self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = 28 * u }, "JVM 参数", u);
+    if (inst != null) {
+        const jvm_rect = Rect{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = 28 * u };
+        const jvm_focused = self.focus == .instance_jvm;
+        widgets.textBox(r, &self.theme, jvm_rect, self.instance_jvm.slice(), "沿用全局（例如 -XX:+UseG1GC）", if (jvm_focused) self.instance_jvm.caret else null, .{
+            .focused = jvm_focused,
+            .hovered = sameHit(self.hot, .instance_jvm),
+        }, u);
+        self.pushHit(jvm_rect, .instance_jvm);
+    }
 
     const button_h = tokens.sizes.control_height * u;
     const launch_rect = Rect{ .x = inner.x, .y = inner.bottom() - button_h, .w = 120 * u, .h = button_h };
@@ -1517,7 +1725,7 @@ fn paintSettings(self: *App, u: f32, body: Rect) void {
     self.pushHit(user_rect, .username);
 
     // ---- game
-    const game = Rect{ .x = body.x, .y = account.bottom() + gap, .w = left_w, .h = 200 * u };
+    const game = Rect{ .x = body.x, .y = account.bottom() + gap, .w = left_w, .h = 236 * u };
     widgets.card(r, &self.theme, game, u, false);
     const game_inner = game.inset(20 * u);
     self.cardTitle(r, .{ .x = game_inner.x, .y = game_inner.y, .w = game_inner.w, .h = 22 * u }, "游戏", u);
@@ -1545,6 +1753,14 @@ fn paintSettings(self: *App, u: f32, body: Rect) void {
     const inc_rect = Rect{ .x = dec_rect.right() + 8 * u, .y = mem_rect.y, .w = 32 * u, .h = 32 * u };
     widgets.button(r, &self.theme, inc_rect, "+", .standard, .{ .hovered = sameHit(self.hot, .memory_inc) }, u);
     self.pushHit(inc_rect, .memory_inc);
+
+    const jvm_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 158 * u, .w = game_inner.w - 76 * u, .h = 32 * u };
+    self.formLabel(r, .{ .x = game_inner.x, .y = jvm_rect.y, .w = 76 * u, .h = 32 * u }, "全局 JVM", u);
+    widgets.textBox(r, &self.theme, jvm_rect, self.jvm_args.slice(), "例如 -XX:+UseG1GC", if (self.focus == .jvm_args and self.caret_on) self.jvm_args.caret else null, .{
+        .focused = self.focus == .jvm_args,
+        .hovered = sameHit(self.hot, .jvm_args),
+    }, u);
+    self.pushHit(jvm_rect, .jvm_args);
 
     const check_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 118 * u, .w = 260 * u, .h = 28 * u };
     widgets.toggleSwitch(r, &self.theme, check_rect, self.config.check_assets, .{
@@ -2020,6 +2236,16 @@ fn activate(self: *App, hit: Hit) void {
             self.instance_name.caret = self.instance_name.len;
             self.invalidate();
         },
+        .instance_jvm => {
+            self.focus = .instance_jvm;
+            self.instance_jvm.caret = self.instance_jvm.len;
+            self.invalidate();
+        },
+        .jvm_args => {
+            self.focus = .jvm_args;
+            self.jvm_args.caret = self.jvm_args.len;
+            self.invalidate();
+        },
         .theme => |request| {
             self.theme.setRequest(request);
             system.setDarkTitleBar(self.hwnd, self.theme.isDark());
@@ -2057,12 +2283,40 @@ fn activate(self: *App, hit: Hit) void {
             self.saveConfig();
             self.invalidate();
         },
+        .version_row => |index| {
+            if (index < self.version_ids.items.len) {
+                self.version_index = index;
+                self.version.set(self.version_ids.items[index]);
+                self.invalidate();
+            }
+        },
+        .version_launch => {
+            if (self.version_index < self.version_ids.items.len) {
+                self.version.set(self.version_ids.items[self.version_index]);
+                self.startLaunchMode(.play);
+            }
+        },
+        .version_verify => {
+            if (self.version_index < self.version_ids.items.len) {
+                self.version.set(self.version_ids.items[self.version_index]);
+                self.startLaunchMode(.verify);
+            }
+        },
+        .version_new_instance => {
+            if (self.version_index < self.version_ids.items.len) {
+                self.version.set(self.version_ids.items[self.version_index]);
+                self.createInstance();
+                self.page = .instances;
+                self.invalidate();
+            }
+        },
         .instance => |index| {
             if (index < self.instances.len) {
                 self.selected_instance = index;
                 const inst = &self.instances[index];
                 self.version.set(inst.version_id);
                 self.instance_name.set(inst.name);
+                self.instance_jvm.set(inst.jvm_args);
                 self.setConfigString(&self.config.selected_instance, inst.id);
                 self.saveConfig();
                 self.invalidate();
@@ -2138,6 +2392,11 @@ fn commitField(self: *App, focus: Focus) void {
             self.saveConfig();
         },
         .instance_name => self.renameSelectedInstance(),
+        .instance_jvm => self.saveSelectedJvmArgs(),
+        .jvm_args => {
+            self.setConfigString(&self.config.jvm_args, self.jvm_args.slice());
+            self.saveConfig();
+        },
         .none => {},
     }
 }
@@ -2149,6 +2408,8 @@ fn focusedField(self: *App) ?*TextField {
         .game_root => &self.game_root,
         .memory => &self.memory,
         .instance_name => &self.instance_name,
+        .instance_jvm => &self.instance_jvm,
+        .jvm_args => &self.jvm_args,
         .none => null,
     };
 }
@@ -2160,7 +2421,9 @@ fn cycleFocus(self: *App) void {
         .version => .game_root,
         .game_root => .memory,
         .memory => .instance_name,
-        .instance_name => .none,
+        .instance_name => .instance_jvm,
+        .instance_jvm => .jvm_args,
+        .jvm_args => .none,
     };
     if (self.focusedField()) |field| field.caret = field.len;
     self.invalidate();
@@ -2291,6 +2554,8 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
         .game_root = TextField.init(dirs.root),
         .memory = TextField.init("2048"),
         .instance_name = TextField.init(""),
+        .instance_jvm = TextField.init(""),
+        .jvm_args = TextField.init(loaded.jvm_args),
     };
     try self.resetMemoryField();
 

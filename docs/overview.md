@@ -23,6 +23,8 @@ zig build test            # 核心 54 个 + UI 20 个单元测试，无需窗口
 | --- | --- |
 | `--list-versions` | 列出 `versions\` 下的 26.x 版本 |
 | `--print-command <版本> [用户名]` | 只解析并打印最终 java 命令行，不启动 |
+| `--verify <版本> [用户名]` | 校验并修复版本文件（缺失的库、客户端 jar、资源对象），不启动 |
+| `--install-java <版本\|组件>` | 下载对应版本要求的 Mojang Java 运行时 |
 | `--no-assets` | 跳过资源文件校验/下载 |
 | `--root <目录>` | 指定游戏目录（默认 `%APPDATA%\.minecraft`） |
 | `<版本> [用户名]` | 图形界面启动时预填版本与用户名 |
@@ -62,8 +64,8 @@ src/
     tokens.zig        WinUI 3 设计令牌：颜色、字体、字号、圆角、间距、动效
     theme.zig         运行时主题（跟随系统 / 浅色 / 深色 + 系统强调色）
     widgets.zig       控件视觉：按钮、文本框、导航项、开关、进度条、卡片、滚动条、省略号
-    shell.zig         NavigationView 外壳与四个页面（主页 / 实例 / 设置 / 日志）
-text_field.zig  单行文本编辑缓冲区（UTF-8 边界、代理对、容量钳制），纯 std 可直接单测
+    shell.zig         NavigationView 外壳与五个页面（主页 / 版本 / 实例 / 设置 / 日志）
+    text_field.zig   单行文本编辑缓冲区（UTF-8 边界、代理对、容量钳制），纯 std 可直接单测
 ```
 
 依赖方向是单向的：`app → ui → platform`，`ui → core`，`platform → core`，`core` 不依赖任何上层。
@@ -71,6 +73,16 @@ text_field.zig  单行文本编辑缓冲区（UTF-8 边界、代理对、容量�
 自绘而不是用 capy 控件的原因：capy 0.4.1 的 win32 绘制上下文是空实现（`rectangle()` / `text()`
 直接丢弃参数），Dropdown / CheckBox 在 vendored zigwin32 下无法编译；同时手绘才能做出 WinUI 的
 圆角、强调色描边、焦点环与 Fluent 图标。
+
+## 页面
+
+| 页面 | 作用 |
+| --- | --- |
+| 主页 | 选实例、填用户名、启动 / 取消，显示阶段、进度与环境摘要 |
+| 版本 | 列出 `versions\` 下的 26.x；选中后可直接启动、校验并修复、或用它开一个新实例 |
+| 实例 | 左侧实例列表，右侧编辑名称、内存、Java、资源校验，启动 / 校验 / 设为默认 / 删除 |
+| 设置 | 外观（主题 + 强调色）、账户、游戏（目录 / 内存 / 资源校验）、Java 运行时、日志与诊断 |
+| 日志 | 启动过程与运行日志，可清空、自动滚动 |
 
 ## Java 运行时
 
