@@ -26,6 +26,20 @@ pub const capy_allocator = std.heap.smp_allocator;
 /// "'_T' requires that UNICODE be set to true or false in the root module".
 pub const UNICODE = true;
 
+/// DPI awareness is declared in `src/platform/win/app.manifest`
+/// (`PerMonitorV2, PerMonitor`), which is the right place: it takes effect before
+/// the first window exists, so nothing is ever painted at the wrong scale.
+///
+/// capy's win32 backend then calls `SetProcessDpiAwarenessContext()` again
+/// (`backends/win32/backend.zig:82`). An awareness context can only be set once
+/// per process, so that second call returns 0 with ERROR_ACCESS_DENIED and capy
+/// logs `debug(win32): could not set dpi awareness mode; windows might look
+/// blurry on high-dpi screens` — a harmless duplicate, not a real failure.
+/// We keep the manifest (no blurry first frame) and stop the misleading line by
+/// pinning the log level to `info`: third-party debug chatter is not our
+/// diagnostics, our own `logging` module is.
+pub const std_options: std.Options = .{ .log_level = .info };
+
 const default_username = "Player";
 
 const Options = struct {
