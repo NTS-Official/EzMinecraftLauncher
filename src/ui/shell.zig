@@ -165,7 +165,10 @@ const LogRing = struct {
 };
 
 fn onLogRecord(ctx: *anyopaque, record: logging.Record) void {
-    const ring: *LogRing = @ptrCast(@alignCast(ctx));
+    // The ring only exists once the 日志 page has been opened; until then the
+    // file is the record and the ring would be pure overhead.
+    const app: *App = @ptrCast(@alignCast(ctx));
+    const ring = app.log_ring orelse return;
 
     var stamp_buf: [32]u8 = undefined;
     const stamp = logging.formatTimestamp(&stamp_buf, record.timestamp_ms);
@@ -278,7 +281,16 @@ pub const App = struct {
     java_worker: ?std.Thread = null,
 
     // logging
-    log_ring: LogRing = .{},
+    /// Allocated on the first visit to the 日志 page: the ring is 100 KiB of
+    /// line buffers that an idle launcher never needs, and the same lines are
+    /// already on disk.
+    log_ring: ?*LogRing = null,
+    runtimes_loaded: bool = false,
+    instances_loaded: bool = false,
+    java_req_id: [64]u8 = undefined,
+    java_req_id_len: usize = 0,
+    java_req_major: ?u32 = null,
+    java_req_loaded: bool = false,
     log_scroll: usize = 0,
     log_autoscroll: bool = true,
     log_level: u8 = 1,
@@ -372,6 +384,7 @@ fn shutdown(self: *App) void {
     for (self.version_ids.items) |id| self.allocator.free(id);
     self.version_ids.deinit(self.allocator);
     self.hits.deinit(self.allocator);
+    if (self.log_ring) |ring| self.allocator.destroy(ring);
     self.progress.deinit(self.allocator);
     self.dirs.deinit();
     self.config.deinit(self.allocator);
@@ -398,8 +411,12 @@ fn saveConfig(self: *App) void {
     self.setConfigString(&self.config.game_root, self.dirs.root);
     self.config.memory_mb = self.memory.toInt() orelse self.config.memory_mb;
     self.config.log_level = @enumFromInt(@min(self.log_level, 3));
-    if (self.selectedInstance()) |inst| {
-        self.setConfigString(&self.config.selected_instance, inst.id);
+    // Only trust the list once it has been loaded; otherwise this would write
+    // an empty selection over the stored one.
+    if (self.instances_loaded) {
+        if (self.selectedInstance()) |inst| {
+            self.setConfigString(&self.config.selected_instance, inst.id);
+        }
     }
     config_mod.save(self.allocator, self.config, self.config_path) catch |err| {
         self.logger.log(.warn, "config", "保存配置失败: {s}", .{@errorName(err)});
@@ -414,10 +431,29 @@ fn resetMemoryField(self: *App) !void {
 
 /// Major version the currently typed version id asks for, if the JSON can be
 /// parsed. Used to pick the right runtime instead of "whatever comes first".
+/// `javaVersion.majorVersion` of the version in the version field. Parsing the
+/// version JSON is a ~200 KiB read plus a full parse, and paint paths ask for
+/// this several times per frame, so the answer is cached until the field
+/// changes.
 fn requiredJavaMajor(self: *App) ?u32 {
     const id = self.version.slice();
     if (id.len == 0) return null;
 
+    if (self.java_req_loaded and id.len == self.java_req_id_len and
+        std.mem.eql(u8, self.java_req_id[0..id.len], id))
+    {
+        return self.java_req_major;
+    }
+
+    const major = self.readRequiredJavaMajor(id);
+    self.java_req_loaded = true;
+    self.java_req_id_len = @min(id.len, self.java_req_id.len);
+    @memcpy(self.java_req_id[0..self.java_req_id_len], id[0..self.java_req_id_len]);
+    self.java_req_major = major;
+    return major;
+}
+
+fn readRequiredJavaMajor(self: *App, id: []const u8) ?u32 {
     var arena_state = std.heap.ArenaAllocator.init(self.allocator);
     defer arena_state.deinit();
 
@@ -543,6 +579,7 @@ fn saveSelectedJvmArgs(self: *App) void {
 
 /// Creates an instance for the version currently typed on 主页.
 fn createInstance(self: *App) void {
+    self.ensureInstances();
     const store = if (self.store) |*s| s else return;
     const version_id = self.version.slice();
     if (version_id.len == 0) {
@@ -562,6 +599,68 @@ fn createInstance(self: *App) void {
     self.reloadInstances();
     self.saveConfig();
     self.invalidate();
+}
+
+// ---- lazily loaded page state -------------------------------------------
+//
+// Only the home page is built up front: every other page pulls its data the
+// first time it is opened, so an idle window holds just the config, the
+// version list and one Java probe.
+
+/// The 日志 page owns a 400-line ring (100 KiB of line buffers). A launcher
+/// that never shows that page should not pay for it, so the ring is created on
+/// first paint and seeded from the log file — opening the page late still shows
+/// the startup lines instead of an empty box.
+fn ensureLogRing(self: *App) void {
+    if (self.log_ring != null) return;
+    const ring = self.allocator.create(LogRing) catch return;
+    ring.* = .{};
+    self.log_ring = ring;
+    self.seedLogRingFromFile(ring);
+}
+
+fn seedLogRingFromFile(self: *App, ring: *LogRing) void {
+    const path = std.fs.path.join(self.allocator, &.{ self.launcher_dir, "launcher.log" }) catch return;
+    defer self.allocator.free(path);
+
+    const file = std.fs.cwd().openFile(path, .{}) catch return;
+    defer file.close();
+    const size = file.getEndPos() catch return;
+    const max_tail: u64 = 64 * 1024;
+    const start = if (size > max_tail) size - max_tail else 0;
+    file.seekTo(start) catch return;
+    const data = file.readToEndAlloc(self.allocator, max_tail) catch return;
+    defer self.allocator.free(data);
+
+    var first = start != 0;
+    var iterator = std.mem.splitScalar(u8, data, '\n');
+    while (iterator.next()) |raw| {
+        const line = std.mem.trimRight(u8, raw, "\r");
+        if (first) {
+            first = false;
+            continue;
+        }
+        if (line.len == 0) continue;
+        ring.push(line);
+    }
+}
+
+fn logCount(self: *App) usize {
+    const ring = self.log_ring orelse return 0;
+    return ring.count;
+}
+
+fn logLine(self: *App, index: usize) []const u8 {
+    const ring = self.log_ring orelse return "";
+    return ring.get(index);
+}
+
+/// Instance metadata is one JSON file per instance; load it when a page or a
+/// launch actually needs it.
+fn ensureInstances(self: *App) void {
+    if (self.instances_loaded) return;
+    self.instances_loaded = true;
+    self.reloadInstances();
 }
 
 fn saveSelectedInstance(self: *App) void {
@@ -623,6 +722,7 @@ fn instanceToggleCheck(self: *App) void {
 }
 
 fn deleteSelectedInstance(self: *App) void {
+    self.ensureInstances();
     const store = if (self.store) |*s| s else return;
     const inst = self.selectedInstance() orelse return;
     const id_copy = self.allocator.dupe(u8, inst.id) catch return;
@@ -644,6 +744,7 @@ fn deleteSelectedInstance(self: *App) void {
 /// This is the cheap way to try a mod configuration: the original keeps running
 /// untouched, the copy carries the same saves and the same JVM overrides.
 fn duplicateSelectedInstance(self: *App) void {
+    self.ensureInstances();
     const store = if (self.store) |*s| s else return;
     const inst = self.selectedInstance() orelse return;
 
@@ -725,7 +826,30 @@ fn applyRuntime(self: *App, runtime: java_mod.Runtime) void {
     self.logger.log(.info, "java", "使用 Java {d}: {s}", .{ runtime.major, runtime.path });
 }
 
+/// Startup path: one probe of the best candidate. Enumerating every runtime
+/// spawns a `java -version` per JDK on the machine, which is only worth doing
+/// when the user actually looks at the settings page.
+fn detectJava(self: *App) !void {
+    if (self.java_line.len > 0) self.allocator.free(self.java_line);
+    var java = java_mod.find(self.allocator, self.requiredJavaMajor()) catch |err| {
+        self.java_line = try std.fmt.allocPrint(self.allocator, "未找到可用的 Java（{s}）", .{@errorName(err)});
+        self.java_major = 0;
+        return;
+    };
+    defer java.deinit(self.allocator);
+    self.applyRuntime(.{ .path = java.path, .major = java.major });
+}
+
+/// The settings page needs the whole list, so it is built on first entry.
+fn ensureRuntimes(self: *App) void {
+    if (self.runtimes_loaded) return;
+    self.runtimes_loaded = true;
+    self.reloadRuntimes();
+    if (self.runtimes.len > 0) self.applyRuntime(self.runtimes[self.runtime_index]);
+}
+
 fn refreshJava(self: *App) !void {
+    self.runtimes_loaded = true;
     self.reloadRuntimes();
     if (self.runtimes.len > 0) {
         self.applyRuntime(self.runtimes[self.runtime_index]);
@@ -1910,6 +2034,7 @@ fn paintSettings(self: *App, u: f32, body: Rect) void {
 // ------------------------------------------------------------------- logs page
 
 fn paintLogs(self: *App, u: f32, body: Rect) void {
+    self.ensureLogRing();
     const r = &self.renderer;
     const p = &self.theme.palette;
 
@@ -1939,7 +2064,7 @@ fn paintLogs(self: *App, u: f32, body: Rect) void {
     self.pushHit(.{ .x = auto_rect.x + 50 * u, .y = auto_rect.y, .w = 120 * u, .h = bar_h }, .log_autoscroll);
 
     var count_buf: [64]u8 = undefined;
-    const count_text = std.fmt.bufPrint(&count_buf, "{d} 行 · 滚轮查看", .{self.log_ring.count}) catch "";
+    const count_text = std.fmt.bufPrint(&count_buf, "{d} 行 · 滚轮查看", .{self.logCount()}) catch "";
     widgets.label(
         r,
         &self.theme,
@@ -1962,7 +2087,7 @@ fn paintLogs(self: *App, u: f32, body: Rect) void {
 
     const line_h = 18 * u;
     const visible = @max(@as(usize, @intFromFloat(@floor((log_rect.h - 16 * u) / line_h))), 1);
-    const total = self.log_ring.count;
+    const total = self.logCount();
     const max_scroll = if (total > visible) total - visible else 0;
     if (self.log_scroll > max_scroll) self.log_scroll = max_scroll;
     const first = if (total > visible) total - visible - self.log_scroll else 0;
@@ -1974,7 +2099,7 @@ fn paintLogs(self: *App, u: f32, body: Rect) void {
     while (row < visible) : (row += 1) {
         const index = first + row;
         if (index >= total) break;
-        const line = self.log_ring.get(index);
+        const line = self.logLine(index);
 
         var color_value = p.text_secondary;
         if (std.mem.indexOf(u8, line, "ERROR") != null) color_value = p.critical;
@@ -2032,6 +2157,7 @@ const LaunchMode = enum { play, verify };
 
 fn startLaunchMode(self: *App, mode: LaunchMode) void {
     if (self.running) return;
+    self.ensureInstances();
 
     const username = self.username.slice();
     self.detail_len = 0;
@@ -2241,6 +2367,12 @@ fn activate(self: *App, hit: Hit) void {
         .nav => |page| {
             self.page = page;
             self.focus = .none;
+            switch (page) {
+                .settings => self.ensureRuntimes(),
+                .instances => self.ensureInstances(),
+                .logs => self.ensureLogRing(),
+                else => {},
+            }
             self.invalidate();
         },
         .launch, .instance_launch => self.startLaunch(),
@@ -2374,10 +2506,12 @@ fn activate(self: *App, hit: Hit) void {
         .instance_java_next => self.instanceJavaStep(1),
         .instance_check => self.instanceToggleCheck(),
         .log_clear => {
-            self.log_ring.mutex.lock();
-            self.log_ring.head = 0;
-            self.log_ring.count = 0;
-            self.log_ring.mutex.unlock();
+            if (self.log_ring) |ring| {
+                ring.mutex.lock();
+                ring.head = 0;
+                ring.count = 0;
+                ring.mutex.unlock();
+            }
             self.invalidate();
         },
         .log_autoscroll => {
@@ -2541,7 +2675,7 @@ fn onMouseWheel(self: *App, delta: i16) void {
     if (self.page != .logs) return;
     const lines: usize = 3;
     if (delta > 0) {
-        self.log_scroll = @min(self.log_scroll + lines, self.log_ring.count);
+        self.log_scroll = @min(self.log_scroll + lines, self.logCount());
         self.log_autoscroll = false;
     } else {
         self.log_scroll = if (self.log_scroll > lines) self.log_scroll - lines else 0;
@@ -2596,7 +2730,7 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
     try self.resetMemoryField();
 
     logging.global = &self.logger;
-    try self.logger.addListener(.{ .ctx = &self.log_ring, .on_record = onLogRecord });
+    try self.logger.addListener(.{ .ctx = self, .on_record = onLogRecord });
 
     // Installed versions (26.x only: this launcher deliberately scopes itself).
     if (dirs.listVersions(allocator, "26.")) |ids| {
@@ -2615,9 +2749,7 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
     } else |err| {
         self.logger.log(.warn, "instances", "初始化实例目录失败: {s}", .{@errorName(err)});
     }
-    self.reloadInstances();
-
-    try self.refreshJava();
+    try self.detectJava();
 
     try capy.init();
     var window = try capy.Window.init();
