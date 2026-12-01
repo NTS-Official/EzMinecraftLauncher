@@ -51,6 +51,19 @@ pub fn fetch(allocator: std.mem.Allocator, url: []const u8, max_bytes: usize) !R
 /// Downloads `url` into `dest_path`, verifying size and SHA-1 when the caller
 /// knows them. The file is written to `<dest_path>.part` first so an aborted
 /// download never leaves a half-written jar/runtime file behind.
+/// SHA-1 of `bytes` as 40 lowercase hex characters.
+///
+/// The digest must be hex-encoded before it can be compared with a manifest
+/// entry: comparing the 20 raw bytes against a 40-character string never
+/// matches, which is exactly how the first runtime install failed.
+pub fn sha1Hex(bytes: []const u8) [40]u8 {
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(bytes, &digest, .{});
+    var hex: [40]u8 = undefined;
+    _ = std.fmt.bufPrint(&hex, "{s}", .{std.fmt.fmtSliceHexLower(&digest)}) catch unreachable;
+    return hex;
+}
+
 pub fn downloadFile(
     allocator: std.mem.Allocator,
     url: []const u8,
@@ -65,10 +78,7 @@ pub fn downloadFile(
         if (response.body.len != size) return Error.SizeMismatch;
     }
     if (expected_sha1) |sha1| {
-        var digest: [20]u8 = undefined;
-        std.crypto.hash.Sha1.hash(response.body, &digest, .{});
-        var hex: [40]u8 = undefined;
-        _ = std.fmt.bufPrint(&hex, "{s}", .{std.fmt.fmtSliceHexLower(&digest)}) catch unreachable;
+        const hex = sha1Hex(response.body);
         if (!std.ascii.eqlIgnoreCase(&hex, sha1)) return Error.Sha1Mismatch;
     }
 
@@ -94,12 +104,12 @@ pub fn downloadFile(
 
 test "sha1 comparison accepts upper and lower case" {
     // The digest of "abc" is a9993e364706816aba3e25717850c26c9cd0d89d.
-    const digest_hex = "a9993e364706816aba3e25717850c26c9cd0d89d";
-    var digest: [20]u8 = undefined;
-    std.crypto.hash.Sha1.hash("abc", &digest, .{});
+    const hex = sha1Hex("abc");
 
-    var hex: [40]u8 = undefined;
-    _ = std.fmt.bufPrint(&hex, "{s}", .{std.fmt.fmtSliceHexLower(&digest)}) catch unreachable;
-    try std.testing.expectEqualStrings(digest_hex, &hex);
+    try std.testing.expectEqualStrings("a9993e364706816aba3e25717850c26c9cd0d89d", &hex);
     try std.testing.expect(std.ascii.eqlIgnoreCase(&hex, "A9993E364706816ABA3E25717850C26C9CD0D89D"));
+}
+
+test "sha1 of the empty payload is the well-known digest" {
+    try std.testing.expectEqualStrings("da39a3ee5e6b4b0d3255bfef95601890afd80709", &sha1Hex(""));
 }
