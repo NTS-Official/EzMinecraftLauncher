@@ -90,6 +90,7 @@ const Hit = union(enum) {
     instance_java_prev,
     instance_java_next,
     instance_check,
+    instance_name,
     log_clear,
     log_autoscroll,
     memory_dec,
@@ -107,57 +108,12 @@ const Focus = union(enum) {
     version,
     game_root,
     memory,
+    instance_name,
 };
 
 // ------------------------------------------------------------------ text field
 
-const TextField = struct {
-    buf: [256]u8 = undefined,
-    len: usize = 0,
-    caret: usize = 0,
-
-    fn init(text: []const u8) TextField {
-        var field = TextField{};
-        field.set(text);
-        return field;
-    }
-
-    fn slice(self: *const TextField) []const u8 {
-        return self.buf[0..self.len];
-    }
-
-    fn set(self: *TextField, text: []const u8) void {
-        const n = @min(text.len, self.buf.len);
-        @memcpy(self.buf[0..n], text[0..n]);
-        self.len = n;
-        self.caret = n;
-    }
-
-    fn insert(self: *TextField, ch: u8) void {
-        if (self.len == self.buf.len) return;
-        std.mem.copyBackwards(u8, self.buf[self.caret + 1 .. self.len + 1], self.buf[self.caret..self.len]);
-        self.buf[self.caret] = ch;
-        self.len += 1;
-        self.caret += 1;
-    }
-
-    fn backspace(self: *TextField) void {
-        if (self.caret == 0) return;
-        std.mem.copyForwards(u8, self.buf[self.caret - 1 .. self.len - 1], self.buf[self.caret..self.len]);
-        self.caret -= 1;
-        self.len -= 1;
-    }
-
-    fn deleteForward(self: *TextField) void {
-        if (self.caret >= self.len) return;
-        std.mem.copyForwards(u8, self.buf[self.caret .. self.len - 1], self.buf[self.caret + 1 .. self.len]);
-        self.len -= 1;
-    }
-
-    fn toInt(self: *const TextField) ?u32 {
-        return std.fmt.parseInt(u32, self.slice(), 10) catch null;
-    }
-};
+const TextField = @import("text_field.zig").TextField;
 
 // --------------------------------------------------------------------- log ring
 
@@ -240,12 +196,15 @@ pub const App = struct {
     focus: Focus = .none,
     caret_on: bool = true,
     caret_at_ms: i64 = 0,
+    /// High half of a surrogate pair seen in WM_CHAR, waiting for its low half.
+    pending_high_surrogate: ?u16 = null,
 
     // fields
     username: TextField,
     version: TextField,
     game_root: TextField,
     memory: TextField,
+    instance_name: TextField,
 
     // data
     version_ids: std.ArrayListUnmanaged([]const u8) = .{},
@@ -476,8 +435,33 @@ fn reloadInstances(self: *App) void {
     }
     if (self.selectedInstance()) |inst| {
         self.version.set(inst.version_id);
+        self.instance_name.set(inst.name);
         self.setConfigString(&self.config.selected_instance, inst.id);
     }
+}
+
+/// Renames the selected instance to whatever its name field now holds.
+fn renameSelectedInstance(self: *App) void {
+    const store = if (self.store) |*s| s else return;
+    const inst = self.selectedInstance() orelse return;
+    const name = std.mem.trim(u8, self.instance_name.slice(), " \t");
+    if (name.len == 0 or std.mem.eql(u8, name, inst.name)) {
+        self.instance_name.set(inst.name);
+        self.invalidate();
+        return;
+    }
+    self.allocator.free(inst.name);
+    inst.name = self.allocator.dupe(u8, name) catch {
+        inst.name = self.allocator.dupe(u8, "实例") catch return;
+        return;
+    };
+    store.save(self.allocator, inst) catch |err| {
+        self.logger.log(.err, "instances", "重命名失败: {s}", .{@errorName(err)});
+        self.setDetail("重命名失败: {s}", .{@errorName(err)});
+        return;
+    };
+    self.logger.log(.info, "instances", "实例 {s} 改名为 {s}", .{ inst.id, inst.name });
+    self.invalidate();
 }
 
 /// Creates an instance for the version currently typed on 主页.
@@ -1085,17 +1069,28 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
     const inner = detail.inset(20 * u);
 
     const inst = self.selectedInstance();
-    const title = if (inst) |it| it.name else "（没有实例）";
-    widgets.label(
-        r,
-        &self.theme,
-        .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 32 * u },
-        title,
-        tokens.typography.subtitle,
-        theme_mod.color(p.text_primary),
-        u,
-        .left,
-    );
+    if (inst != null) {
+        // The name doubles as the editable title: renaming is the only edit a
+        // user expects to do in place, so it should not cost a dialog.
+        const name_rect = Rect{ .x = inner.x, .y = inner.y - 6 * u, .w = @min(inner.w, 380 * u), .h = 34 * u };
+        const focused = self.focus == .instance_name;
+        widgets.textBox(r, &self.theme, name_rect, self.instance_name.slice(), "实例名称", if (focused) self.instance_name.caret else null, .{
+            .focused = focused,
+            .hovered = sameHit(self.hot, .instance_name),
+        }, u);
+        self.pushHit(name_rect, .instance_name);
+    } else {
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 32 * u },
+            "（没有实例）",
+            tokens.typography.subtitle,
+            theme_mod.color(p.text_primary),
+            u,
+            .left,
+        );
+    }
 
     var dir_buf: [512]u8 = undefined;
     const version_dir = if (inst) |it| blk: {
@@ -1789,6 +1784,11 @@ fn activate(self: *App, hit: Hit) void {
             self.memory.caret = self.memory.len;
             self.invalidate();
         },
+        .instance_name => {
+            self.focus = .instance_name;
+            self.instance_name.caret = self.instance_name.len;
+            self.invalidate();
+        },
         .theme => |request| {
             self.theme.setRequest(request);
             system.setDarkTitleBar(self.hwnd, self.theme.isDark());
@@ -1830,6 +1830,7 @@ fn activate(self: *App, hit: Hit) void {
                 self.selected_instance = index;
                 const inst = &self.instances[index];
                 self.version.set(inst.version_id);
+                self.instance_name.set(inst.name);
                 self.setConfigString(&self.config.selected_instance, inst.id);
                 self.saveConfig();
                 self.invalidate();
@@ -1904,6 +1905,7 @@ fn commitField(self: *App, focus: Focus) void {
             self.setConfigString(&self.config.username, self.username.slice());
             self.saveConfig();
         },
+        .instance_name => self.renameSelectedInstance(),
         .none => {},
     }
 }
@@ -1914,6 +1916,7 @@ fn focusedField(self: *App) ?*TextField {
         .version => &self.version,
         .game_root => &self.game_root,
         .memory => &self.memory,
+        .instance_name => &self.instance_name,
         .none => null,
     };
 }
@@ -1924,7 +1927,8 @@ fn cycleFocus(self: *App) void {
         .username => .version,
         .version => .game_root,
         .game_root => .memory,
-        .memory => .none,
+        .memory => .instance_name,
+        .instance_name => .none,
     };
     if (self.focusedField()) |field| field.caret = field.len;
     self.invalidate();
@@ -1958,10 +1962,10 @@ fn onKeyDown(self: *App, vk: usize) void {
         c.VK_BACK => field.backspace(),
         c.VK_DELETE => field.deleteForward(),
         c.VK_LEFT => {
-            if (field.caret > 0) field.caret -= 1;
+            field.caret = field.prevBoundary();
         },
         c.VK_RIGHT => {
-            if (field.caret < field.len) field.caret += 1;
+            field.caret = field.nextBoundary();
         },
         c.VK_HOME => field.caret = 0,
         c.VK_END => field.caret = field.len,
@@ -1991,10 +1995,14 @@ fn readClipboardText() ?[]u8 {
     return std.unicode.utf16LeToUtf8Alloc(std.heap.page_allocator, std.mem.span(wide)) catch null;
 }
 
-fn onChar(self: *App, ch: u8) void {
+/// `unit` is one UTF-16 code unit from WM_CHAR, so CJK input (and anything
+/// outside Latin-1, which is most of the world) reaches the buffer as UTF-8.
+/// Surrogate pairs are held until their low half arrives.
+fn onChar(self: *App, unit: u16) void {
     const field = self.focusedField() orelse return;
-    if (ch < 32 or ch > 126) return;
-    field.insert(ch);
+    // Version ids are ASCII: a CJK character there can only be a mistake.
+    if (self.focus == .version and unit > 126) return;
+    field.insertCodeUnit(unit, &self.pending_high_surrogate);
     self.invalidate();
 }
 
@@ -2050,6 +2058,7 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
         .version = TextField.init(options.version),
         .game_root = TextField.init(dirs.root),
         .memory = TextField.init("2048"),
+        .instance_name = TextField.init(""),
     };
     try self.resetMemoryField();
 
