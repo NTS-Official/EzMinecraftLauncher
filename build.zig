@@ -15,7 +15,7 @@ pub fn build(b: *std.Build) void {
     // Pure-std logic: version parsing, rules, downloads, natives, launching.
     // Kept free of capy so `zig build test` needs no window and no GPU.
     const mcl_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
+        .root_source_file = b.path("src/core/root.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -29,11 +29,11 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("capy", capy_dep.module("capy"));
 
     // Our own manifest, emitted as *numeric* RT_MANIFEST(24)/1. See
-    // src/win/resource.rc: capy's resource.rc uses the symbolic "MANIFEST"
+    // src/platform/win/resource.rc: capy's resource.rc uses the symbolic "MANIFEST"
     // type, which Zig's resource compiler turns into a string-typed resource
     // that Windows ignores — which in turn leaves the process on comctl32
     // 5.82 and makes ICC_STANDARD_CLASSES fail.
-    exe_mod.addWin32ResourceFile(.{ .file = b.path("src/win/resource.rc") });
+    exe_mod.addWin32ResourceFile(.{ .file = b.path("src/platform/win/resource.rc") });
 
     const exe = b.addExecutable(.{
         .name = "EzMinecraftLauncher",

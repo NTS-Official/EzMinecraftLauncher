@@ -8,7 +8,7 @@
 const std = @import("std");
 const capy = @import("capy");
 const mcl = @import("mcl");
-const d2d = @import("../win/d2d.zig");
+const d2d = @import("../platform/win/d2d.zig");
 const c = d2d.c;
 
 const Color = d2d.Color;
