@@ -218,6 +218,51 @@ pub const Store = struct {
         std.fs.cwd().deleteTree(dir_path) catch return;
     }
 
+    /// Clones `id` into a new instance named `name`: the whole game directory
+    /// (saves, options, mods, ...) plus the per-instance overrides.
+    ///
+    /// A copy that silently dropped the JVM arguments or the memory override
+    /// would not be a copy, so those travel with the files.
+    pub fn duplicate(
+        self: *const Store,
+        allocator: std.mem.Allocator,
+        id: []const u8,
+        name: []const u8,
+    ) !Instance {
+        var source = try self.load(allocator, id);
+        defer source.deinit(allocator);
+
+        var created = try self.create(allocator, name, source.version_id);
+        errdefer {
+            self.remove(allocator, created.id) catch {};
+            created.deinit(allocator);
+        }
+
+        allocator.free(created.jvm_args);
+        created.jvm_args = try allocator.dupe(u8, source.jvm_args);
+        allocator.free(created.java_path);
+        created.java_path = try allocator.dupe(u8, source.java_path);
+        created.memory_mb = source.memory_mb;
+        created.check_assets = source.check_assets;
+        try self.save(allocator, &created);
+
+        const source_dir = try std.fs.path.join(allocator, &.{ self.root, source.id, "minecraft" });
+        defer allocator.free(source_dir);
+        const dest_dir = try std.fs.path.join(allocator, &.{ self.root, created.id, "minecraft" });
+        defer allocator.free(dest_dir);
+
+        var src = std.fs.cwd().openDir(source_dir, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return created,
+            else => return err,
+        };
+        defer src.close();
+        var dst = try std.fs.cwd().openDir(dest_dir, .{ .iterate = true });
+        defer dst.close();
+        try copyDir(src, dst);
+
+        return created;
+    }
+
     fn uniqueId(self: *const Store, allocator: std.mem.Allocator, name: []const u8) ![]u8 {
         const base = try slugify(allocator, name);
         defer allocator.free(base);
@@ -243,6 +288,32 @@ pub const Store = struct {
         return error.TooManyInstances;
     }
 };
+
+/// Recursive copy used by `duplicate`.
+///
+/// Symlinks and other exotic entries are skipped on purpose: an instance is a
+/// self-contained game directory, and following links could drag the whole disk
+/// into `instances/`.
+fn copyDir(source: std.fs.Dir, dest: std.fs.Dir) !void {
+    var iterator = source.iterate();
+    while (try iterator.next()) |entry| {
+        switch (entry.kind) {
+            .file => try source.copyFile(entry.name, dest, entry.name, .{}),
+            .directory => {
+                var child_source = try source.openDir(entry.name, .{ .iterate = true });
+                defer child_source.close();
+                dest.makeDir(entry.name) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => return err,
+                };
+                var child_dest = try dest.openDir(entry.name, .{ .iterate = true });
+                defer child_dest.close();
+                try copyDir(child_source, child_dest);
+            },
+            else => {},
+        }
+    }
+}
 
 /// `"My 1.21 World!"` -> `"my-1-21-world"`. Non-ASCII collapses to `-`, which is
 /// why an all-CJK name becomes `"instance"` and gets a numeric suffix.
@@ -335,6 +406,63 @@ test "store create, list, save, remove" {
     const after = try store.list(allocator);
     defer Store.freeList(allocator, after);
     try testing.expectEqual(@as(usize, 1), after.len);
+}
+
+test "duplicate copies the game directory and the overrides" {
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const launcher_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(launcher_dir);
+
+    var store = try Store.init(allocator, launcher_dir);
+    defer store.deinit();
+
+    var original = try store.create(allocator, "Original", "26.3");
+    defer original.deinit(allocator);
+
+    allocator.free(original.jvm_args);
+    original.jvm_args = try allocator.dupe(u8, "-XX:+UseG1GC");
+    original.memory_mb = 4096;
+    original.check_assets = false;
+    try store.save(allocator, &original);
+
+    // A world inside the game directory is what makes a copy worth having.
+    const world_dir = try std.fs.path.join(
+        allocator,
+        &.{ launcher_dir, "instances", original.id, "minecraft", "saves", "world" },
+    );
+    defer allocator.free(world_dir);
+    try std.fs.cwd().makePath(world_dir);
+    {
+        const level_path = try std.fs.path.join(allocator, &.{ world_dir, "level.dat" });
+        defer allocator.free(level_path);
+        const level = try std.fs.cwd().createFile(level_path, .{ .truncate = true });
+        defer level.close();
+        try level.writeAll("level");
+    }
+
+    var copy = try store.duplicate(allocator, original.id, "Copied");
+    defer copy.deinit(allocator);
+
+    try testing.expect(!std.mem.eql(u8, copy.id, original.id));
+    try testing.expectEqualStrings("copied", copy.id);
+    try testing.expectEqualStrings("Copied", copy.name);
+    try testing.expectEqualStrings("26.3", copy.version_id);
+    try testing.expectEqualStrings("-XX:+UseG1GC", copy.jvm_args);
+    try testing.expectEqual(@as(u32, 4096), copy.memory_mb);
+    try testing.expect(!copy.check_assets);
+
+    const copied_level = try std.fs.path.join(
+        allocator,
+        &.{ launcher_dir, "instances", copy.id, "minecraft", "saves", "world", "level.dat" },
+    );
+    defer allocator.free(copied_level);
+    const data = try std.fs.cwd().readFileAlloc(allocator, copied_level, 64);
+    defer allocator.free(data);
+    try testing.expectEqualStrings("level", data);
 }
 
 test "store skips broken instance entries" {

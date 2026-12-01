@@ -87,6 +87,7 @@ const Hit = union(enum) {
     instance: usize,
     instance_launch,
     instance_verify,
+    instance_duplicate,
     instance_default,
     instance_new,
     instance_delete,
@@ -621,7 +622,8 @@ fn instanceToggleCheck(self: *App) void {
     self.saveSelectedInstance();
 }
 
-fn deleteSelectedInstance(self: *App) void {    const store = if (self.store) |*s| s else return;
+fn deleteSelectedInstance(self: *App) void {
+    const store = if (self.store) |*s| s else return;
     const inst = self.selectedInstance() orelse return;
     const id_copy = self.allocator.dupe(u8, inst.id) catch return;
     defer self.allocator.free(id_copy);
@@ -632,6 +634,34 @@ fn deleteSelectedInstance(self: *App) void {    const store = if (self.store) |*
     };
     self.logger.log(.info, "instances", "已删除实例 {s}", .{id_copy});
     self.setConfigString(&self.config.selected_instance, "");
+    self.reloadInstances();
+    self.saveConfig();
+    self.invalidate();
+}
+
+/// Clones the selected instance, game directory included, and selects the copy.
+///
+/// This is the cheap way to try a mod configuration: the original keeps running
+/// untouched, the copy carries the same saves and the same JVM overrides.
+fn duplicateSelectedInstance(self: *App) void {
+    const store = if (self.store) |*s| s else return;
+    const inst = self.selectedInstance() orelse return;
+
+    const name = std.fmt.allocPrint(self.allocator, "{s} 副本", .{inst.name}) catch return;
+    defer self.allocator.free(name);
+
+    var copy = store.duplicate(self.allocator, inst.id, name) catch |err| {
+        self.logger.log(.err, "instances", "复制实例失败: {s}", .{@errorName(err)});
+        self.setDetail("复制实例失败: {s}", .{@errorName(err)});
+        return;
+    };
+    defer copy.deinit(self.allocator);
+
+    const new_id = self.allocator.dupe(u8, copy.id) catch return;
+    defer self.allocator.free(new_id);
+
+    self.logger.log(.info, "instances", "已复制实例 {s} → {s}", .{ inst.id, new_id });
+    self.setConfigString(&self.config.selected_instance, new_id);
     self.reloadInstances();
     self.saveConfig();
     self.invalidate();
@@ -1632,34 +1662,39 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
         self.pushHit(jvm_rect, .instance_jvm);
     }
 
+    // Five actions share one row, so widths are fractions of the space that is
+    // actually available: the old fixed 120/110/120/96 constants added up to
+    // more than the card's inner width and the last button hung outside it.
     const button_h = tokens.sizes.control_height * u;
-    const launch_rect = Rect{ .x = inner.x, .y = inner.bottom() - button_h, .w = 120 * u, .h = button_h };
-    widgets.button(r, &self.theme, launch_rect, "启动此实例", .accent, .{
-        .hovered = sameHit(self.hot, .instance_launch),
-        .disabled = busy or inst == null,
-    }, u);
-    self.pushHit(launch_rect, .instance_launch);
+    const gap_between = 8 * u;
+    const actions = [_]struct {
+        label: []const u8,
+        units: f32,
+        hit: Hit,
+        style: widgets.ButtonStyle,
+        disabled: bool,
+    }{
+        .{ .label = "启动此实例", .units = 112, .hit = .instance_launch, .style = .accent, .disabled = busy or inst == null },
+        .{ .label = "校验并修复", .units = 104, .hit = .instance_verify, .style = .standard, .disabled = busy or inst == null },
+        .{ .label = "复制", .units = 64, .hit = .instance_duplicate, .style = .standard, .disabled = inst == null or busy },
+        .{ .label = "设为默认", .units = 96, .hit = .instance_default, .style = .standard, .disabled = inst == null },
+        .{ .label = "删除", .units = 72, .hit = .instance_delete, .style = .standard, .disabled = inst == null or busy },
+    };
+    var total_units: f32 = 0;
+    for (actions) |action| total_units += action.units;
+    const unit_w = @max((inner.w - gap_between * @as(f32, @floatFromInt(actions.len - 1))) / total_units, 40 * u);
 
-    const verify_rect = Rect{ .x = launch_rect.right() + 8 * u, .y = launch_rect.y, .w = 110 * u, .h = button_h };
-    widgets.button(r, &self.theme, verify_rect, "校验并修复", .standard, .{
-        .hovered = sameHit(self.hot, .instance_verify),
-        .disabled = busy or inst == null,
-    }, u);
-    self.pushHit(verify_rect, .instance_verify);
-
-    const default_rect = Rect{ .x = verify_rect.right() + 8 * u, .y = launch_rect.y, .w = 120 * u, .h = button_h };
-    widgets.button(r, &self.theme, default_rect, "设为默认", .standard, .{
-        .hovered = sameHit(self.hot, .instance_default),
-        .disabled = inst == null,
-    }, u);
-    self.pushHit(default_rect, .instance_default);
-
-    const delete_rect = Rect{ .x = default_rect.right() + 8 * u, .y = launch_rect.y, .w = 96 * u, .h = button_h };
-    widgets.button(r, &self.theme, delete_rect, "删除", .standard, .{
-        .hovered = sameHit(self.hot, .instance_delete),
-        .disabled = inst == null or busy,
-    }, u);
-    self.pushHit(delete_rect, .instance_delete);
+    var action_x = inner.x;
+    const action_y = inner.bottom() - button_h;
+    for (actions) |action| {
+        const rect = Rect{ .x = action_x, .y = action_y, .w = action.units * unit_w, .h = button_h };
+        widgets.button(r, &self.theme, rect, action.label, action.style, .{
+            .hovered = sameHit(self.hot, action.hit),
+            .disabled = action.disabled,
+        }, u);
+        self.pushHit(rect, action.hit);
+        action_x = rect.right() + gap_between;
+    }
 }
 
 // -------------------------------------------------------------- settings page
@@ -2331,6 +2366,7 @@ fn activate(self: *App, hit: Hit) void {
             }
         },
         .instance_new => self.createInstance(),
+        .instance_duplicate => self.duplicateSelectedInstance(),
         .instance_delete => self.deleteSelectedInstance(),
         .instance_memory_dec => self.instanceMemoryStep(-1),
         .instance_memory_inc => self.instanceMemoryStep(1),
