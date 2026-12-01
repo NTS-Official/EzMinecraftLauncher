@@ -99,6 +99,9 @@ const FontFormat = struct {
 };
 
 const max_formats = 12;
+/// Ceiling for the render target, so a bogus client rect cannot allocate a
+/// multi-gigabyte surface.
+const max_dimension: u32 = 8192;
 
 pub const Renderer = struct {
     factory: *c.ID2D1Factory,
@@ -162,11 +165,28 @@ pub const Renderer = struct {
         }
     }
 
+
     fn ensureTarget(self: *Renderer) !void {
         var rc: c.RECT = undefined;
         if (c.GetClientRect(self.hwnd, &rc) == 0) return error.NoClientRect;
-        const w: u32 = @intCast(@max(rc.right - rc.left, 1));
-        const h: u32 = @intCast(@max(rc.bottom - rc.top, 1));
+        // A minimized window reports an empty client area; do not build a 1x1
+        // target only to throw it away on the next restore.
+        if (rc.right - rc.left <= 0 or rc.bottom - rc.top <= 0) {
+            self.releaseTarget();
+            return;
+        }
+        // A restore from minimized can hand us a nonsense client rect for a
+        // frame or two; a target built from it would allocate (and keep) a huge
+        // surface, so clamp to something a real monitor can show.
+        const raw_w: u32 = @intCast(rc.right - rc.left);
+        const raw_h: u32 = @intCast(rc.bottom - rc.top);
+        const sane_w = @min(raw_w, max_dimension);
+        const sane_h = @min(raw_h, max_dimension);
+        if (sane_w != raw_w or sane_h != raw_h) {
+            std.log.warn("d2d: 渲染目标尺寸 {d}x{d} 异常，按 {d}x{d} 处理", .{ raw_w, raw_h, sane_w, sane_h });
+        }
+        const w: u32 = @max(sane_w, 1);
+        const h: u32 = @max(sane_h, 1);
 
         if (self.rt) |rt| {
             if (self.width == @as(f32, @floatFromInt(w)) and self.height == @as(f32, @floatFromInt(h))) return;
@@ -407,8 +427,11 @@ pub const Renderer = struct {
             &self.utf16_buf,
             @intCast(len),
             format,
-            std.math.floatMax(f32),
-            std.math.floatMax(f32),
+            // A finite constraint: passing floatMax here makes DirectWrite size
+            // its shaping buffers from an "infinite" box and keeps the result in
+            // its internal cache.
+            4096.0,
+            512.0,
             @ptrCast(@alignCast(&layout)),
         );
         if (hr < 0 or layout == null) return 0;

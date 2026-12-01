@@ -285,6 +285,7 @@ pub const App = struct {
     /// line buffers that an idle launcher never needs, and the same lines are
     /// already on disk.
     log_ring: ?*LogRing = null,
+    minimized: bool = false,
     runtimes_loaded: bool = false,
     instances_loaded: bool = false,
     java_req_id: [64]u8 = undefined,
@@ -1099,6 +1100,9 @@ fn sameHit(a: ?Hit, b: ?Hit) bool {
 // ---------------------------------------------------------------------- paint
 
 fn paint(self: *App) void {
+    // Nothing to draw into while minimized: the target is released and WM_PAINT
+    // would only recreate it.
+    if (self.minimized) return;
     const size = self.clientSize();
     self.scale = @as(f32, @floatFromInt(d2d.windowDpi(self.hwnd))) / 96.0;
     if (self.scale <= 0) self.scale = 1;
@@ -2762,10 +2766,13 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
     self.mica = system.applyBackdrop(self.hwnd, .mica);
     system.setCorners(self.hwnd, .round);
     system.setDarkTitleBar(self.hwnd, self.theme.isDark());
+    // Size the window first: the render target is created for whatever client
+    // area exists at this moment, and resizing afterwards would force D2D to
+    // rebuild its swap chain.
+    App.resizeToDesignSize(self.hwnd);
+
     self.renderer = try d2d.Renderer.init(self.hwnd, if (self.mica) .premultiplied else .ignore);
     self.has_renderer = true;
-
-    App.resizeToDesignSize(self.hwnd);
 
     const prev = c.SetWindowLongPtrW(self.hwnd, c.GWLP_WNDPROC, @intCast(@intFromPtr(&windowProc)));
     self.prev_proc = @ptrFromInt(@as(usize, @bitCast(prev)));
@@ -2873,7 +2880,12 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
         },
         c.WM_ERASEBKGND => return 1,
         c.WM_SIZE => {
-            self.invalidate();
+            if (wparam == c.SIZE_MINIMIZED) {
+                self.minimized = true;
+            } else {
+                self.minimized = false;
+                self.invalidate();
+            }
             return 0;
         },
         c.WM_MOUSEMOVE => {
