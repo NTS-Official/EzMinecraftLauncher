@@ -127,27 +127,20 @@ fn scanParent(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(Candid
     }
 }
 
-/// Finds a Java runtime, preferring one that satisfies `required_major`.
-///
-/// Search order: `MCL_JAVA`, `JAVA_HOME`, `PATH`, then the usual Windows
-/// install roots. The caller owns the result's `path`.
-pub fn find(allocator: std.mem.Allocator, required_major: ?u32) !Java {
-    var candidates = std.ArrayListUnmanaged(Candidate){};
-    defer {
-        for (candidates.items) |candidate| allocator.free(candidate.path);
-        candidates.deinit(allocator);
-    }
-
+/// Enumerates every plausible runtime once: `MCL_JAVA`, `JAVA_HOME`, `PATH`,
+/// then the usual Windows install roots. Probes each candidate with
+/// `java -version`, which is why this is only done for `scan`/`find`.
+fn collectCandidates(allocator: std.mem.Allocator, candidates: *std.ArrayListUnmanaged(Candidate)) !void {
     // 1. Explicit override.
     if (std.process.getEnvVarOwned(allocator, "MCL_JAVA")) |override| {
         defer allocator.free(override);
-        try addCandidate(allocator, &candidates, override);
+        try addCandidate(allocator, candidates, override);
     } else |_| {}
 
     // 2. JAVA_HOME.
     if (std.process.getEnvVarOwned(allocator, "JAVA_HOME")) |home| {
         defer allocator.free(home);
-        try scanJavaHome(allocator, &candidates, home);
+        try scanJavaHome(allocator, candidates, home);
     } else |_| {}
 
     // 3. PATH.
@@ -156,8 +149,8 @@ pub fn find(allocator: std.mem.Allocator, required_major: ?u32) !Java {
         var it = std.mem.splitScalar(u8, path_var, ';');
         while (it.next()) |dir_path| {
             if (dir_path.len == 0) continue;
-            try tryExeName(allocator, &candidates, dir_path, "javaw.exe");
-            try tryExeName(allocator, &candidates, dir_path, "java.exe");
+            try tryExeName(allocator, candidates, dir_path, "javaw.exe");
+            try tryExeName(allocator, candidates, dir_path, "java.exe");
         }
     } else |_| {}
 
@@ -171,7 +164,57 @@ pub fn find(allocator: std.mem.Allocator, required_major: ?u32) !Java {
         "C:\\Program Files\\Zulu",
         "C:\\Program Files (x86)\\Java",
     };
-    for (roots) |root| try scanParent(allocator, &candidates, root);
+    for (roots) |root| try scanParent(allocator, candidates, root);
+}
+
+/// A runtime discovered on this machine, for the "Java 运行时" settings page.
+pub const Runtime = struct {
+    path: []const u8,
+    major: u32,
+};
+
+pub fn freeRuntimes(allocator: std.mem.Allocator, runtimes: []Runtime) void {
+    for (runtimes) |runtime| allocator.free(runtime.path);
+    allocator.free(runtimes);
+}
+
+/// Every runtime found on the machine, newest first. Never fails because a
+/// probe failed — an empty slice just means "nothing installed".
+pub fn scan(allocator: std.mem.Allocator) ![]Runtime {
+    var candidates = std.ArrayListUnmanaged(Candidate){};
+    defer {
+        for (candidates.items) |candidate| allocator.free(candidate.path);
+        candidates.deinit(allocator);
+    }
+    try collectCandidates(allocator, &candidates);
+
+    var runtimes = try allocator.alloc(Runtime, candidates.items.len);
+    errdefer allocator.free(runtimes);
+
+    for (candidates.items, 0..) |candidate, index| {
+        runtimes[index] = .{ .path = try allocator.dupe(u8, candidate.path), .major = candidate.major };
+    }
+
+    std.mem.sort(Runtime, runtimes, {}, struct {
+        fn lessThan(_: void, a: Runtime, b: Runtime) bool {
+            if (a.major != b.major) return a.major > b.major;
+            return std.mem.lessThan(u8, a.path, b.path);
+        }
+    }.lessThan);
+    return runtimes;
+}
+
+/// Finds a Java runtime, preferring one that satisfies `required_major`.
+///
+/// Search order: `MCL_JAVA`, `JAVA_HOME`, `PATH`, then the usual Windows
+/// install roots. The caller owns the result's `path`.
+pub fn find(allocator: std.mem.Allocator, required_major: ?u32) !Java {
+    var candidates = std.ArrayListUnmanaged(Candidate){};
+    defer {
+        for (candidates.items) |candidate| allocator.free(candidate.path);
+        candidates.deinit(allocator);
+    }
+    try collectCandidates(allocator, &candidates);
 
     if (candidates.items.len == 0) return Error.NoJavaFound;
 

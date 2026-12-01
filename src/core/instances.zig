@@ -1,0 +1,375 @@
+//! Instance store.
+//!
+//! A *version* is what Mojang ships; an *instance* is a user-visible game that
+//! points at a version. Each instance owns an isolated directory so two
+//! instances can run different mods/mods-configs on top of the same jar:
+//!
+//! ```
+//! <launcher_dir>/instances/<id>/instance.json
+//! <launcher_dir>/instances/<id>/minecraft/      <- game dir handed to java
+//! ```
+//!
+//! The store is deliberately dumb: no locking, no caching, one JSON file per
+//! instance, read on demand. Directory names double as instance ids, so the
+//! slug is sanitized to `[a-z0-9-]` and made unique.
+
+const std = @import("std");
+
+pub const schema_version: u32 = 1;
+
+pub const Instance = struct {
+    schema: u32 = schema_version,
+    /// Directory name under `instances/`; also the stable identity.
+    id: []const u8,
+    /// Display name, free-form.
+    name: []const u8,
+    /// Minecraft version this instance launches, e.g. `26.3`.
+    version_id: []const u8,
+    /// Extra JVM arguments, space separated.
+    jvm_args: []const u8 = "",
+    /// Explicit java executable; empty means "auto-detect".
+    java_path: []const u8 = "",
+    /// Heap size in MiB; 0 means "use the global default".
+    memory_mb: u32 = 0,
+    /// Verify assets before launching.
+    check_assets: bool = true,
+    /// Unix milliseconds, for newest-first ordering.
+    created_ms: i64 = 0,
+
+    pub fn deinit(self: *Instance, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.name);
+        allocator.free(self.version_id);
+        allocator.free(self.jvm_args);
+        allocator.free(self.java_path);
+        self.* = undefined;
+    }
+
+    /// `<store>/<id>/minecraft`, allocated with `allocator`.
+    pub fn minecraftDir(self: *const Instance, allocator: std.mem.Allocator, store_root: []const u8) ![]u8 {
+        return std.fs.path.join(allocator, &.{ store_root, self.id, "minecraft" });
+    }
+};
+
+pub const Store = struct {
+    allocator: std.mem.Allocator,
+    /// `<launcher_dir>/instances`.
+    root: []const u8,
+
+    pub fn init(allocator: std.mem.Allocator, launcher_dir: []const u8) !Store {
+        const root = try std.fs.path.join(allocator, &.{ launcher_dir, "instances" });
+        errdefer allocator.free(root);
+        try std.fs.cwd().makePath(root);
+        return .{ .allocator = allocator, .root = root };
+    }
+
+    pub fn deinit(self: *Store) void {
+        self.allocator.free(self.root);
+        self.* = undefined;
+    }
+
+    /// Every readable instance, newest first. Broken entries are skipped
+    /// instead of failing the whole listing.
+    pub fn list(self: *const Store, allocator: std.mem.Allocator) ![]Instance {
+        var result = std.ArrayListUnmanaged(Instance){};
+        errdefer {
+            for (result.items) |*instance| instance.deinit(allocator);
+            result.deinit(allocator);
+        }
+
+        var dir = std.fs.cwd().openDir(self.root, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return result.toOwnedSlice(allocator),
+            else => return err,
+        };
+        defer dir.close();
+
+        var it = dir.iterate();
+        while (try it.next()) |entry| {
+            if (entry.kind != .directory) continue;
+            var instance = self.load(allocator, entry.name) catch continue;
+            if (std.mem.eql(u8, instance.id, entry.name) and instance.version_id.len > 0) {
+                try result.append(allocator, instance);
+            } else {
+                instance.deinit(allocator);
+            }
+        }
+
+        std.mem.sort(Instance, result.items, {}, struct {
+            fn lessThan(_: void, a: Instance, b: Instance) bool {
+                if (a.created_ms != b.created_ms) return a.created_ms > b.created_ms;
+                return std.mem.lessThan(u8, a.id, b.id);
+            }
+        }.lessThan);
+
+        return result.toOwnedSlice(allocator);
+    }
+
+    pub fn freeList(allocator: std.mem.Allocator, instances: []Instance) void {
+        for (instances) |*instance| instance.deinit(allocator);
+        allocator.free(instances);
+    }
+
+    pub fn jsonPath(self: *const Store, allocator: std.mem.Allocator, id: []const u8) ![]u8 {
+        return std.fs.path.join(allocator, &.{ self.root, id, "instance.json" });
+    }
+
+    /// Reads `<root>/<id>/instance.json`. `id` is authoritative: whatever the
+    /// file claims, the returned instance uses the directory name.
+    pub fn load(self: *const Store, allocator: std.mem.Allocator, id: []const u8) !Instance {
+        const path = try self.jsonPath(allocator, id);
+        defer allocator.free(path);
+
+        const raw = try std.fs.cwd().readFileAlloc(allocator, path, 1024 * 1024);
+        defer allocator.free(raw);
+
+        const parsed = try std.json.parseFromSlice(Instance, allocator, raw, .{
+            .ignore_unknown_fields = true,
+        });
+        defer parsed.deinit();
+
+        var instance = Instance{
+            .schema = parsed.value.schema,
+            .id = try allocator.dupe(u8, id),
+            .name = try allocator.dupe(u8, parsed.value.name),
+            .version_id = try allocator.dupe(u8, parsed.value.version_id),
+            .jvm_args = try allocator.dupe(u8, parsed.value.jvm_args),
+            .java_path = try allocator.dupe(u8, parsed.value.java_path),
+            .memory_mb = parsed.value.memory_mb,
+            .check_assets = parsed.value.check_assets,
+            .created_ms = parsed.value.created_ms,
+        };
+        errdefer instance.deinit(allocator);
+
+        if (instance.name.len == 0) {
+            allocator.free(instance.name);
+            instance.name = try allocator.dupe(u8, id);
+        }
+        if (instance.schema == 0) instance.schema = schema_version;
+        return instance;
+    }
+
+    /// Creates the directory layout and writes `instance.json`.
+    pub fn create(
+        self: *const Store,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        version_id: []const u8,
+    ) !Instance {
+        const id = try self.uniqueId(allocator, name);
+        errdefer allocator.free(id);
+
+        const dir_path = try std.fs.path.join(allocator, &.{ self.root, id });
+        defer allocator.free(dir_path);
+        try std.fs.cwd().makePath(dir_path);
+
+        const game_dir = try std.fs.path.join(allocator, &.{ dir_path, "minecraft" });
+        defer allocator.free(game_dir);
+        try std.fs.cwd().makePath(game_dir);
+
+        var instance = Instance{
+            .id = id,
+            .name = try allocator.dupe(u8, if (name.len > 0) name else id),
+            .version_id = try allocator.dupe(u8, version_id),
+            .jvm_args = try allocator.dupe(u8, ""),
+            .java_path = try allocator.dupe(u8, ""),
+            .created_ms = std.time.milliTimestamp(),
+        };
+        errdefer instance.deinit(allocator);
+
+        try self.save(allocator, &instance);
+        return instance;
+    }
+
+    /// Writes `instance.json` atomically (`.tmp` + rename).
+    pub fn save(self: *const Store, allocator: std.mem.Allocator, instance: *const Instance) !void {
+        const dir_path = try std.fs.path.join(allocator, &.{ self.root, instance.id });
+        defer allocator.free(dir_path);
+        try std.fs.cwd().makePath(dir_path);
+
+        const tmp_path = try std.fs.path.join(allocator, &.{ dir_path, "instance.json.tmp" });
+        defer allocator.free(tmp_path);
+        const final_path = try std.fs.path.join(allocator, &.{ dir_path, "instance.json" });
+        defer allocator.free(final_path);
+
+        const json = try std.json.stringifyAlloc(allocator, instance, .{ .whitespace = .indent_2 });
+        defer allocator.free(json);
+
+        {
+            const file = try std.fs.cwd().createFile(tmp_path, .{ .truncate = true });
+            defer file.close();
+            try file.writeAll(json);
+            try file.writeAll("\n");
+            try file.sync();
+        }
+
+        std.fs.cwd().rename(tmp_path, final_path) catch |err| switch (err) {
+            error.PathAlreadyExists, error.AccessDenied => {
+                std.fs.cwd().deleteFile(final_path) catch {};
+                try std.fs.cwd().rename(tmp_path, final_path);
+            },
+            else => return err,
+        };
+    }
+
+    /// Deletes the whole instance directory. Missing is not an error.
+    pub fn remove(self: *const Store, allocator: std.mem.Allocator, id: []const u8) !void {
+        const dir_path = try std.fs.path.join(allocator, &.{ self.root, id });
+        defer allocator.free(dir_path);
+        std.fs.cwd().deleteTree(dir_path) catch return;
+    }
+
+    fn uniqueId(self: *const Store, allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+        const base = try slugify(allocator, name);
+        defer allocator.free(base);
+
+        var attempt: u32 = 0;
+        while (attempt < 1000) : (attempt += 1) {
+            const candidate = if (attempt == 0)
+                try allocator.dupe(u8, base)
+            else
+                try std.fmt.allocPrint(allocator, "{s}-{d}", .{ base, attempt });
+
+            const path = try std.fs.path.join(allocator, &.{ self.root, candidate });
+            defer allocator.free(path);
+
+            const exists = blk: {
+                var dir = std.fs.cwd().openDir(path, .{}) catch break :blk false;
+                dir.close();
+                break :blk true;
+            };
+            if (!exists) return candidate;
+            allocator.free(candidate);
+        }
+        return error.TooManyInstances;
+    }
+};
+
+/// `"My 1.21 World!"` -> `"my-1-21-world"`. Non-ASCII collapses to `-`, which is
+/// why an all-CJK name becomes `"instance"` and gets a numeric suffix.
+pub fn slugify(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
+    var out = std.ArrayListUnmanaged(u8){};
+    errdefer out.deinit(allocator);
+
+    var last_dash = false;
+    for (name) |byte| {
+        if (std.ascii.isAlphanumeric(byte)) {
+            try out.append(allocator, std.ascii.toLower(byte));
+            last_dash = false;
+        } else if (!last_dash and out.items.len > 0) {
+            try out.append(allocator, '-');
+            last_dash = true;
+        }
+    }
+    while (out.items.len > 0 and out.items[out.items.len - 1] == '-') {
+        _ = out.pop();
+    }
+    if (out.items.len == 0) try out.appendSlice(allocator, "instance");
+    if (out.items.len > 48) out.shrinkRetainingCapacity(48);
+    return out.toOwnedSlice(allocator);
+}
+
+// ---------------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+test "slugify normalizes names" {
+    const allocator = testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "My 1.21 World!", "my-1-21-world" },
+        .{ "  spaced  out  ", "spaced-out" },
+        .{ "UPPER_case", "upper-case" },
+        .{ "中文名字", "instance" },
+        .{ "a", "a" },
+        .{ "!!!", "instance" },
+    };
+    for (cases) |case| {
+        const slug = try slugify(allocator, case[0]);
+        defer allocator.free(slug);
+        try testing.expectEqualStrings(case[1], slug);
+    }
+}
+
+test "store create, list, save, remove" {
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const launcher_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(launcher_dir);
+
+    var store = try Store.init(allocator, launcher_dir);
+    defer store.deinit();
+
+    var first = try store.create(allocator, "Default", "26.3");
+    defer first.deinit(allocator);
+
+    var second = try store.create(allocator, "Default", "26.1.2");
+    defer second.deinit(allocator);
+
+    // Same display name must not collide on disk.
+    try testing.expect(!std.mem.eql(u8, first.id, second.id));
+    try testing.expectEqualStrings("default", first.id);
+    try testing.expectEqualStrings("default-1", second.id);
+
+    // The isolated game directory exists.
+    const game_dir = try first.minecraftDir(allocator, store.root);
+    defer allocator.free(game_dir);
+    var dir = try std.fs.cwd().openDir(game_dir, .{});
+    dir.close();
+
+    // Round-trip a changed value.
+    first.memory_mb = 4096;
+    try store.save(allocator, &first);
+
+    var loaded = try store.load(allocator, first.id);
+    defer loaded.deinit(allocator);
+    try testing.expectEqual(@as(u32, 4096), loaded.memory_mb);
+    try testing.expectEqualStrings("26.3", loaded.version_id);
+
+    const instances = try store.list(allocator);
+    defer Store.freeList(allocator, instances);
+    try testing.expectEqual(@as(usize, 2), instances.len);
+
+    try store.remove(allocator, first.id);
+    const after = try store.list(allocator);
+    defer Store.freeList(allocator, after);
+    try testing.expectEqual(@as(usize, 1), after.len);
+}
+
+test "store skips broken instance entries" {
+    const allocator = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const launcher_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(launcher_dir);
+
+    var store = try Store.init(allocator, launcher_dir);
+    defer store.deinit();
+
+    var good = try store.create(allocator, "Good", "26.4-snapshot-5");
+    defer good.deinit(allocator);
+
+    // A directory without instance.json, and one with garbage JSON.
+    const broken_dir = try std.fs.path.join(allocator, &.{ store.root, "broken" });
+    defer allocator.free(broken_dir);
+    try std.fs.cwd().makePath(broken_dir);
+
+    const garbage_dir = try std.fs.path.join(allocator, &.{ store.root, "garbage" });
+    defer allocator.free(garbage_dir);
+    try std.fs.cwd().makePath(garbage_dir);
+    const garbage_json = try std.fs.path.join(allocator, &.{ garbage_dir, "instance.json" });
+    defer allocator.free(garbage_json);
+    {
+        const file = try std.fs.cwd().createFile(garbage_json, .{ .truncate = true });
+        defer file.close();
+        try file.writeAll("{ not json");
+    }
+
+    const instances = try store.list(allocator);
+    defer Store.freeList(allocator, instances);
+    try testing.expectEqual(@as(usize, 1), instances.len);
+    try testing.expectEqualStrings("good", instances[0].id);
+}
