@@ -80,6 +80,8 @@ const Hit = union(enum) {
     instance: usize,
     instance_launch,
     instance_default,
+    instance_new,
+    instance_delete,
     log_clear,
     log_autoscroll,
     memory_dec,
@@ -239,6 +241,9 @@ pub const App = struct {
 
     // data
     version_ids: std.ArrayListUnmanaged([]const u8) = .{},
+    /// Instances live on disk; the list is reloaded after every mutation.
+    instances: []mcl.instances.Instance = &.{},
+    store: ?mcl.instances.Store = null,
     selected_instance: usize = 0,
     java_line: []const u8 = "",
     java_major: u32 = 0,
@@ -330,6 +335,8 @@ fn shutdown(self: *App) void {
     logging.global = null;
     self.logger.deinit();
     if (self.has_renderer) self.renderer.deinit();
+    mcl.instances.Store.freeList(self.allocator, self.instances);
+    if (self.store) |*store| store.deinit();
     for (self.version_ids.items) |id| self.allocator.free(id);
     self.version_ids.deinit(self.allocator);
     self.hits.deinit(self.allocator);
@@ -359,8 +366,8 @@ fn saveConfig(self: *App) void {
     self.setConfigString(&self.config.game_root, self.dirs.root);
     self.config.memory_mb = self.memory.toInt() orelse self.config.memory_mb;
     self.config.log_level = @enumFromInt(@min(self.log_level, 3));
-    if (self.version_ids.items.len > 0 and self.selected_instance < self.version_ids.items.len) {
-        self.setConfigString(&self.config.selected_instance, self.version_ids.items[self.selected_instance]);
+    if (self.selectedInstance()) |inst| {
+        self.setConfigString(&self.config.selected_instance, inst.id);
     }
     config_mod.save(self.allocator, self.config, self.config_path) catch |err| {
         self.logger.log(.warn, "config", "保存配置失败: {s}", .{@errorName(err)});
@@ -395,8 +402,111 @@ fn memoryLabel(self: *App) []const u8 {
     return std.fmt.bufPrint(&self.memory_label_buf, "{d} MB", .{value}) catch "2048 MB";
 }
 
-fn refreshJava(self: *App) !void {
-    if (self.java_line.len > 0) self.allocator.free(self.java_line);
+/// New instances default to a release build when one is installed; snapshots
+/// are still selectable, but they usually lack a client jar and make a poor
+/// first impression.
+fn preferredVersionId(self: *App) []const u8 {
+    for (self.version_ids.items) |id| {
+        if (std.mem.indexOf(u8, id, "snapshot") == null and
+            std.mem.indexOf(u8, id, "pre") == null and
+            std.mem.indexOf(u8, id, "Fabric") == null)
+        {
+            return id;
+        }
+    }
+    return if (self.version_ids.items.len > 0) self.version_ids.items[0] else "";
+}
+
+fn selectedInstance(self: *App) ?*mcl.instances.Instance {
+    if (self.instances.len == 0) return null;
+    return &self.instances[@min(self.selected_instance, self.instances.len - 1)];
+}
+
+/// Re-reads `instances/` and keeps the selection on the configured instance.
+/// Called at startup and after every create/delete.
+fn reloadInstances(self: *App) void {
+    mcl.instances.Store.freeList(self.allocator, self.instances);
+    self.instances = &.{};
+
+    const store = if (self.store) |*s| s else return;
+
+    self.instances = store.list(self.allocator) catch |err| {
+        self.logger.log(.warn, "instances", "读取实例失败: {s}", .{@errorName(err)});
+        return;
+    };
+
+    // First run: seed one instance for the newest installed version so the
+    // 主页 launch button works out of the box.
+    if (self.instances.len == 0 and self.version_ids.items.len > 0) {
+        const seed_version = self.preferredVersionId();
+        var created = store.create(self.allocator, "默认实例", seed_version) catch |err| {
+            self.logger.log(.warn, "instances", "创建默认实例失败: {s}", .{@errorName(err)});
+            return;
+        };
+        created.deinit(self.allocator);
+        self.instances = store.list(self.allocator) catch |err| {
+            self.logger.log(.warn, "instances", "读取实例失败: {s}", .{@errorName(err)});
+            return;
+        };
+        self.logger.log(.info, "instances", "已创建默认实例（{s}）", .{seed_version});
+    }
+
+    self.selected_instance = 0;
+    if (self.config.selected_instance.len > 0) {
+        for (self.instances, 0..) |inst, index| {
+            if (std.mem.eql(u8, inst.id, self.config.selected_instance)) {
+                self.selected_instance = index;
+                break;
+            }
+        }
+    }
+    if (self.selectedInstance()) |inst| {
+        self.version.set(inst.version_id);
+        self.setConfigString(&self.config.selected_instance, inst.id);
+    }
+}
+
+/// Creates an instance for the version currently typed on 主页.
+fn createInstance(self: *App) void {
+    const store = if (self.store) |*s| s else return;
+    const version_id = self.version.slice();
+    if (version_id.len == 0) {
+        self.setDetail("先输入版本号，例如 26.3", .{});
+        return;
+    }
+    var created = store.create(self.allocator, version_id, version_id) catch |err| {
+        self.logger.log(.err, "instances", "创建实例失败: {s}", .{@errorName(err)});
+        self.setDetail("创建实例失败: {s}", .{@errorName(err)});
+        return;
+    };
+    defer created.deinit(self.allocator);
+    self.logger.log(.info, "instances", "已创建实例 {s}（{s}）", .{ created.id, version_id });
+    self.setConfigString(&self.config.selected_instance, created.id);
+    const id = self.allocator.dupe(u8, created.id) catch "";
+    defer if (id.len > 0) self.allocator.free(id);
+    self.reloadInstances();
+    self.saveConfig();
+    self.invalidate();
+}
+
+fn deleteSelectedInstance(self: *App) void {
+    const store = if (self.store) |*s| s else return;
+    const inst = self.selectedInstance() orelse return;
+    const id_copy = self.allocator.dupe(u8, inst.id) catch return;
+    defer self.allocator.free(id_copy);
+    store.remove(self.allocator, id_copy) catch |err| {
+        self.logger.log(.err, "instances", "删除实例失败: {s}", .{@errorName(err)});
+        self.setDetail("删除实例失败: {s}", .{@errorName(err)});
+        return;
+    };
+    self.logger.log(.info, "instances", "已删除实例 {s}", .{id_copy});
+    self.setConfigString(&self.config.selected_instance, "");
+    self.reloadInstances();
+    self.saveConfig();
+    self.invalidate();
+}
+
+fn refreshJava(self: *App) !void {    if (self.java_line.len > 0) self.allocator.free(self.java_line);
 
     const required = self.requiredJavaMajor();
     var result = java_mod.find(self.allocator, required) catch |err| {
@@ -755,27 +865,36 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
     const p = &self.theme.palette;
     const gap = 12 * u;
     const list_w = @min(320 * u, body.w * 0.42);
+    const busy = self.running and !self.progress.finished;
 
     const list_card = Rect{ .x = body.x, .y = body.y, .w = list_w, .h = body.h };
     widgets.card(r, &self.theme, list_card, u, false);
     const list_inner = list_card.inset(12 * u);
-    self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w, .h = 22 * u }, "已安装版本", u);
+
+    const new_w = 64 * u;
+    const new_rect = Rect{ .x = list_inner.right() - new_w, .y = list_inner.y + 1 * u, .w = new_w, .h = 26 * u };
+    self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w - new_w - 8 * u, .h = 22 * u }, "实例", u);
+    widgets.button(r, &self.theme, new_rect, "新建", .standard, .{
+        .hovered = sameHit(self.hot, .instance_new),
+        .disabled = busy or self.version.slice().len == 0,
+    }, u);
+    self.pushHit(new_rect, .instance_new);
 
     const rows_area = Rect{
         .x = list_inner.x,
-        .y = list_inner.y + 30 * u,
+        .y = list_inner.y + 32 * u,
         .w = list_inner.w,
-        .h = list_inner.h - 30 * u,
+        .h = list_inner.h - 32 * u,
     };
-    const row_h = 44 * u;
+    const row_h = 48 * u;
     const visible = @max(@as(usize, @intFromFloat(@floor(rows_area.h / row_h))), 1);
 
-    if (self.version_ids.items.len == 0) {
+    if (self.instances.len == 0) {
         widgets.label(
             r,
             &self.theme,
             rows_area,
-            "没有找到 26.x 版本",
+            "还没有实例：在主页填好版本后点“新建”",
             tokens.typography.body,
             theme_mod.color(p.text_tertiary),
             u,
@@ -783,9 +902,9 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
         );
     } else {
         var index: usize = 0;
-        while (index < self.version_ids.items.len and index < visible) : (index += 1) {
-            const id = self.version_ids.items[index];
-            const rect = Rect{ .x = rows_area.x, .y = rows_area.y + @as(f32, @floatFromInt(index)) * row_h, .w = rows_area.w, .h = row_h - 2 * u };
+        while (index < self.instances.len and index < visible) : (index += 1) {
+            const inst = &self.instances[index];
+            const rect = Rect{ .x = rows_area.x, .y = rows_area.y + @as(f32, @floatFromInt(index)) * row_h, .w = rows_area.w, .h = row_h - 4 * u };
             widgets.listRow(r, &self.theme, rect, .{
                 .selected = index == self.selected_instance,
                 .hovered = sameHit(self.hot, .{ .instance = index }),
@@ -794,18 +913,24 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
             widgets.label(
                 r,
                 &self.theme,
-                .{ .x = rect.x + 12 * u, .y = rect.y + 6 * u, .w = rect.w - 24 * u, .h = 18 * u },
-                id,
+                .{ .x = rect.x + 12 * u, .y = rect.y + 7 * u, .w = rect.w - 24 * u, .h = 18 * u },
+                inst.name,
                 tokens.typography.body_strong,
                 theme_mod.color(if (index == self.selected_instance) p.text_primary else p.text_secondary),
                 u,
                 .left,
             );
+
+            var subtitle_buf: [192]u8 = undefined;
+            const subtitle = std.fmt.bufPrint(&subtitle_buf, "{s} · {s}", .{
+                inst.version_id,
+                if (std.mem.eql(u8, inst.id, self.config.selected_instance)) "默认" else "已隔离",
+            }) catch "";
             widgets.label(
                 r,
                 &self.theme,
-                .{ .x = rect.x + 12 * u, .y = rect.y + 24 * u, .w = rect.w - 24 * u, .h = 16 * u },
-                if (std.mem.eql(u8, id, self.config.selected_instance)) "默认实例" else "离线实例",
+                .{ .x = rect.x + 12 * u, .y = rect.y + 26 * u, .w = rect.w - 24 * u, .h = 16 * u },
+                subtitle,
                 tokens.typography.caption,
                 theme_mod.color(p.text_tertiary),
                 u,
@@ -813,7 +938,7 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
             );
             self.pushHit(rect, .{ .instance = index });
         }
-        widgets.scrollbar(r, &self.theme, rows_area, 0, visible, self.version_ids.items.len, u);
+        widgets.scrollbar(r, &self.theme, rows_area, 0, visible, self.instances.len, u);
     }
 
     // ---- detail panel
@@ -826,24 +951,24 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
     widgets.card(r, &self.theme, detail, u, false);
     const inner = detail.inset(20 * u);
 
-    const selected_id = if (self.version_ids.items.len > 0 and self.selected_instance < self.version_ids.items.len)
-        self.version_ids.items[self.selected_instance]
-    else
-        "（未选择）";
-
+    const inst = self.selectedInstance();
+    const title = if (inst) |it| it.name else "（没有实例）";
     widgets.label(
         r,
         &self.theme,
         .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 32 * u },
-        selected_id,
+        title,
         tokens.typography.subtitle,
         theme_mod.color(p.text_primary),
         u,
         .left,
     );
 
-    var line_buf: [512]u8 = undefined;
-    const version_dir = std.fmt.bufPrint(&line_buf, "{s}\\{s}", .{ self.dirs.versions, selected_id }) catch "";
+    var dir_buf: [512]u8 = undefined;
+    const version_dir = if (inst) |it| blk: {
+        const root = if (self.store) |*s| s.root else "";
+        break :blk std.fmt.bufPrint(&dir_buf, "{s}\\{s}\\minecraft", .{ root, it.id }) catch "";
+    } else "";
     self.labelElided(
         r,
         .{ .x = inner.x, .y = inner.y + 38 * u, .w = inner.w, .h = 20 * u },
@@ -855,10 +980,22 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
 
     widgets.divider(r, &self.theme, .{ .x = inner.x, .y = inner.y + 66 * u, .w = inner.w, .h = u }, u);
 
+    var memory_buf: [32]u8 = undefined;
+    const memory_text = if (inst) |it|
+        (if (it.memory_mb > 0)
+            (std.fmt.bufPrint(&memory_buf, "{d} MB", .{it.memory_mb}) catch "")
+        else
+            self.memoryLabel())
+    else
+        self.memoryLabel();
+    const java_text = if (inst) |it| (if (it.java_path.len > 0) it.java_path else self.java_line) else self.java_line;
+    const check_text = if (inst) |it| (if (it.check_assets) "启动时校验" else "跳过") else "启动时校验";
+
     const env_rows = [_]struct { key: []const u8, value: []const u8 }{
-        .{ .key = "Java", .value = self.java_line },
-        .{ .key = "内存", .value = self.memoryLabel() },
-        .{ .key = "资源校验", .value = if (self.config.check_assets) "启动时校验" else "跳过" },
+        .{ .key = "版本", .value = if (inst) |it| it.version_id else "—" },
+        .{ .key = "Java", .value = java_text },
+        .{ .key = "内存", .value = memory_text },
+        .{ .key = "资源校验", .value = check_text },
     };
     var row_y = inner.y + 80 * u;
     for (env_rows) |row| {
@@ -876,19 +1013,25 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
 
     const button_h = tokens.sizes.control_height * u;
     const launch_rect = Rect{ .x = inner.x, .y = inner.bottom() - button_h, .w = 120 * u, .h = button_h };
-    const busy = self.running and !self.progress.finished;
     widgets.button(r, &self.theme, launch_rect, "启动此实例", .accent, .{
         .hovered = sameHit(self.hot, .instance_launch),
-        .disabled = busy or self.version_ids.items.len == 0,
+        .disabled = busy or inst == null,
     }, u);
     self.pushHit(launch_rect, .instance_launch);
 
     const default_rect = Rect{ .x = launch_rect.right() + 8 * u, .y = launch_rect.y, .w = 120 * u, .h = button_h };
     widgets.button(r, &self.theme, default_rect, "设为默认", .standard, .{
         .hovered = sameHit(self.hot, .instance_default),
-        .disabled = self.version_ids.items.len == 0,
+        .disabled = inst == null,
     }, u);
     self.pushHit(default_rect, .instance_default);
+
+    const delete_rect = Rect{ .x = default_rect.right() + 8 * u, .y = launch_rect.y, .w = 96 * u, .h = button_h };
+    widgets.button(r, &self.theme, delete_rect, "删除", .standard, .{
+        .hovered = sameHit(self.hot, .instance_delete),
+        .disabled = inst == null or busy,
+    }, u);
+    self.pushHit(delete_rect, .instance_delete);
 }
 
 // -------------------------------------------------------------- settings page
@@ -1174,13 +1317,18 @@ fn startLaunch(self: *App) void {
     if (self.running) return;
 
     const username = self.username.slice();
-    const version_id = self.version.slice();
     self.detail_len = 0;
 
     if (username.len == 0) {
         self.logger.log(.warn, "launch", "用户名为空", .{});
         return;
     }
+
+    // An instance carries its own version, memory, JVM arguments and isolated
+    // game directory; the 主页 fields only drive the first launch, before any
+    // instance exists.
+    const instance = self.selectedInstance();
+    const version_id = if (instance) |inst| inst.version_id else self.version.slice();
     if (version_id.len == 0) {
         self.logger.log(.warn, "launch", "版本号为空", .{});
         self.setDetail("请输入版本号，例如 26.3", .{});
@@ -1199,11 +1347,29 @@ fn startLaunch(self: *App) void {
         file.close();
     }
 
-    const username_copy = self.allocator.dupe(u8, username) catch return;
-    const version_copy = self.allocator.dupe(u8, version_id) catch {
-        self.allocator.free(username_copy);
+    var args = WorkerArgs{
+        .app = self,
+        .username = self.allocator.dupe(u8, username) catch return,
+        .version_id = undefined,
+        .check_assets = if (instance) |inst| inst.check_assets else self.config.check_assets,
+    };
+    args.version_id = self.allocator.dupe(u8, version_id) catch {
+        self.allocator.free(args.username);
         return;
     };
+
+    const jvm_source = if (instance) |inst|
+        (if (inst.jvm_args.len > 0) inst.jvm_args else self.config.jvm_args)
+    else
+        self.config.jvm_args;
+    if (jvm_source.len > 0) args.jvm_args = self.allocator.dupe(u8, jvm_source) catch "";
+
+    if (instance) |inst| {
+        if (self.store) |*store| args.game_dir = inst.minecraftDir(self.allocator, store.root) catch null;
+        if (inst.java_path.len > 0) args.java_path = self.allocator.dupe(u8, inst.java_path) catch null;
+        if (inst.memory_mb > 0) args.memory_mb = inst.memory_mb;
+    }
+    if (args.memory_mb == null) args.memory_mb = self.config.memory_mb;
 
     self.progress.mutex.lock();
     self.progress.reset();
@@ -1214,11 +1380,8 @@ fn startLaunch(self: *App) void {
     self.last_stage = .idle;
     self.last_message_len = 0;
 
-    const thread = std.Thread.spawn(.{}, workerMain, .{
-        WorkerArgs{ .app = self, .username = username_copy, .version_id = version_copy },
-    }) catch |err| {
-        self.allocator.free(username_copy);
-        self.allocator.free(version_copy);
+    const thread = std.Thread.spawn(.{}, workerMain, .{args}) catch |err| {
+        args.deinit(self.allocator);
         self.running = false;
         self.logger.log(.err, "launch", "无法创建启动线程: {s}", .{@errorName(err)});
         return;
@@ -1338,22 +1501,25 @@ fn activate(self: *App, hit: Hit) void {
             self.invalidate();
         },
         .instance => |index| {
-            if (index < self.version_ids.items.len) {
+            if (index < self.instances.len) {
                 self.selected_instance = index;
-                self.version.set(self.version_ids.items[index]);
-                self.setConfigString(&self.config.selected_instance, self.version_ids.items[index]);
+                const inst = &self.instances[index];
+                self.version.set(inst.version_id);
+                self.setConfigString(&self.config.selected_instance, inst.id);
                 self.saveConfig();
                 self.invalidate();
             }
         },
         .instance_default => {
-            if (self.selected_instance < self.version_ids.items.len) {
-                self.setConfigString(&self.config.selected_instance, self.version_ids.items[self.selected_instance]);
+            if (self.selectedInstance()) |inst| {
+                self.setConfigString(&self.config.selected_instance, inst.id);
                 self.saveConfig();
-                self.logger.log(.info, "instances", "默认实例: {s}", .{self.config.selected_instance});
+                self.logger.log(.info, "instances", "默认实例: {s}", .{inst.name});
                 self.invalidate();
             }
         },
+        .instance_new => self.createInstance(),
+        .instance_delete => self.deleteSelectedInstance(),
         .log_clear => {
             self.log_ring.mutex.lock();
             self.log_ring.head = 0;
@@ -1567,16 +1733,17 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
         std.debug.print("listVersions failed: {s}\n", .{@errorName(err)});
     }
     if (self.version.len == 0 and self.version_ids.items.len > 0) {
-        self.version.set(self.version_ids.items[0]);
+        self.version.set(self.preferredVersionId());
     }
-    if (self.config.selected_instance.len > 0) {
-        for (self.version_ids.items, 0..) |id, index| {
-            if (std.mem.eql(u8, id, self.config.selected_instance)) {
-                self.selected_instance = index;
-                break;
-            }
-        }
+
+    // Instances are the unit of launching: every launch runs inside one, with
+    // its own game directory, memory and Java settings.
+    if (mcl.instances.Store.init(allocator, self.launcher_dir)) |store| {
+        self.store = store;
+    } else |err| {
+        self.logger.log(.warn, "instances", "初始化实例目录失败: {s}", .{@errorName(err)});
     }
+    self.reloadInstances();
 
     try self.refreshJava();
 
@@ -1616,12 +1783,25 @@ const WorkerArgs = struct {
     app: *App,
     username: []const u8,
     version_id: []const u8,
+    /// Isolated game directory of the instance being launched, if any.
+    game_dir: ?[]const u8 = null,
+    java_path: ?[]const u8 = null,
+    jvm_args: []const u8 = "",
+    memory_mb: ?u32 = null,
+    check_assets: bool = true,
+
+    fn deinit(self: WorkerArgs, allocator: std.mem.Allocator) void {
+        allocator.free(self.username);
+        allocator.free(self.version_id);
+        if (self.game_dir) |dir| allocator.free(dir);
+        if (self.java_path) |path| allocator.free(path);
+        if (self.jvm_args.len > 0) allocator.free(self.jvm_args);
+    }
 };
 
 fn workerMain(args: WorkerArgs) void {
     const self = args.app;
-    defer self.allocator.free(args.username);
-    defer self.allocator.free(args.version_id);
+    defer args.deinit(self.allocator);
 
     var arena_state = std.heap.ArenaAllocator.init(self.allocator);
     defer arena_state.deinit();
@@ -1629,7 +1809,11 @@ fn workerMain(args: WorkerArgs) void {
     const outcome = pipeline.run(arena_state.allocator(), self.allocator, &self.dirs, .{
         .version_id = args.version_id,
         .username = args.username,
-        .check_assets = self.config.check_assets,
+        .game_dir = args.game_dir,
+        .java_path = args.java_path,
+        .extra_jvm_args = args.jvm_args,
+        .memory_mb = args.memory_mb,
+        .check_assets = args.check_assets,
     }, &self.progress) catch |err| {
         const name = @errorName(err);
         self.logger.log(.err, "launch", "启动失败: {s}", .{name});

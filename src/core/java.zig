@@ -51,6 +51,20 @@ pub fn parseVersionMajor(banner: []const u8) ?u32 {
     return std.fmt.parseInt(u32, version[digit_start..j], 10) catch 1;
 }
 
+/// Asks one executable for its version. Public so an explicit user-configured
+/// path can be described the same way a discovered one is.
+pub fn probeVersion(allocator: std.mem.Allocator, exe_path: []const u8) ?u32 {
+    return probe(allocator, exe_path);
+}
+
+/// Wraps a user-chosen executable, probing its major version when possible.
+pub fn fromPath(allocator: std.mem.Allocator, exe_path: []const u8) !Java {
+    const owned = try allocator.dupe(u8, exe_path);
+    errdefer allocator.free(owned);
+    const major = probe(allocator, exe_path) orelse 0;
+    return .{ .path = owned, .major = major, .meets_requirement = major != 0 };
+}
+
 fn probe(allocator: std.mem.Allocator, exe_path: []const u8) ?u32 {
     var argv = [_][]const u8{ exe_path, "-version" };
     const result = std.process.Child.run(.{

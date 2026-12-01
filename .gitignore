@@ -14,3 +14,6 @@ d2d_smoke.pdb
 
 # Third-party reference checkout (Prism Launcher sources, read-only study material)
 reference/
+
+# Local verification helpers (screenshots, window driving) — not part of the product
+tools/

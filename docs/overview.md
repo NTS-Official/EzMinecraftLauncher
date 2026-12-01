@@ -4,14 +4,15 @@
 [capy](https://github.com/capy-ui/capy)，界面全部由我们自己用 Direct2D / DirectWrite 绘制，
 视觉参照 **WinUI 3 / Fluent Design**。
 
-当前范围：离线认证、26.x 版本解析与启动、实例列表、Java 运行时检测、设置持久化、结构化日志与诊断导出。
+当前范围：离线认证、26.x 版本解析与启动、实例（隔离存档目录、独立内存/JVM 参数/Java 路径）、
+Java 运行时检测、设置持久化、结构化日志与诊断导出。
 
 ## 构建与运行
 
 ```powershell
 zig build                 # 生成 zig-out\bin\EzMinecraftLauncher.exe
 zig build run             # 直接运行
-zig build test            # 核心 51 个 + UI 11 个单元测试，无需窗口
+zig build test            # 核心 54 个 + UI 11 个单元测试，无需窗口
 ```
 
 要求 Zig 0.14.1、Windows 10/11。依赖（capy）由 `build.zig.zon` 固定到指定 commit。
@@ -43,9 +44,10 @@ src/
     assets.zig        asset index → objects 映射
     download.zig      SHA-1 校验下载（.part + 原子 rename）
     natives.zig       本地库解压（覆盖写，跳过重复条目）
-    java.zig          Java 运行时探测（MCL_JAVA → JAVA_HOME → PATH → 常见安装路径）
+    java.zig          Java 运行时探测与扫描（MCL_JAVA → JAVA_HOME → PATH → 常见安装路径）
+    instances.zig     实例存储：instances\<id>\instance.json + 隔离的 minecraft\ 目录
     launch.zig        子进程创建
-    pipeline.zig      准备阶段编排：检查 → 下载 → 校验资源 → 解压 → 启动
+    pipeline.zig      准备阶段编排：检查 → 下载 → 校验资源 → 解压 → 启动（-Xms/-Xmx 与额外 JVM 参数在此注入）
     config.zig        config.json 读写（原子写、未知字段容忍、内存钳制）
     logging.zig       结构化日志、文件轮转、监听器、诊断导出
   platform/win/       win32 平台层
@@ -74,13 +76,19 @@ src/
 | 配置 | `%APPDATA%\EzMinecraftLauncher\config.json` |
 | 日志 | `%APPDATA%\EzMinecraftLauncher\launcher.log`（轮转 `launcher.1.log` … 最多 5 个，每个 2 MiB） |
 | 诊断包 | 设置 → 日志与诊断 → 导出诊断包 |
-| 游戏数据 | 默认 `%APPDATA%\.minecraft`，可在设置页修改 |
+| 实例 | `%APPDATA%\EzMinecraftLauncher\instances\<id>\instance.json`，游戏目录为同级 `minecraft\` |
+| 游戏数据 | 默认 `%APPDATA%\.minecraft`，实例则使用各自的 `minecraft\` |
 
 ## 已知限制（后续工作）
 
-- **Mica 背景**：DWM 的 `DWMSBT_MAINWINDOW` 无法透过 `ID2D1HwndRenderTarget` 显示，当前用垂直渐变
-  模拟。真正的亚克力/Mica 需要 D3D11 `CreateSwapChainForComposition` + DirectComposition
-  （mingw 的 `dcomp.h` 目前无法翻译，需手工声明 COM 接口或运行时 `GetProcAddress`）。
+- **Mica 背景**：DWM 的 `DWMSBT_MAINWINDOW` 无法透过 `ID2D1HwndRenderTarget` 显示 —— 带重定向表面的
+  窗口由 DWM 按不透明合成，即使 `Clear(alpha 0)` 也看不到桌面背景（[Direct2D 透明清除的既有结论](https://stackoverflow.com/questions/2603276/how-do-i-clear-a-direct2d-render-target-to-fully-transparent)、
+  [`DWMWA_SYSTEMBACKDROP_TYPE` 文档](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type)）。
+  当前用垂直渐变模拟 Mica。真正的 Mica 需要 `WS_EX_NOREDIRECTIONBITMAP` 窗口 + D3D11
+  `CreateSwapChainForComposition`（或 `IDCompositionSurface`）+ 预乘 alpha 的 D2D 表面，
+  代价是窗口创建与消息循环要由我们自己持有，不能再借 capy 的窗口；mingw 的 `dcomp.h` 目前也无法
+  翻译，需手工声明 COM 接口或运行时 `GetProcAddress`（[DirectComposition 与 Direct2D 的官方建议](https://learn.microsoft.com/en-us/windows/win32/directcomp/directcomposition-portal)）。
 - **启动阻塞**：`pipeline.run` 在游戏退出前不返回，取消只在准备阶段生效；后续改为进程监控 + 可取消。
 - **版本范围**：只解析 26.x（`minecraftArguments` 旧格式不支持）。
 - **登录**：仅离线模式，没有微软账号登录。
+- **实例管理**：目前只能新建/删除/设为默认，尚不能重命名、复制或导入整合包。

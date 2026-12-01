@@ -114,6 +114,14 @@ pub const Options = struct {
     /// index. Mirrors Prism's `ReconstructAssets`, minus the `virtual` /
     /// `map_to_resources` layouts that no 26.x version uses.
     check_assets: bool = true,
+    /// Heap size in MiB. `null` leaves the JVM default in place; Prism always
+    /// passes an explicit `-Xmx`, so instances do too.
+    memory_mb: ?u32 = null,
+    /// Extra JVM arguments, whitespace separated, prepended before the
+    /// version's own arguments so they win on a conflict.
+    extra_jvm_args: []const u8 = "",
+    /// Explicit java executable; `null` asks `java.find` to pick one.
+    java_path: ?[]const u8 = null,
 };
 
 pub const Outcome = struct {
@@ -382,12 +390,30 @@ pub fn run(
     var jvm = try args_mod.expandAll(arena, jvm_raw.items, vars, &unknown);
     defer args_mod.freeAll(arena, &jvm);
 
+    // User-supplied arguments go in front: `-Xmx` must not be overridden by a
+    // version JSON that happens to carry its own heap flags.
+    var prefix_count: usize = 0;
+    if (options.memory_mb) |memory_mb| {
+        try jvm.insert(arena, prefix_count, try std.fmt.allocPrint(arena, "-Xms{d}M", .{memory_mb / 2}));
+        prefix_count += 1;
+        try jvm.insert(arena, prefix_count, try std.fmt.allocPrint(arena, "-Xmx{d}M", .{memory_mb}));
+        prefix_count += 1;
+    }
+    var extra_args = std.mem.tokenizeAny(u8, options.extra_jvm_args, " \t");
+    while (extra_args.next()) |token| {
+        try jvm.insert(arena, prefix_count, try arena.dupe(u8, token));
+        prefix_count += 1;
+    }
+
     var game_raw = try version_mod.collectArgs(arena, version.game_args, target);
     defer game_raw.deinit(arena);
     var game = try args_mod.expandAll(arena, game_raw.items, vars, &unknown);
     defer args_mod.freeAll(arena, &game);
 
-    const java = try java_mod.find(allocator, version.java_major);
+    const java = if (options.java_path) |explicit|
+        try java_mod.fromPath(allocator, explicit)
+    else
+        try java_mod.find(allocator, version.java_major);
 
     var command = try launch.build(allocator, java.path, jvm.items, version.main_class, game.items);
     errdefer command.deinit();
