@@ -1,0 +1,213 @@
+//! Win32 system integration: light/dark mode, accent colour, Mica backdrop,
+//! rounded corners and title-bar theming.
+//!
+//! All of it is best-effort by design: every function reports failure instead
+//! of throwing, because each feature is missing on some Windows build (Mica
+//! needs 22H2+, dark title bars need 1809+, accent lookup needs the DWM key).
+//! The UI degrades to an opaque background and keeps working.
+
+const std = @import("std");
+
+pub const c = @import("win32.zig").c;
+
+const HRESULT = c_long;
+const DWORD = c.DWORD;
+const HWND = c.HWND;
+
+pub const Backdrop = enum {
+    none,
+    /// `DWMSBT_MAINWINDOW` — the standard Mica used by Explorer/Settings.
+    mica,
+    /// `DWMSBT_TABBEDWINDOW` — slightly darker "Mica Alt".
+    mica_alt,
+    /// `DWMSBT_TRANSIENTWINDOW` — acrylic used by flyouts.
+    acrylic,
+};
+
+// Not present in mingw's dwmapi.h, so spell them out.
+const DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+const DWMWA_USE_IMMERSIVE_DARK_MODE_PRE_20H1 = 19;
+const DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+const DWMWA_BORDER_COLOR = 34;
+const DWMWA_SYSTEMBACKDROP_TYPE = 38;
+
+const DWMWCP_DEFAULT = 0;
+const DWMWCP_DONOTROUND = 1;
+const DWMWCP_ROUND = 2;
+const DWMWCP_ROUNDSMALL = 3;
+
+const DWMSBT_AUTO = 0;
+const DWMSBT_NONE = 1;
+const DWMSBT_MAINWINDOW = 2;
+const DWMSBT_TRANSIENTWINDOW = 3;
+const DWMSBT_TABBEDWINDOW = 4;
+
+extern "dwmapi" fn DwmSetWindowAttribute(
+    hwnd: HWND,
+    attribute: DWORD,
+    value: *const anyopaque,
+    size: DWORD,
+) callconv(.c) HRESULT;
+
+extern "dwmapi" fn DwmExtendFrameIntoClientArea(
+    hwnd: HWND,
+    margins: *const MARGINS,
+) callconv(.c) HRESULT;
+
+extern "dwmapi" fn DwmGetColorizationColor(
+    colorization: *DWORD,
+    opaque_blend: *c.BOOL,
+) callconv(.c) HRESULT;
+
+const MARGINS = extern struct {
+    left: c_int,
+    right: c_int,
+    top: c_int,
+    bottom: c_int,
+};
+
+const RRF_RT_REG_DWORD: DWORD = 0x00000010;
+const RRF_RT_REG_SZ: DWORD = 0x00000002;
+
+extern "advapi32" fn RegGetValueW(
+    hkey: ?*anyopaque,
+    sub_key: ?[*:0]const u16,
+    value: ?[*:0]const u16,
+    flags: DWORD,
+    value_type: ?*DWORD,
+    data: ?*anyopaque,
+    data_size: ?*DWORD,
+) callconv(.c) c.LONG;
+
+const ERROR_SUCCESS: c.LONG = 0;
+
+fn readDword(sub_key: [:0]const u16, value: [:0]const u16) ?DWORD {
+    var data: DWORD = 0;
+    var size: DWORD = @sizeOf(DWORD);
+    const status = RegGetValueW(
+        @ptrFromInt(@as(usize, 0x80000001)), // HKEY_CURRENT_USER
+        sub_key.ptr,
+        value.ptr,
+        RRF_RT_REG_DWORD,
+        null,
+        &data,
+        &size,
+    );
+    if (status != ERROR_SUCCESS) return null;
+    return data;
+}
+
+/// `AppsUseLightTheme`: 1 means light, 0 means dark.
+pub fn isDarkMode() bool {
+    const value = readDword(
+        std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        std.unicode.utf8ToUtf16LeStringLiteral("AppsUseLightTheme"),
+    );
+    if (value) |light| return light == 0;
+    // No key: follow the legacy "dark is the safe default for our design" rule
+    // only when the shell itself is dark.
+    return systemUsesDarkTaskbar();
+}
+
+fn systemUsesDarkTaskbar() bool {
+    const value = readDword(
+        std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        std.unicode.utf8ToUtf16LeStringLiteral("SystemUsesLightTheme"),
+    );
+    if (value) |light| return light == 0;
+    return true;
+}
+
+/// System accent as `0xRRGGBB`, or null when it cannot be determined.
+pub fn accentRgb() ?u32 {
+    // Explorer stores the Start-menu accent as 0xAABBGGRR.
+    if (readDword(
+        std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"),
+        std.unicode.utf8ToUtf16LeStringLiteral("AccentColorMenu"),
+    )) |abgr| {
+        const r: u32 = abgr & 0xFF;
+        const g: u32 = (abgr >> 8) & 0xFF;
+        const b: u32 = (abgr >> 16) & 0xFF;
+        return (r << 16) | (g << 8) | b;
+    }
+
+    // Fallback: DWM colorization, which is 0xAARRGGBB.
+    var colorization: DWORD = 0;
+    var opaque_blend: c.BOOL = 0;
+    if (DwmGetColorizationColor(&colorization, &opaque_blend) == 0) {
+        return colorization & 0xFFFFFF;
+    }
+    return null;
+}
+
+/// Set the dark/light title bar. Tries the modern attribute first because
+/// builds before 20H1 only understand the legacy one.
+pub fn setDarkTitleBar(hwnd: HWND, dark: bool) void {
+    var value: c.BOOL = if (dark) 1 else 0;
+    const size: DWORD = @sizeOf(c.BOOL);
+
+    if (DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &value, size) != 0) {
+        _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_PRE_20H1, &value, size);
+    }
+}
+
+pub const CornerPreference = enum { default, square, round, round_small };
+
+pub fn setCorners(hwnd: HWND, preference: CornerPreference) void {
+    var value: c_int = switch (preference) {
+        .default => DWMWCP_DEFAULT,
+        .square => DWMWCP_DONOTROUND,
+        .round => DWMWCP_ROUND,
+        .round_small => DWMWCP_ROUNDSMALL,
+    };
+    _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &value, @sizeOf(c_int));
+}
+
+/// Enable the Windows 11 system backdrop. Returns false when the OS refuses
+/// (pre-22H2, disabled transparency, remote session), in which case the caller
+/// must paint an opaque background.
+pub fn applyBackdrop(hwnd: HWND, backdrop: Backdrop) bool {
+    if (backdrop == .none) {
+        var none_value: c_int = DWMSBT_NONE;
+        _ = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &none_value, @sizeOf(c_int));
+        return false;
+    }
+
+    // The extended frame tells DWM the whole client area participates in the
+    // system backdrop; without it Mica is limited to the caption strip.
+    var margins = MARGINS{ .left = -1, .right = -1, .top = -1, .bottom = -1 };
+    _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+    var value: c_int = switch (backdrop) {
+        .none => DWMSBT_NONE,
+        .mica => DWMSBT_MAINWINDOW,
+        .mica_alt => DWMSBT_TABBEDWINDOW,
+        .acrylic => DWMSBT_TRANSIENTWINDOW,
+    };
+    const status = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &value, @sizeOf(c_int));
+    return status == 0;
+}
+
+/// Paint the 1px window border in the theme's colour so the window does not
+/// show a bright white outline in dark mode.
+pub fn setBorderColor(hwnd: HWND, rgb: u32) void {
+    // COLORREF is 0x00BBGGRR.
+    const r = (rgb >> 16) & 0xFF;
+    const g = (rgb >> 8) & 0xFF;
+    const b = rgb & 0xFF;
+    const colorref: DWORD = (b << 16) | (g << 8) | r;
+    _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &colorref, @sizeOf(DWORD));
+}
+
+/// True when the user asked Windows to minimise animation.
+pub fn prefersReducedMotion() bool {
+    var enabled: c.BOOL = 0;
+    // SPI_GETCLIENTAREAANIMATION = 0x1042
+    if (c.SystemParametersInfoW(0x1042, 0, &enabled, 0) != 0) return enabled == 0;
+    return false;
+}
+
+test "backdrop enum values are distinct" {
+    try std.testing.expect(Backdrop.mica != Backdrop.none);
+    try std.testing.expect(@intFromEnum(Backdrop.mica_alt) != @intFromEnum(Backdrop.mica));
+}

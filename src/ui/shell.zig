@@ -1,0 +1,1778 @@
+//! Application shell: a WinUI 3-style NavigationView with four pages
+//! (主页 / 实例 / 设置 / 日志), hand-painted with Direct2D.
+//!
+//! The shell owns the window, the theme, the config, the logger and the launch
+//! worker. Pages only describe their own layout through `pushHit`, so input
+//! routing stays in one place: `hitTest` walks the rects recorded by the last
+//! paint, and `activate` runs the matching command.
+
+const std = @import("std");
+const capy = @import("capy");
+const d2d = @import("platform").d2d;
+const system = @import("platform").system;
+const c = d2d.c;
+const tokens = @import("tokens.zig");
+const theme_mod = @import("theme.zig");
+const widgets = @import("widgets.zig");
+const mcl = @import("mcl");
+
+const config_mod = mcl.config;
+const logging = mcl.logging;
+const paths = mcl.paths;
+const pipeline = mcl.pipeline;
+const java_mod = mcl.java;
+
+const Color = d2d.Color;
+const Rect = d2d.Rect;
+const Theme = theme_mod.Theme;
+
+pub const Page = enum {
+    home,
+    instances,
+    settings,
+    logs,
+
+    fn title(self: Page) []const u8 {
+        return switch (self) {
+            .home => "主页",
+            .instances => "实例",
+            .settings => "设置",
+            .logs => "日志",
+        };
+    }
+
+    fn subtitle(self: Page) []const u8 {
+        return switch (self) {
+            .home => "离线模式 · Minecraft 26.x",
+            .instances => "管理已安装的版本与隔离目录",
+            .settings => "外观、账户、Java 与日志",
+            .logs => "启动过程与运行日志",
+        };
+    }
+
+    fn icon(self: Page) []const u8 {
+        return switch (self) {
+            // Segoe Fluent Icons: Home, Library, Settings, Page.
+            .home => "\u{E80F}",
+            .instances => "\u{E8F1}",
+            .settings => "\u{E713}",
+            .logs => "\u{E7C3}",
+        };
+    }
+};
+
+const nav_pages = [_]Page{ .home, .instances, .settings, .logs };
+
+/// Every interactive element of the current frame. Rebuilt by each paint.
+const Hit = union(enum) {
+    nav: Page,
+    launch,
+    cancel,
+    username,
+    version,
+    game_root,
+    memory,
+    theme: theme_mod.Request,
+    check_assets,
+    export_diag,
+    refind_java,
+    log_level: u8,
+    instance: usize,
+    instance_launch,
+    instance_default,
+    log_clear,
+    log_autoscroll,
+    memory_dec,
+    memory_inc,
+};
+
+const HitRect = struct {
+    rect: Rect,
+    hit: Hit,
+};
+
+const Focus = union(enum) {
+    none,
+    username,
+    version,
+    game_root,
+    memory,
+};
+
+// ------------------------------------------------------------------ text field
+
+const TextField = struct {
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+    caret: usize = 0,
+
+    fn init(text: []const u8) TextField {
+        var field = TextField{};
+        field.set(text);
+        return field;
+    }
+
+    fn slice(self: *const TextField) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn set(self: *TextField, text: []const u8) void {
+        const n = @min(text.len, self.buf.len);
+        @memcpy(self.buf[0..n], text[0..n]);
+        self.len = n;
+        self.caret = n;
+    }
+
+    fn insert(self: *TextField, ch: u8) void {
+        if (self.len == self.buf.len) return;
+        std.mem.copyBackwards(u8, self.buf[self.caret + 1 .. self.len + 1], self.buf[self.caret..self.len]);
+        self.buf[self.caret] = ch;
+        self.len += 1;
+        self.caret += 1;
+    }
+
+    fn backspace(self: *TextField) void {
+        if (self.caret == 0) return;
+        std.mem.copyForwards(u8, self.buf[self.caret - 1 .. self.len - 1], self.buf[self.caret..self.len]);
+        self.caret -= 1;
+        self.len -= 1;
+    }
+
+    fn deleteForward(self: *TextField) void {
+        if (self.caret >= self.len) return;
+        std.mem.copyForwards(u8, self.buf[self.caret .. self.len - 1], self.buf[self.caret + 1 .. self.len]);
+        self.len -= 1;
+    }
+
+    fn toInt(self: *const TextField) ?u32 {
+        return std.fmt.parseInt(u32, self.slice(), 10) catch null;
+    }
+};
+
+// --------------------------------------------------------------------- log ring
+
+const LogRing = struct {
+    const max_lines = 400;
+    const line_len = 256;
+
+    mutex: std.Thread.Mutex = .{},
+    buf: [max_lines][line_len]u8 = undefined,
+    lens: [max_lines]u16 = [_]u16{0} ** max_lines,
+    head: usize = 0,
+    count: usize = 0,
+
+    fn push(self: *LogRing, line: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const index = (self.head + self.count) % max_lines;
+        const n = @min(line.len, line_len);
+        @memcpy(self.buf[index][0..n], line[0..n]);
+        self.lens[index] = @intCast(n);
+
+        if (self.count < max_lines) {
+            self.count += 1;
+        } else {
+            self.head = (self.head + 1) % max_lines;
+        }
+    }
+
+    fn get(self: *const LogRing, index: usize) []const u8 {
+        if (index >= self.count) return "";
+        const slot = (self.head + index) % max_lines;
+        return self.buf[slot][0..self.lens[slot]];
+    }
+};
+
+fn onLogRecord(ctx: *anyopaque, record: logging.Record) void {
+    const ring: *LogRing = @ptrCast(@alignCast(ctx));
+
+    var stamp_buf: [32]u8 = undefined;
+    const stamp = logging.formatTimestamp(&stamp_buf, record.timestamp_ms);
+    // "HH:MM:SS" is enough on screen; the file keeps the full timestamp.
+    const clock = if (stamp.len >= 19) stamp[11..19] else stamp;
+
+    var line_buf: [LogRing.line_len]u8 = undefined;
+    const line = std.fmt.bufPrint(&line_buf, "{s} {s:<5} {s} · {s}", .{
+        clock,
+        record.level.label(),
+        record.scope,
+        record.message,
+    }) catch line_buf[0..0];
+    ring.push(line);
+}
+
+// ------------------------------------------------------------------------- app
+
+pub const Options = struct {
+    version: []const u8 = "",
+    username: []const u8 = "",
+    root: ?[]const u8 = null,
+};
+
+var g_app: ?*App = null;
+
+pub const App = struct {
+    allocator: std.mem.Allocator,
+    dirs: paths.GameDirs,
+    config: config_mod.Config,
+    config_path: []const u8 = "",
+    launcher_dir: []const u8 = "",
+    logger: logging.Logger,
+    theme: Theme,
+    page: Page = .home,
+    hwnd: c.HWND = null,
+
+    // interaction
+    hits: std.ArrayListUnmanaged(HitRect) = .{},
+    hot: ?Hit = null,
+    pressed: ?Hit = null,
+    focus: Focus = .none,
+    caret_on: bool = true,
+    caret_at_ms: i64 = 0,
+
+    // fields
+    username: TextField,
+    version: TextField,
+    game_root: TextField,
+    memory: TextField,
+
+    // data
+    version_ids: std.ArrayListUnmanaged([]const u8) = .{},
+    selected_instance: usize = 0,
+    java_line: []const u8 = "",
+    java_major: u32 = 0,
+
+    // logging
+    log_ring: LogRing = .{},
+    log_scroll: usize = 0,
+    log_autoscroll: bool = true,
+    log_level: u8 = 1,
+
+    // launch worker
+    progress: pipeline.Progress = .{},
+    worker: ?std.Thread = null,
+    running: bool = false,
+    last_stage: pipeline.Stage = .idle,
+    last_message_len: usize = 0,
+    detail_buf: [512]u8 = undefined,
+    detail_len: usize = 0,
+
+    prev_proc: c.WNDPROC = null,
+    renderer: d2d.Renderer = undefined,
+    has_renderer: bool = false,
+    dirty: bool = true,
+    scale: f32 = 1,
+    mica: bool = false,
+    layout_width: f32 = 0,
+    layout_height: f32 = 0,
+    memory_label_buf: [24]u8 = undefined,
+
+    const design_width: f32 = 1000;
+    const design_height: f32 = 680;
+    const nav_width: f32 = 220;
+
+// ------------------------------------------------------------------- lifecycle
+
+fn launcherDir(allocator: std.mem.Allocator) ![]u8 {
+    const appdata = std.process.getEnvVarOwned(allocator, "APPDATA") catch {
+        return allocator.dupe(u8, ".");
+    };
+    defer allocator.free(appdata);
+    return std.fs.path.join(allocator, &.{ appdata, "EzMinecraftLauncher" });
+}
+
+fn toHwnd(pointer: anytype) c.HWND {
+    // capy's HWND is zigwin32's `*opaque{}` (alignment 1) while the cimport type
+    // is an extern struct (alignment 4); real HWNDs are 2-byte aligned, so the
+    // alignment check has to be off.
+    @setRuntimeSafety(false);
+    return @ptrFromInt(@intFromPtr(pointer));
+}
+
+fn resizeToDesignSize(hwnd: c.HWND) void {
+    const dpi = d2d.windowDpi(hwnd);
+    const scale: f32 = @as(f32, @floatFromInt(dpi)) / 96.0;
+
+    var window_rect: c.RECT = undefined;
+    var client_rect: c.RECT = undefined;
+    if (c.GetWindowRect(hwnd, &window_rect) == 0) return;
+    if (c.GetClientRect(hwnd, &client_rect) == 0) return;
+
+    const frame_w: f32 = @floatFromInt((window_rect.right - window_rect.left) - (client_rect.right - client_rect.left));
+    const frame_h: f32 = @floatFromInt((window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top));
+
+    var width: c_int = @intFromFloat(App.design_width * scale + frame_w);
+    var height: c_int = @intFromFloat(App.design_height * scale + frame_h);
+
+    var work: c.RECT = undefined;
+    if (c.SystemParametersInfoW(c.SPI_GETWORKAREA, 0, &work, 0) != 0) {
+        width = @min(width, work.right - work.left);
+        height = @min(height, work.bottom - work.top);
+    }
+
+    const x = @divTrunc((work.right - work.left) - width, 2) + work.left;
+    const y = @divTrunc((work.bottom - work.top) - height, 2) + work.top;
+
+    _ = c.SetWindowPos(
+        hwnd,
+        null,
+        x,
+        y,
+        width,
+        height,
+        c.SWP_NOZORDER | c.SWP_NOACTIVATE | c.SWP_FRAMECHANGED,
+    );
+}
+
+fn shutdown(self: *App) void {
+    self.saveConfig();
+    logging.global = null;
+    self.logger.deinit();
+    if (self.has_renderer) self.renderer.deinit();
+    for (self.version_ids.items) |id| self.allocator.free(id);
+    self.version_ids.deinit(self.allocator);
+    self.hits.deinit(self.allocator);
+    self.progress.deinit(self.allocator);
+    self.dirs.deinit();
+    self.config.deinit(self.allocator);
+    self.allocator.free(self.config_path);
+    self.allocator.free(self.launcher_dir);
+    self.allocator.destroy(self);
+    g_app = null;
+}
+
+fn setConfigString(self: *App, field: *[]const u8, value: []const u8) void {
+    if (std.mem.eql(u8, field.*, value)) return;
+    const copy = self.allocator.dupe(u8, value) catch return;
+    if (field.*.len > 0) self.allocator.free(field.*);
+    field.* = copy;
+}
+
+fn saveConfig(self: *App) void {
+    self.setConfigString(&self.config.username, self.username.slice());
+    self.config.theme = switch (self.theme.request) {
+        .system => .system,
+        .light => .light,
+        .dark => .dark,
+    };
+    self.setConfigString(&self.config.game_root, self.dirs.root);
+    self.config.memory_mb = self.memory.toInt() orelse self.config.memory_mb;
+    self.config.log_level = @enumFromInt(@min(self.log_level, 3));
+    if (self.version_ids.items.len > 0 and self.selected_instance < self.version_ids.items.len) {
+        self.setConfigString(&self.config.selected_instance, self.version_ids.items[self.selected_instance]);
+    }
+    config_mod.save(self.allocator, self.config, self.config_path) catch |err| {
+        self.logger.log(.warn, "config", "保存配置失败: {s}", .{@errorName(err)});
+    };
+}
+
+fn resetMemoryField(self: *App) !void {
+    var buf: [32]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "{d}", .{self.config.memory_mb});
+    self.memory.set(text);
+}
+
+/// Major version the currently typed version id asks for, if the JSON can be
+/// parsed. Used to pick the right runtime instead of "whatever comes first".
+fn requiredJavaMajor(self: *App) ?u32 {
+    const id = self.version.slice();
+    if (id.len == 0) return null;
+
+    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena_state.deinit();
+
+    const path = self.dirs.versionJson(id) catch return null;
+    defer self.dirs.allocator.free(path);
+
+    const raw = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 8 * 1024 * 1024) catch return null;
+    const parsed = mcl.version.parse(arena_state.allocator(), raw) catch return null;
+    return parsed.java_major;
+}
+
+fn memoryLabel(self: *App) []const u8 {
+    const value = self.memory.toInt() orelse self.config.memory_mb;
+    return std.fmt.bufPrint(&self.memory_label_buf, "{d} MB", .{value}) catch "2048 MB";
+}
+
+fn refreshJava(self: *App) !void {
+    if (self.java_line.len > 0) self.allocator.free(self.java_line);
+
+    const required = self.requiredJavaMajor();
+    var result = java_mod.find(self.allocator, required) catch |err| {
+        self.java_line = try std.fmt.allocPrint(self.allocator, "未找到可用的 Java（{s}）", .{@errorName(err)});
+        self.java_major = 0;
+        return;
+    };
+    defer result.deinit(self.allocator);
+
+    self.java_major = result.major;
+    self.java_line = try std.fmt.allocPrint(self.allocator, "{s}（Java {d}）", .{ result.path, result.major });
+    self.logger.log(.info, "java", "检测到 Java {d}: {s}", .{ result.major, result.path });
+}
+
+// ----------------------------------------------------------------------- frame
+
+fn tick(self: *App) void {
+    self.pollWorker();
+
+    const now = std.time.milliTimestamp();
+    if (now - self.caret_at_ms > 530) {
+        self.caret_at_ms = now;
+        self.caret_on = !self.caret_on;
+        if (self.focus != .none) self.invalidate();
+    }
+
+    if (self.log_autoscroll) self.log_scroll = 0;
+
+    if (self.dirty) {
+        self.dirty = false;
+        _ = c.InvalidateRect(self.hwnd, null, 0);
+    }
+}
+
+fn invalidate(self: *App) void {
+    self.dirty = true;
+}
+
+    const Size = struct { w: f32, h: f32 };
+
+fn clientSize(self: *App) Size {
+    var rect: c.RECT = undefined;
+    _ = c.GetClientRect(self.hwnd, &rect);
+    return .{
+        .w = @floatFromInt(@max(rect.right - rect.left, 1)),
+        .h = @floatFromInt(@max(rect.bottom - rect.top, 1)),
+    };
+}
+
+fn pushHit(self: *App, rect: Rect, hit: Hit) void {
+    self.hits.append(self.allocator, .{ .rect = rect, .hit = hit }) catch {};
+}
+
+fn hitTest(self: *App, x: f32, y: f32) ?Hit {
+    var index = self.hits.items.len;
+    while (index > 0) {
+        index -= 1;
+        const entry = self.hits.items[index];
+        if (entry.rect.contains(x, y)) return entry.hit;
+    }
+    return null;
+}
+
+fn sameHit(a: ?Hit, b: ?Hit) bool {
+    const left = a orelse return b == null;
+    const right = b orelse return false;
+    return std.meta.eql(left, right);
+}
+
+// ---------------------------------------------------------------------- paint
+
+fn paint(self: *App) void {
+    const size = self.clientSize();
+    self.scale = @as(f32, @floatFromInt(d2d.windowDpi(self.hwnd))) / 96.0;
+    if (self.scale <= 0) self.scale = 1;
+    const u = self.scale;
+
+    self.layout_width = size.w;
+    self.layout_height = size.h;
+    self.hits.clearRetainingCapacity();
+
+    const r = &self.renderer;
+
+    // Mica-like backdrop: a restrained vertical gradient instead of a flat fill.
+    r.begin(self.theme.backdropTop().withAlpha(1.0));
+    r.fillVerticalGradient(
+        .{ .x = 0, .y = 0, .w = size.w, .h = size.h },
+        self.theme.backdropTop(),
+        self.theme.backdropBottom(),
+    );
+
+    self.paintNav(u, size.h);
+    self.paintContent(u, size);
+    _ = r.end();
+}
+
+fn paintNav(self: *App, u: f32, height: f32) void {
+    const r = &self.renderer;
+    const p = &self.theme.palette;
+    const nav_w = App.nav_width * u;
+
+    // The rail sits on a slightly raised surface, like WinUI's NavigationView.
+    r.fillRect(.{ .x = 0, .y = 0, .w = nav_w, .h = height }, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.12 else 0.03));
+    r.fillRect(.{ .x = nav_w - u, .y = 0, .w = u, .h = height }, theme_mod.color(p.divider));
+
+    // Brand row: accent square + product name.
+    const badge = Rect{ .x = 16 * u, .y = 20 * u, .w = 28 * u, .h = 28 * u };
+    r.fillRound(badge, 6 * u, theme_mod.color(p.accent.base));
+    widgets.label(r, &self.theme, badge, "Ez", tokens.typography.body_strong, theme_mod.color(p.accent.text_on_accent), u, .center);
+    widgets.label(
+        r,
+        &self.theme,
+        .{ .x = badge.right() + 10 * u, .y = badge.y, .w = nav_w - badge.right() - 20 * u, .h = badge.h },
+        "EzMinecraft",
+        tokens.typography.body_strong,
+        theme_mod.color(p.text_primary),
+        u,
+        .left,
+    );
+
+    // Navigation items.
+    var y = 78 * u;
+    for (nav_pages) |page| {
+        const rect = Rect{ .x = 8 * u, .y = y, .w = nav_w - 16 * u, .h = tokens.sizes.nav_item_height * u };
+        const selected = self.page == page;
+        const state = widgets.NavState{
+            .selected = selected,
+            .hovered = sameHit(self.hot, .{ .nav = page }),
+            .pressed = sameHit(self.pressed, .{ .nav = page }),
+        };
+        widgets.navItem(r, &self.theme, rect, page.icon(), page.title(), state, u);
+        self.pushHit(rect, .{ .nav = page });
+        y += tokens.sizes.nav_item_height * u + 2 * u;
+    }
+
+    // Footer: installed version count.
+    var footer_buf: [64]u8 = undefined;
+    const footer = std.fmt.bufPrint(&footer_buf, "已安装 {d} 个 26.x 版本", .{self.version_ids.items.len}) catch "";
+    widgets.label(
+        r,
+        &self.theme,
+        .{ .x = 16 * u, .y = height - 34 * u, .w = nav_w - 24 * u, .h = 20 * u },
+        footer,
+        tokens.typography.caption,
+        theme_mod.color(p.text_tertiary),
+        u,
+        .left,
+    );
+}
+
+fn paintContent(self: *App, u: f32, size: Size) void {
+    const r = &self.renderer;
+    const p = &self.theme.palette;
+
+    const left = App.nav_width * u;
+    const padding = 24 * u;
+    const content = Rect{
+        .x = left + padding,
+        .y = padding,
+        .w = size.w - left - padding * 2,
+        .h = size.h - padding * 2,
+    };
+
+    // Header
+    const title_h = 44 * u;
+    widgets.label(
+        r,
+        &self.theme,
+        .{ .x = content.x, .y = content.y + 4 * u, .w = content.w * 0.5, .h = title_h },
+        self.page.title(),
+        tokens.typography.title,
+        theme_mod.color(p.text_primary),
+        u,
+        .left,
+    );
+    widgets.label(
+        r,
+        &self.theme,
+        .{ .x = content.x + content.w * 0.5, .y = content.y + 4 * u, .w = content.w * 0.5, .h = title_h },
+        self.page.subtitle(),
+        tokens.typography.body,
+        theme_mod.color(p.text_tertiary),
+        u,
+        .right,
+    );
+
+    const body = Rect{
+        .x = content.x,
+        .y = content.y + title_h + 12 * u,
+        .w = content.w,
+        .h = content.h - title_h - 12 * u,
+    };
+
+    switch (self.page) {
+        .home => self.paintHome(u, body),
+        .instances => self.paintInstances(u, body),
+        .settings => self.paintSettings(u, body),
+        .logs => self.paintLogs(u, body),
+    }
+}
+
+fn cardTitle(self: *App, r: *d2d.Renderer, rect: Rect, text: []const u8, u: f32) void {
+    widgets.label(
+        r,
+        &self.theme,
+        rect,
+        text,
+        tokens.typography.body_strong,
+        theme_mod.color(self.theme.palette.text_primary),
+        u,
+        .left,
+    );
+}
+
+/// Single-line text that gets an ellipsis instead of hard clipping — long java
+/// paths and directories are the common case here.
+fn labelElided(
+    self: *App,
+    r: *d2d.Renderer,
+    rect: Rect,
+    text: []const u8,
+    style: tokens.TypeStyle,
+    color_value: Color,
+    u: f32,
+) void {
+    var buf: [512]u8 = undefined;
+    const clipped = widgets.elide(r, text, rect.w, style.size * u, .ui, &buf);
+    widgets.label(r, &self.theme, rect, clipped, style, color_value, u, .left);
+}
+
+fn formLabel(self: *App, r: *d2d.Renderer, rect: Rect, text: []const u8, u: f32) void {
+    widgets.label(
+        r,
+        &self.theme,
+        rect,
+        text,
+        tokens.typography.body,
+        theme_mod.color(self.theme.palette.text_secondary),
+        u,
+        .left,
+    );
+}
+
+// ------------------------------------------------------------------ home page
+
+fn paintHome(self: *App, u: f32, body: Rect) void {
+    const r = &self.renderer;
+    const p = &self.theme.palette;
+    const gap = 12 * u;
+    const card_w = body.w;
+
+    // ---- launch card
+    const launch_card = Rect{ .x = body.x, .y = body.y, .w = card_w, .h = 232 * u };
+    widgets.card(r, &self.theme, launch_card, u, false);
+    const inner = launch_card.inset(20 * u);
+
+    self.cardTitle(r, .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 22 * u }, "启动游戏", u);
+
+    const label_w = 76 * u;
+    const field_h = tokens.sizes.control_height * u;
+    var y = inner.y + 32 * u;
+
+    self.formLabel(r, .{ .x = inner.x, .y = y, .w = label_w, .h = field_h }, "用户名", u);
+    const user_rect = Rect{ .x = inner.x + label_w, .y = y, .w = inner.w - label_w, .h = field_h };
+    widgets.textBox(r, &self.theme, user_rect, self.username.slice(), "离线用户名", if (self.focus == .username and self.caret_on) self.username.caret else null, .{
+        .focused = self.focus == .username,
+        .hovered = sameHit(self.hot, .username),
+    }, u);
+    self.pushHit(user_rect, .username);
+    y += field_h + gap;
+
+    self.formLabel(r, .{ .x = inner.x, .y = y, .w = label_w, .h = field_h }, "游戏版本", u);
+    const version_rect = Rect{ .x = inner.x + label_w, .y = y, .w = inner.w - label_w, .h = field_h };
+    widgets.textBox(r, &self.theme, version_rect, self.version.slice(), "例如 26.3", if (self.focus == .version and self.caret_on) self.version.caret else null, .{
+        .focused = self.focus == .version,
+        .hovered = sameHit(self.hot, .version),
+    }, u);
+    self.pushHit(version_rect, .version);
+    y += field_h + gap;
+
+    const busy = self.running and !self.progress.finished;
+    const launch_rect = Rect{ .x = inner.x, .y = y, .w = 120 * u, .h = field_h };
+    widgets.button(r, &self.theme, launch_rect, "启动游戏", .accent, .{
+        .hovered = sameHit(self.hot, .launch),
+        .pressed = sameHit(self.pressed, .launch),
+        .disabled = busy or self.username.slice().len == 0 or self.version.slice().len == 0,
+    }, u);
+    self.pushHit(launch_rect, .launch);
+
+    const cancel_rect = Rect{ .x = launch_rect.right() + 8 * u, .y = y, .w = 96 * u, .h = field_h };
+    widgets.button(r, &self.theme, cancel_rect, "取消", .standard, .{
+        .hovered = sameHit(self.hot, .cancel),
+        .pressed = sameHit(self.pressed, .cancel),
+        .disabled = !busy,
+    }, u);
+    self.pushHit(cancel_rect, .cancel);
+
+    const status = self.statusText();
+    widgets.label(
+        r,
+        &self.theme,
+        .{ .x = cancel_rect.right() + 12 * u, .y = y, .w = inner.right() - cancel_rect.right() - 12 * u, .h = field_h },
+        status,
+        tokens.typography.body,
+        theme_mod.color(self.statusColor()),
+        u,
+        .left,
+    );
+
+    y += field_h + 12 * u;
+    const track = Rect{ .x = inner.x, .y = y, .w = inner.w, .h = tokens.sizes.progress_bar_height * u };
+    widgets.progressBar(r, &self.theme, track, self.progressFraction(), u);
+    if (self.detail_len > 0) {
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = inner.x, .y = y + 8 * u, .w = inner.w, .h = 18 * u },
+            self.detail_buf[0..self.detail_len],
+            tokens.typography.caption,
+            theme_mod.color(p.text_tertiary),
+            u,
+            .left,
+        );
+    }
+
+    // ---- environment card
+    const env_card = Rect{ .x = body.x, .y = launch_card.bottom() + gap, .w = card_w, .h = 132 * u };
+    widgets.card(r, &self.theme, env_card, u, false);
+    const env = env_card.inset(20 * u);
+    self.cardTitle(r, .{ .x = env.x, .y = env.y, .w = env.w, .h = 22 * u }, "运行环境", u);
+
+    const rows = [_]struct { key: []const u8, value: []const u8 }{
+        .{ .key = "Java", .value = self.java_line },
+        .{ .key = "内存", .value = self.memoryLabel() },
+        .{ .key = "游戏目录", .value = self.dirs.root },
+    };
+    var row_y = env.y + 28 * u;
+    for (rows) |row| {
+        self.formLabel(r, .{ .x = env.x, .y = row_y, .w = 76 * u, .h = 22 * u }, row.key, u);
+        self.labelElided(
+            r,
+            .{ .x = env.x + 76 * u, .y = row_y, .w = env.w - 76 * u, .h = 22 * u },
+            row.value,
+            tokens.typography.caption,
+            theme_mod.color(p.text_secondary),
+            u,
+        );
+        row_y += 24 * u;
+    }
+}
+
+// ------------------------------------------------------------- instances page
+
+fn paintInstances(self: *App, u: f32, body: Rect) void {
+    const r = &self.renderer;
+    const p = &self.theme.palette;
+    const gap = 12 * u;
+    const list_w = @min(320 * u, body.w * 0.42);
+
+    const list_card = Rect{ .x = body.x, .y = body.y, .w = list_w, .h = body.h };
+    widgets.card(r, &self.theme, list_card, u, false);
+    const list_inner = list_card.inset(12 * u);
+    self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w, .h = 22 * u }, "已安装版本", u);
+
+    const rows_area = Rect{
+        .x = list_inner.x,
+        .y = list_inner.y + 30 * u,
+        .w = list_inner.w,
+        .h = list_inner.h - 30 * u,
+    };
+    const row_h = 44 * u;
+    const visible = @max(@as(usize, @intFromFloat(@floor(rows_area.h / row_h))), 1);
+
+    if (self.version_ids.items.len == 0) {
+        widgets.label(
+            r,
+            &self.theme,
+            rows_area,
+            "没有找到 26.x 版本",
+            tokens.typography.body,
+            theme_mod.color(p.text_tertiary),
+            u,
+            .left,
+        );
+    } else {
+        var index: usize = 0;
+        while (index < self.version_ids.items.len and index < visible) : (index += 1) {
+            const id = self.version_ids.items[index];
+            const rect = Rect{ .x = rows_area.x, .y = rows_area.y + @as(f32, @floatFromInt(index)) * row_h, .w = rows_area.w, .h = row_h - 2 * u };
+            widgets.listRow(r, &self.theme, rect, .{
+                .selected = index == self.selected_instance,
+                .hovered = sameHit(self.hot, .{ .instance = index }),
+            }, u);
+
+            widgets.label(
+                r,
+                &self.theme,
+                .{ .x = rect.x + 12 * u, .y = rect.y + 6 * u, .w = rect.w - 24 * u, .h = 18 * u },
+                id,
+                tokens.typography.body_strong,
+                theme_mod.color(if (index == self.selected_instance) p.text_primary else p.text_secondary),
+                u,
+                .left,
+            );
+            widgets.label(
+                r,
+                &self.theme,
+                .{ .x = rect.x + 12 * u, .y = rect.y + 24 * u, .w = rect.w - 24 * u, .h = 16 * u },
+                if (std.mem.eql(u8, id, self.config.selected_instance)) "默认实例" else "离线实例",
+                tokens.typography.caption,
+                theme_mod.color(p.text_tertiary),
+                u,
+                .left,
+            );
+            self.pushHit(rect, .{ .instance = index });
+        }
+        widgets.scrollbar(r, &self.theme, rows_area, 0, visible, self.version_ids.items.len, u);
+    }
+
+    // ---- detail panel
+    const detail = Rect{
+        .x = list_card.right() + gap,
+        .y = body.y,
+        .w = body.w - list_w - gap,
+        .h = body.h,
+    };
+    widgets.card(r, &self.theme, detail, u, false);
+    const inner = detail.inset(20 * u);
+
+    const selected_id = if (self.version_ids.items.len > 0 and self.selected_instance < self.version_ids.items.len)
+        self.version_ids.items[self.selected_instance]
+    else
+        "（未选择）";
+
+    widgets.label(
+        r,
+        &self.theme,
+        .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 32 * u },
+        selected_id,
+        tokens.typography.subtitle,
+        theme_mod.color(p.text_primary),
+        u,
+        .left,
+    );
+
+    var line_buf: [512]u8 = undefined;
+    const version_dir = std.fmt.bufPrint(&line_buf, "{s}\\{s}", .{ self.dirs.versions, selected_id }) catch "";
+    self.labelElided(
+        r,
+        .{ .x = inner.x, .y = inner.y + 38 * u, .w = inner.w, .h = 20 * u },
+        version_dir,
+        tokens.typography.caption,
+        theme_mod.color(p.text_tertiary),
+        u,
+    );
+
+    widgets.divider(r, &self.theme, .{ .x = inner.x, .y = inner.y + 66 * u, .w = inner.w, .h = u }, u);
+
+    const env_rows = [_]struct { key: []const u8, value: []const u8 }{
+        .{ .key = "Java", .value = self.java_line },
+        .{ .key = "内存", .value = self.memoryLabel() },
+        .{ .key = "资源校验", .value = if (self.config.check_assets) "启动时校验" else "跳过" },
+    };
+    var row_y = inner.y + 80 * u;
+    for (env_rows) |row| {
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = 22 * u }, row.key, u);
+        self.labelElided(
+            r,
+            .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = 22 * u },
+            row.value,
+            tokens.typography.caption,
+            theme_mod.color(p.text_secondary),
+            u,
+        );
+        row_y += 24 * u;
+    }
+
+    const button_h = tokens.sizes.control_height * u;
+    const launch_rect = Rect{ .x = inner.x, .y = inner.bottom() - button_h, .w = 120 * u, .h = button_h };
+    const busy = self.running and !self.progress.finished;
+    widgets.button(r, &self.theme, launch_rect, "启动此实例", .accent, .{
+        .hovered = sameHit(self.hot, .instance_launch),
+        .disabled = busy or self.version_ids.items.len == 0,
+    }, u);
+    self.pushHit(launch_rect, .instance_launch);
+
+    const default_rect = Rect{ .x = launch_rect.right() + 8 * u, .y = launch_rect.y, .w = 120 * u, .h = button_h };
+    widgets.button(r, &self.theme, default_rect, "设为默认", .standard, .{
+        .hovered = sameHit(self.hot, .instance_default),
+        .disabled = self.version_ids.items.len == 0,
+    }, u);
+    self.pushHit(default_rect, .instance_default);
+}
+
+// -------------------------------------------------------------- settings page
+
+fn paintSettings(self: *App, u: f32, body: Rect) void {
+    const r = &self.renderer;
+    const p = &self.theme.palette;
+    const gap = 12 * u;
+
+    const left_w = body.w * 0.5 - gap * 0.5;
+    const right_x = body.x + left_w + gap;
+
+    // ---- appearance
+    const look = Rect{ .x = body.x, .y = body.y, .w = left_w, .h = 156 * u };
+    widgets.card(r, &self.theme, look, u, false);
+    const look_inner = look.inset(20 * u);
+    self.cardTitle(r, .{ .x = look_inner.x, .y = look_inner.y, .w = look_inner.w, .h = 22 * u }, "外观", u);
+
+    self.formLabel(r, .{ .x = look_inner.x, .y = look_inner.y + 32 * u, .w = 76 * u, .h = 32 * u }, "主题", u);
+    const theme_requests = [_]struct { request: theme_mod.Request, label: []const u8 }{
+        .{ .request = .system, .label = "跟随系统" },
+        .{ .request = .light, .label = "浅色" },
+        .{ .request = .dark, .label = "深色" },
+    };
+    var x = look_inner.x + 76 * u;
+    const theme_button_w = @max(@min((look_inner.w - 76 * u - 16 * u) / 3, 110 * u), 64 * u);
+    for (theme_requests) |entry| {
+        const rect = Rect{ .x = x, .y = look_inner.y + 32 * u, .w = theme_button_w, .h = 32 * u };
+        widgets.button(r, &self.theme, rect, entry.label, if (self.theme.request == entry.request) .accent else .standard, .{
+            .hovered = sameHit(self.hot, .{ .theme = entry.request }),
+        }, u);
+        self.pushHit(rect, .{ .theme = entry.request });
+        x += theme_button_w + 8 * u;
+    }
+
+    // accent swatch
+    const swatch = Rect{ .x = look_inner.x, .y = look_inner.y + 76 * u, .w = 24 * u, .h = 24 * u };
+    r.fillRound(swatch, 4 * u, theme_mod.color(p.accent.base));
+    var accent_buf: [32]u8 = undefined;
+    const accent_text = std.fmt.bufPrint(&accent_buf, "强调色 #{X:0>6}", .{@as(u24, @intCast((@as(u32, self.theme.accent.r) << 16) | (@as(u32, self.theme.accent.g) << 8) | self.theme.accent.b))}) catch "";
+    widgets.label(
+        r,
+        &self.theme,
+        .{ .x = swatch.right() + 10 * u, .y = swatch.y, .w = look_inner.w - 40 * u, .h = 24 * u },
+        accent_text,
+        tokens.typography.caption,
+        theme_mod.color(p.text_secondary),
+        u,
+        .left,
+    );
+
+    // ---- account
+    const account = Rect{ .x = body.x, .y = look.bottom() + gap, .w = left_w, .h = 104 * u };
+    widgets.card(r, &self.theme, account, u, false);
+    const acc_inner = account.inset(20 * u);
+    self.cardTitle(r, .{ .x = acc_inner.x, .y = acc_inner.y, .w = acc_inner.w, .h = 22 * u }, "账户", u);
+    self.formLabel(r, .{ .x = acc_inner.x, .y = acc_inner.y + 30 * u, .w = 76 * u, .h = 32 * u }, "用户名", u);
+    const user_rect = Rect{ .x = acc_inner.x + 76 * u, .y = acc_inner.y + 30 * u, .w = acc_inner.w - 76 * u, .h = 32 * u };
+    widgets.textBox(r, &self.theme, user_rect, self.username.slice(), "离线用户名", if (self.focus == .username and self.caret_on) self.username.caret else null, .{
+        .focused = self.focus == .username,
+        .hovered = sameHit(self.hot, .username),
+    }, u);
+    self.pushHit(user_rect, .username);
+
+    // ---- game
+    const game = Rect{ .x = body.x, .y = account.bottom() + gap, .w = left_w, .h = 200 * u };
+    widgets.card(r, &self.theme, game, u, false);
+    const game_inner = game.inset(20 * u);
+    self.cardTitle(r, .{ .x = game_inner.x, .y = game_inner.y, .w = game_inner.w, .h = 22 * u }, "游戏", u);
+
+    self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 30 * u, .w = 76 * u, .h = 32 * u }, "游戏目录", u);
+    const root_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 30 * u, .w = game_inner.w - 76 * u, .h = 32 * u };
+    widgets.textBox(r, &self.theme, root_rect, self.game_root.slice(), "…\\.minecraft", if (self.focus == .game_root and self.caret_on) self.game_root.caret else null, .{
+        .focused = self.focus == .game_root,
+        .hovered = sameHit(self.hot, .game_root),
+    }, u);
+    self.pushHit(root_rect, .game_root);
+
+    self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 74 * u, .w = 76 * u, .h = 32 * u }, "内存 (MB)", u);
+    const mem_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 74 * u, .w = 120 * u, .h = 32 * u };
+    widgets.textBox(r, &self.theme, mem_rect, self.memory.slice(), "2048", if (self.focus == .memory and self.caret_on) self.memory.caret else null, .{
+        .focused = self.focus == .memory,
+        .hovered = sameHit(self.hot, .memory),
+    }, u);
+    self.pushHit(mem_rect, .memory);
+
+    const dec_rect = Rect{ .x = mem_rect.right() + 8 * u, .y = mem_rect.y, .w = 32 * u, .h = 32 * u };
+    widgets.button(r, &self.theme, dec_rect, "−", .standard, .{ .hovered = sameHit(self.hot, .memory_dec) }, u);
+    self.pushHit(dec_rect, .memory_dec);
+
+    const inc_rect = Rect{ .x = dec_rect.right() + 8 * u, .y = mem_rect.y, .w = 32 * u, .h = 32 * u };
+    widgets.button(r, &self.theme, inc_rect, "+", .standard, .{ .hovered = sameHit(self.hot, .memory_inc) }, u);
+    self.pushHit(inc_rect, .memory_inc);
+
+    const check_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 118 * u, .w = 260 * u, .h = 28 * u };
+    widgets.toggleSwitch(r, &self.theme, check_rect, self.config.check_assets, .{
+        .hovered = sameHit(self.hot, .check_assets),
+        .focused = false,
+    }, u);
+    widgets.label(
+        r,
+        &self.theme,
+        .{ .x = check_rect.x + 50 * u, .y = check_rect.y, .w = 200 * u, .h = 28 * u },
+        "启动前校验资源文件",
+        tokens.typography.body,
+        theme_mod.color(p.text_secondary),
+        u,
+        .left,
+    );
+    self.pushHit(check_rect, .check_assets);
+    self.pushHit(.{ .x = check_rect.x + 50 * u, .y = check_rect.y, .w = 220 * u, .h = 28 * u }, .check_assets);
+
+    // ---- java
+    const java_card = Rect{ .x = right_x, .y = body.y, .w = left_w, .h = 132 * u };
+    widgets.card(r, &self.theme, java_card, u, false);
+    const java_inner = java_card.inset(20 * u);
+    self.cardTitle(r, .{ .x = java_inner.x, .y = java_inner.y, .w = java_inner.w, .h = 22 * u }, "Java 运行时", u);
+    self.labelElided(
+        r,
+        .{ .x = java_inner.x, .y = java_inner.y + 28 * u, .w = java_inner.w, .h = 40 * u },
+        self.java_line,
+        tokens.typography.caption,
+        theme_mod.color(p.text_secondary),
+        u,
+    );
+    const refind_rect = Rect{ .x = java_inner.x, .y = java_inner.bottom() - 32 * u, .w = 120 * u, .h = 32 * u };
+    widgets.button(r, &self.theme, refind_rect, "重新检测", .standard, .{ .hovered = sameHit(self.hot, .refind_java) }, u);
+    self.pushHit(refind_rect, .refind_java);
+
+    // ---- diagnostics
+    const diag = Rect{ .x = right_x, .y = java_card.bottom() + gap, .w = left_w, .h = 172 * u };
+    widgets.card(r, &self.theme, diag, u, false);
+    const diag_inner = diag.inset(20 * u);
+    self.cardTitle(r, .{ .x = diag_inner.x, .y = diag_inner.y, .w = diag_inner.w, .h = 22 * u }, "日志与诊断", u);
+
+    self.formLabel(r, .{ .x = diag_inner.x, .y = diag_inner.y + 32 * u, .w = 76 * u, .h = 32 * u }, "级别", u);
+    const levels = [_]struct { index: u8, label: []const u8 }{
+        .{ .index = 0, .label = "调试" },
+        .{ .index = 1, .label = "信息" },
+        .{ .index = 2, .label = "警告" },
+        .{ .index = 3, .label = "错误" },
+    };
+    var lx = diag_inner.x + 76 * u;
+    for (levels) |entry| {
+        const rect = Rect{ .x = lx, .y = diag_inner.y + 32 * u, .w = 64 * u, .h = 32 * u };
+        widgets.button(r, &self.theme, rect, entry.label, if (self.log_level == entry.index) .accent else .standard, .{
+            .hovered = sameHit(self.hot, .{ .log_level = entry.index }),
+        }, u);
+        self.pushHit(rect, .{ .log_level = entry.index });
+        lx += 64 * u + 6 * u;
+    }
+
+    const export_rect = Rect{ .x = diag_inner.x, .y = diag_inner.bottom() - 32 * u, .w = 140 * u, .h = 32 * u };
+    widgets.button(r, &self.theme, export_rect, "导出诊断包", .standard, .{ .hovered = sameHit(self.hot, .export_diag) }, u);
+    self.pushHit(export_rect, .export_diag);
+
+    self.labelElided(
+        r,
+        .{ .x = export_rect.right() + 12 * u, .y = export_rect.y, .w = diag_inner.right() - export_rect.right() - 12 * u, .h = 32 * u },
+        self.launcher_dir,
+        tokens.typography.caption,
+        theme_mod.color(p.text_tertiary),
+        u,
+    );
+}
+
+// ------------------------------------------------------------------- logs page
+
+fn paintLogs(self: *App, u: f32, body: Rect) void {
+    const r = &self.renderer;
+    const p = &self.theme.palette;
+
+    const card_rect = Rect{ .x = body.x, .y = body.y, .w = body.w, .h = body.h };
+    widgets.card(r, &self.theme, card_rect, u, false);
+    const inner = card_rect.inset(16 * u);
+
+    // Toolbar
+    const bar_h = 32 * u;
+    const clear_rect = Rect{ .x = inner.x, .y = inner.y, .w = 88 * u, .h = bar_h };
+    widgets.button(r, &self.theme, clear_rect, "清空", .standard, .{ .hovered = sameHit(self.hot, .log_clear) }, u);
+    self.pushHit(clear_rect, .log_clear);
+
+    const auto_rect = Rect{ .x = clear_rect.right() + 10 * u, .y = inner.y, .w = 130 * u, .h = bar_h };
+    widgets.toggleSwitch(r, &self.theme, auto_rect, self.log_autoscroll, .{ .hovered = sameHit(self.hot, .log_autoscroll) }, u);
+    widgets.label(
+        r,
+        &self.theme,
+        .{ .x = auto_rect.x + 50 * u, .y = auto_rect.y, .w = 120 * u, .h = bar_h },
+        "自动滚动",
+        tokens.typography.body,
+        theme_mod.color(p.text_secondary),
+        u,
+        .left,
+    );
+    self.pushHit(auto_rect, .log_autoscroll);
+    self.pushHit(.{ .x = auto_rect.x + 50 * u, .y = auto_rect.y, .w = 120 * u, .h = bar_h }, .log_autoscroll);
+
+    var count_buf: [64]u8 = undefined;
+    const count_text = std.fmt.bufPrint(&count_buf, "{d} 行 · 滚轮查看", .{self.log_ring.count}) catch "";
+    widgets.label(
+        r,
+        &self.theme,
+        .{ .x = inner.right() - 220 * u, .y = inner.y, .w = 220 * u, .h = bar_h },
+        count_text,
+        tokens.typography.caption,
+        theme_mod.color(p.text_tertiary),
+        u,
+        .right,
+    );
+
+    // Log body
+    const log_rect = Rect{
+        .x = inner.x,
+        .y = inner.y + bar_h + 10 * u,
+        .w = inner.w,
+        .h = inner.h - bar_h - 10 * u,
+    };
+    r.fillRound(log_rect, 4 * u, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.25 else 0.04));
+
+    const line_h = 18 * u;
+    const visible = @max(@as(usize, @intFromFloat(@floor((log_rect.h - 16 * u) / line_h))), 1);
+    const total = self.log_ring.count;
+    const max_scroll = if (total > visible) total - visible else 0;
+    if (self.log_scroll > max_scroll) self.log_scroll = max_scroll;
+    const first = if (total > visible) total - visible - self.log_scroll else 0;
+
+    r.pushClip(log_rect);
+    defer r.popClip();
+
+    var row: usize = 0;
+    while (row < visible) : (row += 1) {
+        const index = first + row;
+        if (index >= total) break;
+        const line = self.log_ring.get(index);
+
+        var color_value = p.text_secondary;
+        if (std.mem.indexOf(u8, line, "ERROR") != null) color_value = p.critical;
+        if (std.mem.indexOf(u8, line, "WARN") != null) color_value = p.caution;
+        if (std.mem.indexOf(u8, line, "DEBUG") != null) color_value = p.text_tertiary;
+
+        r.text(line, .{
+            .x = log_rect.x + 12 * u,
+            .y = log_rect.y + 8 * u + @as(f32, @floatFromInt(row)) * line_h,
+            .w = log_rect.w - 28 * u,
+            .h = line_h,
+        }, .{
+            .size = 12 * u,
+            .color = theme_mod.color(color_value),
+            .family = .mono,
+            .vcenter = false,
+        });
+    }
+
+    widgets.scrollbar(r, &self.theme, log_rect.inset(6 * u), first, visible, total, u);
+}
+
+// ------------------------------------------------------------------- launching
+
+fn statusText(self: *App) []const u8 {
+    if (self.running and !self.progress.finished) return self.progress.stage.label();
+    if (self.progress.finished) {
+        return if (self.progress.ok) "已完成" else "失败";
+    }
+    return "就绪";
+}
+
+fn statusColor(self: *App) tokens.Rgba {
+    const p = &self.theme.palette;
+    if (self.running and !self.progress.finished) return p.accent.light1;
+    if (self.progress.finished) {
+        return if (self.progress.ok) p.success else p.critical;
+    }
+    return p.text_tertiary;
+}
+
+fn progressFraction(self: *App) f32 {
+    if (self.progress.finished) return if (self.progress.ok) 1 else 0;
+    if (self.progress.total == 0) return 0;
+    return @as(f32, @floatFromInt(self.progress.done)) / @as(f32, @floatFromInt(self.progress.total));
+}
+
+fn startLaunch(self: *App) void {
+    if (self.running) return;
+
+    const username = self.username.slice();
+    const version_id = self.version.slice();
+    self.detail_len = 0;
+
+    if (username.len == 0) {
+        self.logger.log(.warn, "launch", "用户名为空", .{});
+        return;
+    }
+    if (version_id.len == 0) {
+        self.logger.log(.warn, "launch", "版本号为空", .{});
+        self.setDetail("请输入版本号，例如 26.3", .{});
+        return;
+    }
+
+    // Validate before spawning the worker so the error is immediate.
+    const json_path = self.dirs.versionJson(version_id) catch null;
+    if (json_path) |path| {
+        defer self.dirs.allocator.free(path);
+        var file = std.fs.cwd().openFile(path, .{}) catch {
+            self.logger.log(.err, "launch", "找不到版本文件: {s}", .{path});
+            self.setDetail("找不到 {s}/{s}.json", .{ self.dirs.versions, version_id });
+            return;
+        };
+        file.close();
+    }
+
+    const username_copy = self.allocator.dupe(u8, username) catch return;
+    const version_copy = self.allocator.dupe(u8, version_id) catch {
+        self.allocator.free(username_copy);
+        return;
+    };
+
+    self.progress.mutex.lock();
+    self.progress.reset();
+    self.progress.mutex.unlock();
+
+    self.logger.log(.info, "launch", "启动 {s}（离线用户 {s}）", .{ version_id, username });
+    self.running = true;
+    self.last_stage = .idle;
+    self.last_message_len = 0;
+
+    const thread = std.Thread.spawn(.{}, workerMain, .{
+        WorkerArgs{ .app = self, .username = username_copy, .version_id = version_copy },
+    }) catch |err| {
+        self.allocator.free(username_copy);
+        self.allocator.free(version_copy);
+        self.running = false;
+        self.logger.log(.err, "launch", "无法创建启动线程: {s}", .{@errorName(err)});
+        return;
+    };
+    thread.detach();
+    self.invalidate();
+}
+
+fn pollWorker(self: *App) void {
+    if (!self.running) return;
+
+    self.progress.mutex.lock();
+    const stage = self.progress.stage;
+    const finished = self.progress.finished;
+    const ok = self.progress.ok;
+    const done = self.progress.done;
+    const total = self.progress.total;
+    const message_len = self.progress.message_len;
+    const message_copy = self.progress.message_buf;
+    self.progress.mutex.unlock();
+
+    if (stage != self.last_stage and stage != .idle) {
+        self.last_stage = stage;
+        self.logger.log(.info, "stage", "{s}", .{stage.label()});
+    }
+
+    if (message_len != self.last_message_len) {
+        self.last_message_len = message_len;
+        // Message text comes from the worker; keep a copy for the status line.
+        self.setDetail("{s}", .{message_copy[0..@min(message_len, message_copy.len)]});
+    } else if (total > 0 and !finished) {
+        const mib = @as(f64, @floatFromInt(done)) / (1024.0 * 1024.0);
+        const total_mib = @as(f64, @floatFromInt(total)) / (1024.0 * 1024.0);
+        const percent = if (total == 0) 0 else done * 100 / total;
+        self.setDetail("{d:.1} / {d:.1} MiB（{d}%）", .{ mib, total_mib, percent });
+    }
+
+    if (finished) {
+        self.running = false;
+        if (ok) {
+            self.logger.log(.info, "launch", "启动流程完成", .{});
+        } else {
+            self.logger.log(.err, "launch", "启动流程失败", .{});
+        }
+    }
+    self.invalidate();
+}
+
+fn setDetail(self: *App, comptime fmt: []const u8, args: anytype) void {
+    const text = std.fmt.bufPrint(&self.detail_buf, fmt, args) catch "";
+    self.detail_len = text.len;
+}
+
+// --------------------------------------------------------------------- input
+
+fn activate(self: *App, hit: Hit) void {
+    switch (hit) {
+        .nav => |page| {
+            self.page = page;
+            self.focus = .none;
+            self.invalidate();
+        },
+        .launch, .instance_launch => self.startLaunch(),
+        .cancel => self.progress.requestCancel(),
+        .username => {
+            self.focus = .username;
+            self.username.caret = self.username.len;
+            self.invalidate();
+        },
+        .version => {
+            self.focus = .version;
+            self.version.caret = self.version.len;
+            self.invalidate();
+        },
+        .game_root => {
+            self.focus = .game_root;
+            self.game_root.caret = self.game_root.len;
+            self.invalidate();
+        },
+        .memory => {
+            self.focus = .memory;
+            self.memory.caret = self.memory.len;
+            self.invalidate();
+        },
+        .theme => |request| {
+            self.theme.setRequest(request);
+            system.setDarkTitleBar(self.hwnd, self.theme.isDark());
+            self.saveConfig();
+            self.invalidate();
+        },
+        .check_assets => {
+            self.config.check_assets = !self.config.check_assets;
+            self.saveConfig();
+            self.invalidate();
+        },
+        .export_diag => {
+            const out = std.fs.path.join(self.allocator, &.{ self.launcher_dir, "diagnostics.txt" }) catch return;
+            defer self.allocator.free(out);
+            const log_path = std.fs.path.join(self.allocator, &.{ self.launcher_dir, "launcher.log" }) catch return;
+            defer self.allocator.free(log_path);
+            logging.exportDiagnostics(self.allocator, out, self.config_path, log_path) catch |err| {
+                self.logger.log(.err, "diag", "导出失败: {s}", .{@errorName(err)});
+                self.invalidate();
+                return;
+            };
+            self.logger.log(.info, "diag", "诊断包已导出: {s}", .{out});
+            self.invalidate();
+        },
+        .refind_java => {
+            self.refreshJava() catch {};
+            self.invalidate();
+        },
+        .log_level => |level| {
+            self.log_level = level;
+            self.logger.setMinLevel(@enumFromInt(@min(level, 3)));
+            self.saveConfig();
+            self.invalidate();
+        },
+        .instance => |index| {
+            if (index < self.version_ids.items.len) {
+                self.selected_instance = index;
+                self.version.set(self.version_ids.items[index]);
+                self.setConfigString(&self.config.selected_instance, self.version_ids.items[index]);
+                self.saveConfig();
+                self.invalidate();
+            }
+        },
+        .instance_default => {
+            if (self.selected_instance < self.version_ids.items.len) {
+                self.setConfigString(&self.config.selected_instance, self.version_ids.items[self.selected_instance]);
+                self.saveConfig();
+                self.logger.log(.info, "instances", "默认实例: {s}", .{self.config.selected_instance});
+                self.invalidate();
+            }
+        },
+        .log_clear => {
+            self.log_ring.mutex.lock();
+            self.log_ring.head = 0;
+            self.log_ring.count = 0;
+            self.log_ring.mutex.unlock();
+            self.invalidate();
+        },
+        .log_autoscroll => {
+            self.log_autoscroll = !self.log_autoscroll;
+            self.invalidate();
+        },
+        .memory_dec => self.adjustMemory(-512),
+        .memory_inc => self.adjustMemory(512),
+    }
+}
+
+fn adjustMemory(self: *App, delta: i32) void {
+    const current: i32 = @intCast(self.memory.toInt() orelse self.config.memory_mb);
+    var next = current + delta;
+    next = @max(next, @as(i32, @intCast(config_mod.min_memory_mb)));
+    next = @min(next, @as(i32, @intCast(config_mod.max_memory_mb)));
+
+    var buf: [16]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{d}", .{@as(u32, @intCast(next))}) catch return;
+    self.memory.set(text);
+    self.config.memory_mb = @intCast(next);
+    self.saveConfig();
+    self.invalidate();
+}
+
+fn commitField(self: *App, focus: Focus) void {
+    switch (focus) {
+        .game_root => {
+            // Re-point the directories when the user finishes editing the path.
+            const new_root = self.game_root.slice();
+            if (new_root.len == 0 or std.mem.eql(u8, new_root, self.dirs.root)) return;
+            const dirs = paths.GameDirs.init(self.allocator, new_root) catch return;
+            self.dirs.deinit();
+            self.dirs = dirs;
+            self.setConfigString(&self.config.game_root, self.dirs.root);
+            self.saveConfig();
+            self.logger.log(.info, "config", "游戏目录改为 {s}", .{self.dirs.root});
+        },
+        .memory => {
+            if (self.memory.toInt()) |value| {
+                self.config.memory_mb = std.math.clamp(value, config_mod.min_memory_mb, config_mod.max_memory_mb);
+            }
+            self.resetMemoryField() catch {};
+            self.saveConfig();
+        },
+        .username, .version => {
+            self.setConfigString(&self.config.username, self.username.slice());
+            self.saveConfig();
+        },
+        .none => {},
+    }
+}
+
+fn focusedField(self: *App) ?*TextField {
+    return switch (self.focus) {
+        .username => &self.username,
+        .version => &self.version,
+        .game_root => &self.game_root,
+        .memory => &self.memory,
+        .none => null,
+    };
+}
+
+fn cycleFocus(self: *App) void {
+    self.focus = switch (self.focus) {
+        .none => .username,
+        .username => .version,
+        .version => .game_root,
+        .game_root => .memory,
+        .memory => .none,
+    };
+    if (self.focusedField()) |field| field.caret = field.len;
+    self.invalidate();
+}
+
+fn onKeyDown(self: *App, vk: usize) void {
+    const ctrl = (@as(u16, @bitCast(c.GetKeyState(c.VK_CONTROL))) & 0x8000) != 0;
+
+    if (vk == c.VK_TAB) {
+        self.cycleFocus();
+        return;
+    }
+    if (vk == c.VK_RETURN) {
+        if (self.focus != .none) self.commitField(self.focus);
+        self.startLaunch();
+        return;
+    }
+    if (vk == c.VK_ESCAPE) {
+        self.focus = .none;
+        self.invalidate();
+        return;
+    }
+    if (vk == 0x56 and ctrl) {
+        if (self.focusedField()) |field| pasteInto(field) catch {};
+        self.invalidate();
+        return;
+    }
+
+    const field = self.focusedField() orelse return;
+    switch (vk) {
+        c.VK_BACK => field.backspace(),
+        c.VK_DELETE => field.deleteForward(),
+        c.VK_LEFT => {
+            if (field.caret > 0) field.caret -= 1;
+        },
+        c.VK_RIGHT => {
+            if (field.caret < field.len) field.caret += 1;
+        },
+        c.VK_HOME => field.caret = 0,
+        c.VK_END => field.caret = field.len,
+        else => return,
+    }
+    self.invalidate();
+}
+
+fn pasteInto(field: *TextField) !void {
+    const text = readClipboardText() orelse return;
+    defer std.heap.page_allocator.free(text);
+    for (text) |ch| {
+        if (ch >= 32 and ch < 127) field.insert(ch);
+    }
+}
+
+fn readClipboardText() ?[]u8 {
+    if (c.OpenClipboard(null) == 0) return null;
+    defer _ = c.CloseClipboard();
+
+    const data = c.GetClipboardData(c.CF_UNICODETEXT);
+    if (data == null) return null;
+    const ptr = c.GlobalLock(data) orelse return null;
+    defer _ = c.GlobalUnlock(data);
+
+    const wide: [*:0]const u16 = @ptrCast(@alignCast(ptr));
+    return std.unicode.utf16LeToUtf8Alloc(std.heap.page_allocator, std.mem.span(wide)) catch null;
+}
+
+fn onChar(self: *App, ch: u8) void {
+    const field = self.focusedField() orelse return;
+    if (ch < 32 or ch > 126) return;
+    field.insert(ch);
+    self.invalidate();
+}
+
+fn onMouseWheel(self: *App, delta: i16) void {
+    if (self.page != .logs) return;
+    const lines: usize = 3;
+    if (delta > 0) {
+        self.log_scroll = @min(self.log_scroll + lines, self.log_ring.count);
+        self.log_autoscroll = false;
+    } else {
+        self.log_scroll = if (self.log_scroll > lines) self.log_scroll - lines else 0;
+        if (self.log_scroll == 0) self.log_autoscroll = true;
+    }
+    self.invalidate();
+}
+
+// ------------------------------------------------------------------- window
+
+};
+pub fn run(allocator: std.mem.Allocator, options: Options) !void {
+    var self = try allocator.create(App);
+    errdefer allocator.destroy(self);
+
+    const launcher_dir = try App.launcherDir(allocator);
+    errdefer allocator.free(launcher_dir);
+
+    const logger = try logging.Logger.init(allocator, launcher_dir, .info);
+
+    const config_path = try config_mod.configPath(allocator, launcher_dir);
+    const loaded = config_mod.load(allocator, config_path) catch |err| blk: {
+        std.debug.print("config load failed: {s}\n", .{@errorName(err)});
+        break :blk try config_mod.Config.defaults(allocator);
+    };
+
+    const root = if (options.root) |root| root else if (loaded.game_root.len > 0) loaded.game_root else try paths.defaultRoot(allocator);
+    defer if (options.root == null and loaded.game_root.len == 0) allocator.free(root);
+    const dirs = try paths.GameDirs.init(allocator, root);
+
+    self.* = App{
+        .allocator = allocator,
+        .dirs = dirs,
+        .config = loaded,
+        .config_path = config_path,
+        .launcher_dir = launcher_dir,
+        .logger = logger,
+        .theme = Theme.init(switch (loaded.theme) {
+            .system => .system,
+            .light => .light,
+            .dark => .dark,
+        }),
+        .log_level = @intFromEnum(loaded.log_level),
+        .username = TextField.init(if (options.username.len > 0) options.username else loaded.username),
+        .version = TextField.init(options.version),
+        .game_root = TextField.init(dirs.root),
+        .memory = TextField.init("2048"),
+    };
+    try self.resetMemoryField();
+
+    logging.global = &self.logger;
+    try self.logger.addListener(.{ .ctx = &self.log_ring, .on_record = onLogRecord });
+
+    // Installed versions (26.x only: this launcher deliberately scopes itself).
+    if (dirs.listVersions(allocator, "26.")) |ids| {
+        self.version_ids = ids;
+    } else |err| {
+        std.debug.print("listVersions failed: {s}\n", .{@errorName(err)});
+    }
+    if (self.version.len == 0 and self.version_ids.items.len > 0) {
+        self.version.set(self.version_ids.items[0]);
+    }
+    if (self.config.selected_instance.len > 0) {
+        for (self.version_ids.items, 0..) |id, index| {
+            if (std.mem.eql(u8, id, self.config.selected_instance)) {
+                self.selected_instance = index;
+                break;
+            }
+        }
+    }
+
+    try self.refreshJava();
+
+    try capy.init();
+    var window = try capy.Window.init();
+    window.setTitle("EzMinecraftLauncher");
+    window.setPreferredSize(@intFromFloat(App.design_width), @intFromFloat(App.design_height));
+    window.show();
+
+    self.hwnd = App.toHwnd(window.peer.hwnd);
+
+    self.mica = system.applyBackdrop(self.hwnd, .mica);
+    system.setCorners(self.hwnd, .round);
+    system.setDarkTitleBar(self.hwnd, self.theme.isDark());
+    self.renderer = try d2d.Renderer.init(self.hwnd, if (self.mica) .premultiplied else .ignore);
+    self.has_renderer = true;
+
+    App.resizeToDesignSize(self.hwnd);
+
+    const prev = c.SetWindowLongPtrW(self.hwnd, c.GWLP_WNDPROC, @intCast(@intFromPtr(&windowProc)));
+    self.prev_proc = @ptrFromInt(@as(usize, @bitCast(prev)));
+
+    g_app = self;
+    self.logger.log(.info, "app", "界面已启动，配置目录 {s}", .{self.launcher_dir});
+    _ = c.SetFocus(self.hwnd);
+    _ = c.InvalidateRect(self.hwnd, null, 0);
+
+    while (capy.stepEventLoop(.Asynchronous)) {
+        self.tick();
+        std.Thread.sleep(4 * std.time.ns_per_ms);
+    }
+
+    if (self.running) self.progress.requestCancel() else self.shutdown();
+}
+
+const WorkerArgs = struct {
+    app: *App,
+    username: []const u8,
+    version_id: []const u8,
+};
+
+fn workerMain(args: WorkerArgs) void {
+    const self = args.app;
+    defer self.allocator.free(args.username);
+    defer self.allocator.free(args.version_id);
+
+    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena_state.deinit();
+
+    const outcome = pipeline.run(arena_state.allocator(), self.allocator, &self.dirs, .{
+        .version_id = args.version_id,
+        .username = args.username,
+        .check_assets = self.config.check_assets,
+    }, &self.progress) catch |err| {
+        const name = @errorName(err);
+        self.logger.log(.err, "launch", "启动失败: {s}", .{name});
+        self.progress.mutex.lock();
+        self.progress.stage = .failed;
+        self.progress.setMessage("失败: {s}", .{name});
+        self.progress.finished = true;
+        self.progress.ok = false;
+        self.progress.mutex.unlock();
+        return;
+    };
+
+    self.logger.log(.info, "launch", "Java: {s} ({d})，命令 {d} 字节", .{
+        outcome.java.path,
+        outcome.java.major,
+        self.progress.command_line_buf.items.len,
+    });
+
+    self.progress.mutex.lock();
+    self.progress.stage = .done;
+    self.progress.setMessage("已启动 {s}", .{args.version_id});
+    self.progress.finished = true;
+    self.progress.ok = true;
+    self.progress.mutex.unlock();
+}
+fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) callconv(.c) c.LRESULT {
+    const self = g_app orelse return c.DefWindowProcW(hwnd, msg, wparam, lparam);
+
+    switch (msg) {
+        c.WM_PAINT => {
+            var ps: c.PAINTSTRUCT = undefined;
+            _ = c.BeginPaint(hwnd, &ps);
+            defer _ = c.EndPaint(hwnd, &ps);
+            if (self.has_renderer) {
+                self.paint();
+                // D2D can lose the target (display mode change, RDP session);
+                // the next WM_PAINT rebuilds it.
+                if (!self.renderer.hasTarget()) self.invalidate();
+            }
+            return 0;
+        },
+        c.WM_ERASEBKGND => return 1,
+        c.WM_SIZE => {
+            self.invalidate();
+            return 0;
+        },
+        c.WM_MOUSEMOVE => {
+            const x = loword(lparam);
+            const y = hiword(lparam);
+            const hit = self.hitTest(@floatFromInt(x), @floatFromInt(y));
+            if (!App.sameHit(hit, self.hot)) {
+                self.hot = hit;
+                self.invalidate();
+            }
+            return 0;
+        },
+        c.WM_LBUTTONDOWN => {
+            _ = c.SetFocus(hwnd);
+            const x = loword(lparam);
+            const y = hiword(lparam);
+            if (self.hitTest(@floatFromInt(x), @floatFromInt(y))) |hit| {
+                self.pressed = hit;
+                if (hit == .username or hit == .version or hit == .game_root or hit == .memory) {
+                    self.activate(hit);
+                }
+            } else {
+                self.pressed = null;
+                self.focus = .none;
+            }
+            self.invalidate();
+            return 0;
+        },
+        c.WM_LBUTTONUP => {
+            const x = loword(lparam);
+            const y = hiword(lparam);
+            const hit = self.hitTest(@floatFromInt(x), @floatFromInt(y));
+            if (self.pressed) |pressed| {
+                if (hit != null and App.sameHit(hit, pressed)) {
+                    switch (pressed) {
+                        .username, .version, .game_root, .memory => {},
+                        else => self.activate(pressed),
+                    }
+                } else if (self.focus != .none) {
+                    self.commitField(self.focus);
+                }
+            }
+            self.pressed = null;
+            self.invalidate();
+            return 0;
+        },
+        c.WM_MOUSEWHEEL => {
+            const signed: i16 = @bitCast(@as(u16, @truncate(wparam >> 16)));
+            self.onMouseWheel(signed);
+            return 0;
+        },
+        c.WM_KEYDOWN => {
+            self.onKeyDown(wparam);
+            return 0;
+        },
+        c.WM_CHAR => {
+            self.onChar(@truncate(wparam));
+            return 0;
+        },
+        c.WM_SETFOCUS => {
+            self.caret_on = true;
+            self.invalidate();
+            return 0;
+        },
+        c.WM_SETTINGCHANGE => {
+            // "ImmersiveColorSet" fires when the user flips light/dark.
+            self.theme.refresh();
+            system.setDarkTitleBar(hwnd, self.theme.isDark());
+            self.invalidate();
+            return 0;
+        },
+        c.WM_DPICHANGED => {
+            const suggested: *const c.RECT = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            _ = c.SetWindowPos(
+                hwnd,
+                null,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                c.SWP_NOZORDER | c.SWP_NOACTIVATE,
+            );
+            self.invalidate();
+            return 0;
+        },
+        c.WM_NCDESTROY => {
+            g_app = null;
+            return c.DefWindowProcW(hwnd, msg, wparam, lparam);
+        },
+        else => {},
+    }
+    if (self.prev_proc) |prev| return c.CallWindowProcW(prev, hwnd, msg, wparam, lparam);
+    return c.DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+fn loword(value: c.LPARAM) u16 {
+    return @truncate(@as(usize, @bitCast(value)));
+}
+
+fn hiword(value: c.LPARAM) u16 {
+    return @truncate(@as(usize, @bitCast(value)) >> 16);
+}

@@ -13,6 +13,8 @@ pub const natives = @import("natives.zig");
 pub const java = @import("java.zig");
 pub const launch = @import("launch.zig");
 pub const pipeline = @import("pipeline.zig");
+pub const config = @import("config.zig");
+pub const logging = @import("logging.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());

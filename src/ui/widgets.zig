@@ -1,0 +1,511 @@
+//! Hand-painted WinUI 3 control visuals.
+//!
+//! Each function draws one control into a rectangle that the caller has already
+//! laid out (and already scaled by the window DPI). Geometry is data-driven so
+//! the same widget can live in a card, a flyout or a list without restyling.
+//!
+//! Naming and states follow WinUI: `Button` (accent / standard / subtle),
+//! `TextBox` (rest / hover / focused / disabled), `NavigationViewItem`,
+//! `ProgressBar`, `ToggleSwitch`, `InfoBar`, `Card`.
+
+const std = @import("std");
+const d2d = @import("platform").d2d;
+const tokens = @import("tokens.zig");
+const theme_mod = @import("theme.zig");
+
+const Theme = theme_mod.Theme;
+const Color = d2d.Color;
+const Rect = d2d.Rect;
+
+pub const Interact = struct {
+    hovered: bool = false,
+    pressed: bool = false,
+    focused: bool = false,
+    disabled: bool = false,
+};
+
+pub const ButtonStyle = enum { accent, standard, subtle };
+
+fn px(value: f32, u: f32) f32 {
+    return value * u;
+}
+
+// ------------------------------------------------------------------- primitives
+
+pub fn card(r: *d2d.Renderer, th: *const Theme, rect: Rect, u: f32, hovered: bool) void {
+    const p = &th.palette;
+    const fill = if (hovered) p.card_background_hover else p.card_background;
+    r.fillRound(rect, px(tokens.radii.card, u), theme_mod.color(fill));
+    r.strokeRound(rect, px(tokens.radii.card, u), theme_mod.color(p.card_stroke), px(1, u));
+}
+
+pub fn divider(r: *d2d.Renderer, th: *const Theme, rect: Rect, u: f32) void {
+    r.fillRect(.{ .x = rect.x, .y = rect.y, .w = rect.w, .h = px(1, u) }, theme_mod.color(th.palette.divider));
+}
+
+/// Text helper: applies the token type ramp and the right optical size.
+pub fn label(
+    r: *d2d.Renderer,
+    th: *const Theme,
+    rect: Rect,
+    text: []const u8,
+    style: tokens.TypeStyle,
+    color_value: Color,
+    u: f32,
+    alignment: d2d.Align,
+) void {
+    _ = th;
+    r.text(text, rect, .{
+        .size = style.size * u,
+        .color = color_value,
+        .alignment = alignment,
+        .bold = style.weight != .regular,
+        .family = if (style.size >= 24) .display else .ui,
+        .vcenter = true,
+    });
+}
+
+pub fn glyph(r: *d2d.Renderer, rect: Rect, codepoint: []const u8, size: f32, color_value: Color) void {
+    r.text(codepoint, rect, .{
+        .size = size,
+        .color = color_value,
+        .alignment = .center,
+        .family = .icon,
+        .vcenter = true,
+    });
+}
+
+// ----------------------------------------------------------------------- button
+
+pub fn button(
+    r: *d2d.Renderer,
+    th: *const Theme,
+    rect: Rect,
+    text: []const u8,
+    style: ButtonStyle,
+    state: Interact,
+    u: f32,
+) void {
+    const p = &th.palette;
+    const radius = px(tokens.radii.control, u);
+
+    var fill: Color = undefined;
+    var stroke: ?Color = null;
+    var text_color: Color = theme_mod.color(p.text_primary);
+
+    switch (style) {
+        .accent => {
+            const base = p.accent.base;
+            const value = if (state.disabled)
+                base
+            else if (state.pressed)
+                p.accent.dark2
+            else if (state.hovered)
+                p.accent.light1
+            else
+                p.accent.base;
+
+            fill = theme_mod.color(if (state.disabled) value.withAlpha(0x5D) else value);
+            text_color = theme_mod.color(if (state.disabled)
+                p.text_disabled
+            else
+                p.accent.text_on_accent);
+            // WinUI buttons carry a subtle 1px outline of the accent's light3.
+            stroke = theme_mod.color(p.accent.light2.withAlpha(0x40));
+        },
+        .standard => {
+            fill = theme_mod.color(if (state.disabled)
+                p.control_fill_disabled
+            else if (state.pressed)
+                p.control_fill_pressed
+            else if (state.hovered)
+                p.control_fill_hover
+            else
+                p.control_fill);
+            stroke = theme_mod.color(p.control_stroke);
+            if (state.disabled) text_color = theme_mod.color(p.text_disabled);
+        },
+        .subtle => {
+            fill = theme_mod.color(if (state.pressed)
+                p.subtle_pressed
+            else if (state.hovered)
+                p.subtle_hover
+            else
+                p.text_primary.withAlpha(0));
+            if (state.disabled) text_color = theme_mod.color(p.text_disabled);
+        },
+    }
+
+    r.fillRound(rect, radius, fill);
+    if (stroke) |s| r.strokeRound(rect, radius, s, px(1, u));
+
+    if (state.focused) focusRing(r, th, rect, radius, u);
+
+    label(
+        r,
+        th,
+        rect,
+        text,
+        tokens.typography.body,
+        text_color,
+        u,
+        .center,
+    );
+}
+
+/// WinUI focus visual: a two-pixel ring just inside the control.
+pub fn focusRing(r: *d2d.Renderer, th: *const Theme, rect: Rect, radius: f32, u: f32) void {
+    const p = &th.palette;
+    r.strokeRound(rect.inset(px(1, u)), radius, theme_mod.color(p.focus_outer), px(2, u));
+    r.strokeRound(rect.inset(px(2.5, u)), radius, theme_mod.color(p.focus_inner), px(1, u));
+}
+
+// --------------------------------------------------------------------- text box
+
+pub const TextBoxState = struct {
+    focused: bool = false,
+    hovered: bool = false,
+    disabled: bool = false,
+};
+
+pub fn textBox(
+    r: *d2d.Renderer,
+    th: *const Theme,
+    rect: Rect,
+    text: []const u8,
+    placeholder: []const u8,
+    caret: ?usize,
+    state: TextBoxState,
+    u: f32,
+) void {
+    const p = &th.palette;
+    const radius = px(tokens.radii.control, u);
+
+    const fill = if (state.disabled)
+        p.control_fill_disabled
+    else if (state.focused)
+        p.control_fill_pressed
+    else if (state.hovered)
+        p.control_fill_hover
+    else
+        p.control_fill;
+
+    r.fillRound(rect, radius, theme_mod.color(fill));
+
+    // Rest and hover use the quiet stroke; focus switches to a 2px underline in
+    // the accent colour, exactly like WinUI's TextBox.
+    if (state.focused) {
+        r.strokeRound(rect, radius, theme_mod.color(p.control_stroke), px(1, u));
+        const underline = Rect{
+            .x = rect.x + px(1, u),
+            .y = rect.bottom() - px(1.5, u),
+            .w = rect.w - px(2, u),
+            .h = px(1.5, u),
+        };
+        r.fillRound(underline, px(1, u), theme_mod.color(p.accent.base));
+    } else {
+        r.strokeRound(rect, radius, theme_mod.color(p.control_stroke), px(1, u));
+    }
+
+    const text_rect = Rect{
+        .x = rect.x + px(10, u),
+        .y = rect.y,
+        .w = rect.w - px(20, u),
+        .h = rect.h,
+    };
+    const size = tokens.typography.body.size * u;
+
+    if (text.len == 0) {
+        label(r, th, text_rect, placeholder, tokens.typography.body, theme_mod.color(p.text_tertiary), u, .left);
+    } else {
+        // Scroll the visible slice so the caret stays in view.
+        const caret_index = caret orelse text.len;
+        const before = text[0..@min(caret_index, text.len)];
+        const caret_width = r.measure(before, size, false, .ui);
+        // Only scroll while the box owns the caret; a resting field shows the
+        // start of its value like WinUI does.
+        const overflow = if (state.focused)
+            @max(caret_width - text_rect.w + px(2, u), 0)
+        else
+            0;
+
+        r.pushClip(text_rect);
+        defer r.popClip();
+        label(
+            r,
+            th,
+            .{ .x = text_rect.x - overflow, .y = text_rect.y, .w = text_rect.w + overflow, .h = text_rect.h },
+            text,
+            tokens.typography.body,
+            if (state.disabled) theme_mod.color(p.text_disabled) else theme_mod.color(p.text_primary),
+            u,
+            .left,
+        );
+
+        if (state.focused) {
+            const caret_x = text_rect.x - overflow + caret_width;
+            r.fillRect(
+                .{ .x = caret_x, .y = rect.y + px(7, u), .w = px(1, u), .h = rect.h - px(14, u) },
+                theme_mod.color(p.text_primary),
+            );
+        }
+    }
+}
+
+// ------------------------------------------------------------ navigation item
+
+pub const NavState = struct {
+    selected: bool = false,
+    hovered: bool = false,
+    pressed: bool = false,
+};
+
+pub fn navItem(
+    r: *d2d.Renderer,
+    th: *const Theme,
+    rect: Rect,
+    icon: []const u8,
+    text: []const u8,
+    state: NavState,
+    u: f32,
+) void {
+    const p = &th.palette;
+    const radius = px(tokens.radii.control, u);
+
+    if (state.selected or state.hovered or state.pressed) {
+        const fill = if (state.pressed)
+            p.subtle_pressed
+        else if (state.hovered and !state.selected)
+            p.subtle_hover
+        else if (state.selected)
+            p.subtle_selected
+        else
+            p.text_primary.withAlpha(0);
+        r.fillRound(rect, radius, theme_mod.color(fill));
+    }
+
+    // The selection indicator: a 3px accent bar hugging the left edge.
+    if (state.selected) {
+        const bar = Rect{
+            .x = rect.x + px(1, u),
+            .y = rect.y + rect.h * 0.5 - px(8, u),
+            .w = px(3, u),
+            .h = px(16, u),
+        };
+        r.fillRound(bar, px(1.5, u), theme_mod.color(p.accent.base));
+    }
+
+    const icon_rect = Rect{
+        .x = rect.x + px(12, u),
+        .y = rect.y,
+        .w = px(18, u),
+        .h = rect.h,
+    };
+    glyph(r, icon_rect, icon, px(16, u), theme_mod.color(p.text_primary));
+
+    label(
+        r,
+        th,
+        .{
+            .x = rect.x + px(38, u),
+            .y = rect.y,
+            .w = rect.w - px(48, u),
+            .h = rect.h,
+        },
+        text,
+        tokens.typography.body,
+        theme_mod.color(if (state.selected) p.text_primary else p.text_secondary),
+        u,
+        .left,
+    );
+}
+
+// --------------------------------------------------------------- progress bar
+
+pub fn progressBar(r: *d2d.Renderer, th: *const Theme, rect: Rect, fraction: f32, u: f32) void {
+    const p = &th.palette;
+    const ratio = std.math.clamp(fraction, 0.0, 1.0);
+    const radius = rect.h * 0.5;
+
+    r.fillRound(rect, radius, theme_mod.color(p.control_fill_pressed));
+    if (ratio > 0) {
+        r.fillRound(
+            .{ .x = rect.x, .y = rect.y, .w = @max(rect.w * ratio, px(2, u)), .h = rect.h },
+            radius,
+            theme_mod.color(p.accent.base),
+        );
+    }
+}
+
+// -------------------------------------------------------------- toggle switch
+
+pub fn toggleSwitch(r: *d2d.Renderer, th: *const Theme, rect: Rect, on: bool, state: Interact, u: f32) void {
+    const p = &th.palette;
+    // WinUI ToggleSwitch: 40x20 track with a 14px knob.
+    const track = Rect{
+        .x = rect.x,
+        .y = rect.y + rect.h * 0.5 - px(10, u),
+        .w = px(40, u),
+        .h = px(20, u),
+    };
+    const radius = track.h * 0.5;
+
+    const track_color = if (state.disabled)
+        p.control_fill_disabled
+    else if (on)
+        (if (state.hovered) p.accent.light1 else p.accent.base)
+    else if (state.pressed)
+        p.control_fill_pressed
+    else if (state.hovered)
+        p.control_fill_hover
+    else
+        p.control_fill;
+
+    r.fillRound(track, radius, theme_mod.color(track_color));
+    if (!on) r.strokeRound(track, radius, theme_mod.color(p.control_stroke), px(1, u));
+
+    const knob_color = if (state.disabled)
+        theme_mod.color(p.text_disabled)
+    else if (on)
+        (if (th.isDark()) Color.hex(0x000000) else Color.hex(0xFFFFFF))
+    else
+        theme_mod.color(p.text_secondary);
+
+    const knob_d = px(if (on) 14 else 12, u);
+    const knob_x = if (on) track.right() - knob_d - px(3, u) else track.x + px(3, u);
+    r.fillRound(
+        .{ .x = knob_x, .y = track.y + (track.h - knob_d) * 0.5, .w = knob_d, .h = knob_d },
+        knob_d * 0.5,
+        knob_color,
+    );
+
+    if (state.focused) focusRing(r, th, track, radius, u);
+}
+
+// -------------------------------------------------------------------- info bar
+
+pub const InfoKind = enum { info, success, warning, failure };
+
+pub fn infoBar(r: *d2d.Renderer, th: *const Theme, rect: Rect, kind: InfoKind, text: []const u8, u: f32) void {
+    const p = &th.palette;
+    const radius = px(tokens.radii.control, u);
+
+    const kind_color = switch (kind) {
+        .info => p.attention,
+        .success => p.success,
+        .warning => p.caution,
+        .failure => p.critical,
+    };
+
+    r.fillRound(rect, radius, theme_mod.color(kind_color.withAlpha(if (th.isDark()) 0x1A else 0x14)));
+    r.strokeRound(rect, radius, theme_mod.color(kind_color.withAlpha(0x40)), px(1, u));
+
+    // 3px severity stripe on the leading edge.
+    r.fillRound(
+        .{ .x = rect.x + px(1, u), .y = rect.y + px(6, u), .w = px(3, u), .h = rect.h - px(12, u) },
+        px(1.5, u),
+        theme_mod.color(kind_color),
+    );
+
+    label(
+        r,
+        th,
+        .{ .x = rect.x + px(14, u), .y = rect.y, .w = rect.w - px(24, u), .h = rect.h },
+        text,
+        tokens.typography.body,
+        theme_mod.color(p.text_primary),
+        u,
+        .left,
+    );
+}
+
+// ------------------------------------------------------------------ list row
+
+pub fn listRow(r: *d2d.Renderer, th: *const Theme, rect: Rect, state: NavState, u: f32) void {
+    const p = &th.palette;
+    if (!(state.selected or state.hovered or state.pressed)) return;
+    const fill = if (state.pressed)
+        p.subtle_pressed
+    else if (state.selected)
+        p.subtle_selected
+    else
+        p.subtle_hover;
+    r.fillRound(rect, px(tokens.radii.control, u), theme_mod.color(fill));
+}
+
+// ------------------------------------------------------------------ scrollbar
+
+pub fn scrollbar(
+    r: *d2d.Renderer,
+    th: *const Theme,
+    track: Rect,
+    first_visible: usize,
+    visible: usize,
+    total: usize,
+    u: f32,
+) void {
+    if (total <= visible or visible == 0) return;
+    const p = &th.palette;
+    const width = px(3, u);
+    const x = track.right() - width;
+    const thumb_h = @max((@as(f32, @floatFromInt(visible)) / @as(f32, @floatFromInt(total))) * track.h, px(24, u));
+    const max_scroll = @as(f32, @floatFromInt(total - visible));
+    const offset = (@as(f32, @floatFromInt(first_visible)) / max_scroll) * (track.h - thumb_h);
+
+    r.fillRound(.{ .x = x, .y = track.y + offset, .w = width, .h = thumb_h }, width * 0.5, theme_mod.color(p.text_tertiary.withAlpha(0x80)));
+}
+
+// ------------------------------------------------------------------- eliding
+
+/// Truncate `text` with a trailing ellipsis so it fits `max_width`. Returns a
+/// slice of `buf` (or `text` itself when it already fits). D2D has no ellipsis
+/// mode in this header, so the measurement is done by hand.
+pub fn elide(
+    r: *d2d.Renderer,
+    text: []const u8,
+    max_width: f32,
+    size: f32,
+    family: d2d.Family,
+    buf: []u8,
+) []const u8 {
+    if (text.len == 0) return text;
+    if (r.measure(text, size, false, family) <= max_width) return text;
+
+    const ellipsis = "\u{2026}";
+    const ellipsis_width = r.measure(ellipsis, size, false, family);
+
+    var low: usize = 0;
+    var high: usize = text.len;
+    while (low < high) {
+        const mid = (low + high + 1) / 2;
+        if (r.measure(text[0..mid], size, false, family) + ellipsis_width <= max_width) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+
+    var len = @min(low, buf.len - ellipsis.len);
+    // Do not split a UTF-8 sequence.
+    while (len > 0 and (text[len] & 0xC0) == 0x80) len -= 1;
+    if (len > buf.len - ellipsis.len) len = buf.len - ellipsis.len;
+
+    @memcpy(buf[0..len], text[0..len]);
+    @memcpy(buf[len..][0..ellipsis.len], ellipsis);
+    return buf[0 .. len + ellipsis.len];
+}
+
+// ---------------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+test "pixel scale helper is linear" {
+    try testing.expectEqual(@as(f32, 8), px(4, 2));
+    try testing.expectEqual(@as(f32, 6), px(4, 1.5));
+}
+
+test "progress bar clamps its ratio" {
+    // Not drawing, just the maths the widget relies on.
+    try testing.expectEqual(@as(f32, 0), std.math.clamp(-1.0, 0.0, 1.0));
+    try testing.expectEqual(@as(f32, 1), std.math.clamp(2.0, 0.0, 1.0));
+}

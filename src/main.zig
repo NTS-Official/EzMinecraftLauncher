@@ -26,7 +26,7 @@ pub const capy_allocator = std.heap.smp_allocator;
 /// "'_T' requires that UNICODE be set to true or false in the root module".
 pub const UNICODE = true;
 
-const default_username = "Notch";
+const default_username = "Player";
 
 const Options = struct {
     mode: Mode = .gui,
@@ -194,8 +194,8 @@ fn listVersions(allocator: std.mem.Allocator, options: Options) !void {
 }
 
 fn runGui(allocator: std.mem.Allocator, options: Options) !void {
-    const ui = @import("app/ui.zig");
-    try ui.run(allocator, .{
+    const shell = @import("ui/shell.zig");
+    try shell.run(allocator, .{
         .version = options.version,
         .username = options.username,
         .root = options.root,

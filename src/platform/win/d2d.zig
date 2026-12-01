@@ -7,11 +7,7 @@
 
 const std = @import("std");
 
-pub const c = @cImport({
-    @cInclude("windows.h");
-    @cInclude("d2d1.h");
-    @cInclude("dwrite.h");
-});
+pub const c = @import("win32.zig").c;
 
 pub const Color = struct {
     r: f32,
@@ -63,13 +59,21 @@ pub const Rect = struct {
 
 pub const Align = enum { left, center, right };
 
+/// Which font family a run of text uses. `ui` and `display` are the two
+/// Segoe UI Variable optical sizes Windows 11 uses; `mono` is for logs.
+pub const Family = enum { ui, display, mono, icon };
+
+/// Surface alpha behaviour. `premultiplied` lets the DWM Mica backdrop show
+/// through wherever the frame is cleared to transparent.
+pub const AlphaMode = enum { ignore, premultiplied };
+
 pub const TextOpts = struct {
     size: f32 = 13,
     color: Color = Color.hex(0xEDEDED),
     alignment: Align = .left,
     vcenter: bool = true,
     bold: bool = false,
-    mono: bool = false,
+    family: Family = .ui,
     clip: bool = true,
 };
 
@@ -90,7 +94,7 @@ const IID_IDWriteFactory = c.GUID{
 const FontFormat = struct {
     size: f32,
     bold: bool,
-    mono: bool,
+    family: Family,
     format: *c.IDWriteTextFormat,
 };
 
@@ -104,12 +108,13 @@ pub const Renderer = struct {
     formats: [max_formats]FontFormat = undefined,
     format_count: usize = 0,
     hwnd: c.HWND = null,
+    alpha_mode: AlphaMode = .ignore,
     width: f32 = 0,
     height: f32 = 0,
     utf16_buf: [2048]u16 = undefined,
 
-    pub fn init(hwnd: c.HWND) !Renderer {
-        var self = Renderer{ .factory = undefined, .dwrite = undefined, .hwnd = hwnd };
+    pub fn init(hwnd: c.HWND, alpha_mode: AlphaMode) !Renderer {
+        var self = Renderer{ .factory = undefined, .dwrite = undefined, .hwnd = hwnd, .alpha_mode = alpha_mode };
 
         const opts: c.D2D1_FACTORY_OPTIONS = .{ .debugLevel = c.D2D1_DEBUG_LEVEL_NONE };
         var factory: ?*c.ID2D1Factory = null;
@@ -180,7 +185,10 @@ pub const Renderer = struct {
             .type = c.D2D1_RENDER_TARGET_TYPE_DEFAULT,
             .pixelFormat = .{
                 .format = c.DXGI_FORMAT_B8G8R8A8_UNORM,
-                .alphaMode = c.D2D1_ALPHA_MODE_IGNORE,
+                .alphaMode = switch (self.alpha_mode) {
+                    .ignore => c.D2D1_ALPHA_MODE_IGNORE,
+                    .premultiplied => c.D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
             },
             // 96 dpi means one DIP == one device pixel: the UI scales its own
             // metrics by window DPI, so D2D must not scale them a second time.
@@ -228,13 +236,21 @@ pub const Renderer = struct {
 
     pub fn begin(self: *Renderer, background: Color) void {
         self.ensureTarget() catch return;
+        if (self.rt == null) return;
         const target = self.renderTargetPtr();
         self.rt.?.lpVtbl[0].Base.BeginDraw.?(target);
         self.rt.?.lpVtbl[0].Base.Clear.?(target, &background.toD2d());
     }
 
     /// Returns false when the device was lost and the frame must be retried.
+    /// True while the render target is alive; WM_PAINT uses it to schedule a
+    /// rebuild after D2D loses the target (mode change, RDP session, ...).
+    pub fn hasTarget(self: *Renderer) bool {
+        return self.rt != null;
+    }
+
     pub fn end(self: *Renderer) bool {
+        if (self.rt == null) return true;
         const target = self.renderTargetPtr();
         const hr = self.rt.?.lpVtbl[0].Base.EndDraw.?(target, null, null);
         if (hr == c.D2DERR_RECREATE_TARGET) {
@@ -282,6 +298,47 @@ pub const Renderer = struct {
         self.rt.?.lpVtbl[0].Base.DrawRoundedRectangle.?(self.renderTargetPtr(), &shape, @ptrCast(b), width, null);
     }
 
+    /// Vertical two-stop gradient inside `rect`, used for the Mica-like page
+    /// background and for accent hovers. Cheap: one brush, no layers.
+    pub fn fillVerticalGradient(self: *Renderer, rect: Rect, top: Color, bottom: Color) void {
+        if (self.rt == null) return;
+        const target = self.renderTargetPtr();
+        const stops = [2]c.D2D1_GRADIENT_STOP{
+            .{ .position = 0, .color = top.toD2d() },
+            .{ .position = 1, .color = bottom.toD2d() },
+        };
+
+        var collection: ?*c.ID2D1GradientStopCollection = null;
+        const hr = self.rt.?.lpVtbl[0].Base.CreateGradientStopCollection.?(
+            target,
+            &stops,
+            2,
+            c.D2D1_GAMMA_2_2,
+            c.D2D1_EXTEND_MODE_CLAMP,
+            @ptrCast(@alignCast(&collection)),
+        );
+        if (hr < 0 or collection == null) return;
+        defer _ = collection.?.lpVtbl[0].Base.Base.Release.?(@ptrCast(collection.?));
+
+        var brush: ?*c.ID2D1LinearGradientBrush = null;
+        const props = c.D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES{
+            .startPoint = .{ .x = rect.x, .y = rect.y },
+            .endPoint = .{ .x = rect.x, .y = rect.bottom() },
+        };
+        const hr2 = self.rt.?.lpVtbl[0].Base.CreateLinearGradientBrush.?(
+            target,
+            &props,
+            null,
+            collection.?,
+            @ptrCast(@alignCast(&brush)),
+        );
+        if (hr2 < 0 or brush == null) return;
+        defer _ = brush.?.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(brush.?));
+
+        const r = c.D2D1_RECT_F{ .left = rect.x, .top = rect.y, .right = rect.right(), .bottom = rect.bottom() };
+        self.rt.?.lpVtbl[0].Base.FillRectangle.?(target, &r, @ptrCast(brush.?));
+    }
+
     pub fn line(self: *Renderer, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) void {
         const b = self.brush orelse return;
         self.setColor(color);
@@ -311,7 +368,7 @@ pub const Renderer = struct {
     /// Converts UTF-8 to UTF-16 and draws it. Over-long strings are truncated.
     pub fn text(self: *Renderer, str: []const u8, rect: Rect, opts: TextOpts) void {
         const b = self.brush orelse return;
-        const format = self.formatFor(opts.size, opts.bold, opts.mono) orelse return;
+        const format = self.formatFor(opts.size, opts.bold, opts.family) orelse return;
         const len = std.unicode.utf8ToUtf16Le(self.utf16_buf[0 .. self.utf16_buf.len - 1], str) catch return;
         if (len == 0) return;
         self.utf16_buf[len] = 0;
@@ -341,8 +398,8 @@ pub const Renderer = struct {
     }
 
     /// Width in DIPs of `str` at the given format.
-    pub fn measure(self: *Renderer, str: []const u8, size: f32, bold: bool, mono: bool) f32 {
-        const format = self.formatFor(size, bold, mono) orelse return 0;
+    pub fn measure(self: *Renderer, str: []const u8, size: f32, bold: bool, family: Family) f32 {
+        const format = self.formatFor(size, bold, family) orelse return 0;
         const len = std.unicode.utf8ToUtf16Le(&self.utf16_buf, str) catch return 0;
         var layout: ?*c.IDWriteTextLayout = null;
         const hr = self.dwrite.lpVtbl[0].CreateTextLayout.?(
@@ -362,22 +419,26 @@ pub const Renderer = struct {
         return metrics.widthIncludingTrailingWhitespace;
     }
 
-    fn formatFor(self: *Renderer, size: f32, bold: bool, mono: bool) ?*c.IDWriteTextFormat {
+    fn formatFor(self: *Renderer, size: f32, bold: bool, family: Family) ?*c.IDWriteTextFormat {
         var i: usize = 0;
         while (i < self.format_count) : (i += 1) {
             const f = self.formats[i];
-            if (f.size == size and f.bold == bold and f.mono == mono) return f.format;
+            if (f.size == size and f.bold == bold and f.family == family) return f.format;
         }
         if (self.format_count == max_formats) return self.formats[0].format;
 
-        const family: [*c]const u16 = if (mono)
-            std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono")
-        else
-            std.unicode.utf8ToUtf16LeStringLiteral("Microsoft YaHei UI");
+        const family_name: [*c]const u16 = switch (family) {
+            // Segoe UI Variable is the Windows 11 UI face; DirectWrite falls
+            // back to Segoe UI when it is missing (Windows 10).
+            .ui => std.unicode.utf8ToUtf16LeStringLiteral("Segoe UI Variable Text"),
+            .display => std.unicode.utf8ToUtf16LeStringLiteral("Segoe UI Variable Display"),
+            .mono => std.unicode.utf8ToUtf16LeStringLiteral("Cascadia Mono"),
+            .icon => std.unicode.utf8ToUtf16LeStringLiteral("Segoe Fluent Icons"),
+        };
         var format: ?*c.IDWriteTextFormat = null;
         const hr = self.dwrite.lpVtbl[0].CreateTextFormat.?(
             self.dwrite,
-            family,
+            family_name,
             null,
             if (bold) c.DWRITE_FONT_WEIGHT_SEMI_BOLD else c.DWRITE_FONT_WEIGHT_NORMAL,
             c.DWRITE_FONT_STYLE_NORMAL,
@@ -388,7 +449,7 @@ pub const Renderer = struct {
         );
         if (hr < 0 or format == null) return null;
         _ = format.?.lpVtbl[0].SetWordWrapping.?(format, c.DWRITE_WORD_WRAPPING_NO_WRAP);
-        self.formats[self.format_count] = .{ .size = size, .bold = bold, .mono = mono, .format = format.? };
+        self.formats[self.format_count] = .{ .size = size, .bold = bold, .family = family, .format = format.? };
         self.format_count += 1;
         return format.?;
     }
