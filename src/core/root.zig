@@ -16,6 +16,8 @@ pub const pipeline = @import("pipeline.zig");
 pub const config = @import("config.zig");
 pub const instances = @import("instances.zig");
 pub const logging = @import("logging.zig");
+pub const http = @import("http.zig");
+pub const runtime = @import("runtime.zig");
 
 test {
     @import("std").testing.refAllDeclsRecursive(@This());

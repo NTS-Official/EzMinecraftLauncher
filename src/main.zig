@@ -52,7 +52,7 @@ const Options = struct {
     /// of stopping after printing the command line.
     launch: bool = false,
 
-    const Mode = enum { gui, print_command, list_versions, verify };
+    const Mode = enum { gui, print_command, list_versions, verify, install_java };
 };
 
 const usage =
@@ -67,6 +67,8 @@ const usage =
     \\                                              校验并修复版本文件，不启动游戏
     \\
     \\选项:
+    \\  --install-java <组件|auto> [版本]
+    \\                                              下载 Mojang 提供的 Java 运行时
     \\  --root <目录>     覆盖 .minecraft 根目录（默认 %APPDATA%\.minecraft）
     \\  --no-assets       跳过资源文件校验
     \\  --help            显示本帮助
@@ -97,6 +99,7 @@ pub fn main() !void {
         .print_command => try printCommand(allocator, options),
         .list_versions => try listVersions(allocator, options),
         .verify => try verifyOnly(allocator, options),
+        .install_java => try installJava(allocator, options),
     }
 }
 
@@ -117,6 +120,8 @@ fn parseArgs(args: []const []const u8) ArgError!Options {
             options.mode = .list_versions;
         } else if (std.mem.eql(u8, arg, "--verify")) {
             options.mode = .verify;
+        } else if (std.mem.eql(u8, arg, "--install-java")) {
+            options.mode = .install_java;
         } else if (std.mem.eql(u8, arg, "--no-assets")) {
             options.check_assets = false;
         } else if (std.mem.eql(u8, arg, "--launch")) {
@@ -230,6 +235,102 @@ fn verifyOnly(allocator: std.mem.Allocator, options: Options) !void {
         outcome.assets_missing,
     });
     try stdout.print("校验完成\n", .{});
+}
+
+/// 下载 Mojang 提供的 Java 运行时。
+///
+/// 位置参数既可以是组件名（`java-runtime-epsilon`），也可以是版本号（`26.3`）——
+/// 后者会从版本 JSON 的 `javaVersion.component` 读取组件，也就是「这个版本需要哪个
+/// 运行时」的官方答案。
+fn installJava(allocator: std.mem.Allocator, options: Options) !void {
+    var stdout = std.io.getStdOut().writer();
+    var dirs = try openDirs(allocator, options);
+    defer dirs.deinit();
+
+    const launcher_dir = launcherDir(allocator) catch |err| {
+        try stdout.print("无法确定启动器目录: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    defer allocator.free(launcher_dir);
+
+    const component = try resolveRuntimeComponent(allocator, options.version);
+    defer allocator.free(component);
+
+    try stdout.print("组件 {s}：读取运行时清单……\n", .{component});
+    var plan = mcl.runtime.fetchPlan(allocator, component, .{}) catch |err| {
+        try stdout.print("获取清单失败: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    defer plan.deinit();
+
+    const total_mib = @as(f64, @floatFromInt(plan.totalBytes())) / (1024.0 * 1024.0);
+    try stdout.print("运行时 {s}（{s}）：{d} 个文件，{d:.1} MiB\n", .{
+        plan.component,
+        plan.version_name,
+        plan.files.len,
+        total_mib,
+    });
+
+    var reporter = ProgressReporter{ .stdout = stdout };
+    const result = mcl.runtime.install(allocator, launcher_dir, &plan, .{
+        .progress = ProgressReporter.onProgress,
+        .ctx = &reporter,
+    }) catch |err| {
+        try stdout.print("\n下载失败: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    defer result.deinit(allocator);
+
+    try stdout.print("\n安装完成: {s}\n", .{result.runtime_dir});
+    try stdout.print("java: {s}\n", .{result.java_path});
+    try stdout.print("可在设置页用它作为全局 Java 运行时\n", .{});
+}
+
+const ProgressReporter = struct {
+    stdout: std.fs.File.Writer,
+    last_percent: u8 = 255,
+
+    fn onProgress(ctx: *anyopaque, done_files: usize, total_files: usize, done_bytes: u64, total_bytes: u64) void {
+        const self: *ProgressReporter = @ptrCast(@alignCast(ctx));
+        const percent: u8 = if (total_bytes == 0) 0 else @intCast(@min(done_bytes * 100 / total_bytes, 100));
+        if (percent == self.last_percent and done_files != total_files) return;
+        self.last_percent = percent;
+        self.stdout.print("\r  {d:>3}%  {d}/{d} 个文件", .{ percent, done_files, total_files }) catch {};
+        if (done_files == total_files) self.stdout.writeAll("\n") catch {};
+    }
+};
+
+/// `<组件名>` 直接使用；`<版本号>` 则解析该版本的 `javaVersion.component`。
+fn resolveRuntimeComponent(allocator: std.mem.Allocator, spec: []const u8) ![]u8 {
+    if (std.mem.startsWith(u8, spec, "java-runtime-") or
+        std.mem.startsWith(u8, spec, "jre-") or
+        std.mem.eql(u8, spec, "minecraft-java-exe"))
+    {
+        return allocator.dupe(u8, spec);
+    }
+
+    var dirs = try openDirs(allocator, .{ .version = spec });
+    defer dirs.deinit();
+    const json_path = try dirs.versionJson(spec);
+    defer dirs.allocator.free(json_path);
+
+    const json = std.fs.cwd().readFileAlloc(allocator, json_path, 8 * 1024 * 1024) catch |err| {
+        std.debug.print("读取 {s} 失败: {s}\n", .{ json_path, @errorName(err) });
+        return err;
+    };
+    defer allocator.free(json);
+
+    const component = mcl.runtime.componentOf(json) orelse return error.UnknownRuntimeComponent;
+    return allocator.dupe(u8, component);
+}
+
+fn launcherDir(allocator: std.mem.Allocator) ![]u8 {
+    const base = std.process.getEnvVarOwned(allocator, "APPDATA") catch |err| switch (err) {
+        error.EnvironmentVariableNotFound => return error.NoAppData,
+        else => return err,
+    };
+    defer allocator.free(base);
+    return std.fs.path.join(allocator, &.{ base, "EzMinecraftLauncher" });
 }
 
 fn listVersions(allocator: std.mem.Allocator, options: Options) !void {

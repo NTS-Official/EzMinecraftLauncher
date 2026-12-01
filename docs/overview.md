@@ -43,13 +43,14 @@ src/
     args.zig          参数展开、规则与 feature 过滤
     assets.zig        asset index → objects 映射
     download.zig      SHA-1 校验下载（.part + 原子 rename）
-    natives.zig       本地库解压（仅旧版 
-atives 映射需要；覆盖写，跳过重复条目）
+    natives.zig       本地库解压（仅旧版 `natives` 映射需要；覆盖写，跳过重复条目）
     java.zig          Java 运行时探测与扫描（MCL_JAVA → JAVA_HOME → PATH → 常见安装路径）
-    instances.zig     实例存储：instances\<id>\instance.json + 隔离的 minecraft\ 目录
+    http.zig          HTTP 抓取与带 SHA-1 校验的原子下载
+    runtime.zig       Mojang 运行时元数据解析与解包安装
     launch.zig        子进程创建
     pipeline.zig      准备阶段编排：检查 → 下载 → 校验资源 → 解压（仅旧版）→ 启动（-Xms/-Xmx 与额外 JVM 参数在此注入）
     config.zig        config.json 读写（原子写、未知字段容忍、内存钳制）
+    instances.zig     实例存储：instances\<id>\instance.json + 隔离的 minecraft\ 目录
     logging.zig       结构化日志、文件轮转、监听器、诊断导出
   platform/win/       win32 平台层
     win32.zig         全项目唯一的 @cImport（windows.h / d2d1 / dwrite / d3d11 / dxgi1_2）
@@ -80,6 +81,23 @@ text_field.zig  单行文本编辑缓冲区（UTF-8 边界、代理对、容量�
 
 选择优先级：实例自带的 `java_path` → 全局 `java_path` → 符合版本 `javaVersion.majorVersion`
 的最小可用运行时。界面上如果所选版本低于要求，会直接写出来（例："Java 8（低于 26.3 需要的 25）"）。
+
+### 自动下载运行时
+
+当探测到的运行时都不满足版本要求时，设置页的 Java 卡片会把 `‹ n/m ›` 换成 `下载 Java <主版本>`。
+下载走 Mojang 自己的元数据链，和 Prism 用的是同一套：
+
+1. `https://launchermeta.mojang.com/v1/products/java-runtime/<sha>/all.json` 拿到平台 → 组件 →
+   manifest 的索引；
+2. 版本 JSON 的 `javaVersion.component` 决定组件（26.3 是 `java-runtime-epsilon`），
+   `windows-x64` 下解析出 `piston-meta` 上的 manifest；
+3. manifest 里每个文件带 `downloads.raw.{url, sha1, size}`，逐个下载到
+   `%APPDATA%\EzMinecraftLauncher\runtimes\<组件>\`，按 `<dest>.part` + SHA-1 校验 + 原子改名落盘。
+
+同一套逻辑也暴露成命令行：`EzMinecraftLauncher --install-java 26.3`（或直接给组件名
+`java-runtime-epsilon`）。实测 411 个文件、101.2 MiB、约 4 分半，装完 `bin\java.exe -version`
+输出 `openjdk 25.0.5.1`。下载在后台线程进行，进度显示在 Java 卡片的第二行，完成后自动写进
+`config.json` 的 `java_path` 并切换过去。
 
 ## 本地库（natives）
 
@@ -117,4 +135,4 @@ text_field.zig  单行文本编辑缓冲区（UTF-8 边界、代理对、容量�
   实例详情里直接改；尚不能复制实例或导入整合包，实例级 JVM 参数也还只有数据结构没有输入框。
 - **文本输入**：TextField 按 UTF-8 边界编辑，WM_CHAR 会重组 UTF-16 代理对，因此中文可以正常输入；
   版本号字段仍然只收 ASCII。
-- **Java 自动下载**：只做检测与选择，不下载运行时。
+- **Java 自动下载**：只下载 Mojang 官方运行时；不检测系统包管理器，也不做版本降级。

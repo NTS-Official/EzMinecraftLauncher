@@ -1,0 +1,105 @@
+//! Minimal HTTPS helpers for the launcher.
+//!
+//! Everything Mojang serves is plain HTTPS with a public certificate, so a
+//! single `std.http.Client` per operation is enough. The certificate bundle is
+//! filled from the Windows ROOT store on first use (`Client.open` rescans it
+//! when empty), which is why no CA file is shipped with the launcher.
+
+const std = @import("std");
+
+pub const default_timeout_ms = 30 * 1000;
+
+pub const Error = error{
+    HttpStatus,
+    ResponseTooLarge,
+    EmptyResponse,
+    Sha1Mismatch,
+    SizeMismatch,
+};
+
+pub const Response = struct {
+    body: []u8,
+    status: std.http.Status,
+
+    pub fn deinit(self: Response, allocator: std.mem.Allocator) void {
+        allocator.free(self.body);
+    }
+};
+
+/// Fetches `url` and returns the body. Redirects are followed by `fetch`.
+/// `max_bytes` guards against a misrouted URL dumping something huge into RAM.
+pub fn fetch(allocator: std.mem.Allocator, url: []const u8, max_bytes: usize) !Response {
+    var client: std.http.Client = .{ .allocator = allocator };
+    defer client.deinit();
+
+    var body = std.ArrayList(u8).init(allocator);
+    errdefer body.deinit();
+
+    const result = try client.fetch(.{
+        .location = .{ .url = url },
+        .response_storage = .{ .dynamic = &body },
+        .max_append_size = max_bytes,
+        .keep_alive = false,
+    });
+
+    if (result.status != .ok) return Error.HttpStatus;
+    if (body.items.len == 0) return Error.EmptyResponse;
+
+    return .{ .body = try body.toOwnedSlice(), .status = result.status };
+}
+
+/// Downloads `url` into `dest_path`, verifying size and SHA-1 when the caller
+/// knows them. The file is written to `<dest_path>.part` first so an aborted
+/// download never leaves a half-written jar/runtime file behind.
+pub fn downloadFile(
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    dest_path: []const u8,
+    expected_sha1: ?[]const u8,
+    expected_size: ?u64,
+) !void {
+    const response = try fetch(allocator, url, 256 * 1024 * 1024);
+    defer response.deinit(allocator);
+
+    if (expected_size) |size| {
+        if (response.body.len != size) return Error.SizeMismatch;
+    }
+    if (expected_sha1) |sha1| {
+        var digest: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash(response.body, &digest, .{});
+        var hex: [40]u8 = undefined;
+        _ = std.fmt.bufPrint(&hex, "{s}", .{std.fmt.fmtSliceHexLower(&digest)}) catch unreachable;
+        if (!std.ascii.eqlIgnoreCase(&hex, sha1)) return Error.Sha1Mismatch;
+    }
+
+    if (std.fs.path.dirname(dest_path)) |parent| try std.fs.cwd().makePath(parent);
+
+    const part_path = try std.fmt.allocPrint(allocator, "{s}.part", .{dest_path});
+    defer allocator.free(part_path);
+
+    {
+        const file = try std.fs.cwd().createFile(part_path, .{ .truncate = true });
+        defer file.close();
+        try file.writeAll(response.body);
+        try file.sync();
+    }
+    std.fs.cwd().rename(part_path, dest_path) catch |err| switch (err) {
+        error.PathAlreadyExists, error.AccessDenied => {
+            std.fs.cwd().deleteFile(dest_path) catch {};
+            try std.fs.cwd().rename(part_path, dest_path);
+        },
+        else => return err,
+    };
+}
+
+test "sha1 comparison accepts upper and lower case" {
+    // The digest of "abc" is a9993e364706816aba3e25717850c26c9cd0d89d.
+    const digest_hex = "a9993e364706816aba3e25717850c26c9cd0d89d";
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash("abc", &digest, .{});
+
+    var hex: [40]u8 = undefined;
+    _ = std.fmt.bufPrint(&hex, "{s}", .{std.fmt.fmtSliceHexLower(&digest)}) catch unreachable;
+    try std.testing.expectEqualStrings(digest_hex, &hex);
+    try std.testing.expect(std.ascii.eqlIgnoreCase(&hex, "A9993E364706816ABA3E25717850C26C9CD0D89D"));
+}

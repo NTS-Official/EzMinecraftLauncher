@@ -76,6 +76,7 @@ const Hit = union(enum) {
     check_assets,
     export_diag,
     refind_java,
+    java_download,
     java_prev,
     java_next,
     log_level: u8,
@@ -176,6 +177,44 @@ pub const Options = struct {
     root: ?[]const u8 = null,
 };
 
+/// Progress of a Mojang runtime download. The worker thread writes it under the
+/// mutex; the UI only ever reads a snapshot, so a slow install never stalls a frame.
+pub const JavaDownload = struct {
+    mutex: std.Thread.Mutex = .{},
+    active: bool = false,
+    finished: bool = false,
+    /// Set by the UI once it has reported the result into the log.
+    consumed: bool = false,
+    ok: bool = false,
+    component: []const u8 = "",
+    done_files: usize = 0,
+    total_files: usize = 0,
+    done_bytes: u64 = 0,
+    total_bytes: u64 = 0,
+    java_path: [std.fs.max_path_bytes]u8 = undefined,
+    java_path_len: usize = 0,
+    message: [192]u8 = undefined,
+    message_len: usize = 0,
+
+    pub fn setMessage(self: *JavaDownload, comptime fmt: []const u8, args: anytype) void {
+        const formatted = std.fmt.bufPrint(&self.message, fmt, args) catch return;
+        self.message_len = formatted.len;
+    }
+
+    pub fn text(self: *const JavaDownload) []const u8 {
+        return self.message[0..self.message_len];
+    }
+
+    pub fn javaPath(self: *const JavaDownload) []const u8 {
+        return self.java_path[0..self.java_path_len];
+    }
+
+    pub fn fraction(self: *const JavaDownload) ?f32 {
+        if (self.total_bytes == 0) return null;
+        return @min(@as(f32, @floatFromInt(self.done_bytes)) / @as(f32, @floatFromInt(self.total_bytes)), 1.0);
+    }
+};
+
 var g_app: ?*App = null;
 
 pub const App = struct {
@@ -217,6 +256,9 @@ pub const App = struct {
     /// Every Java runtime found on this machine, so the user can pick one.
     runtimes: []java_mod.Runtime = &.{},
     runtime_index: usize = 0,
+    /// Mojang runtime download; written by a worker thread, read by the UI.
+    java_download: JavaDownload = .{},
+    java_worker: ?std.Thread = null,
 
     // logging
     log_ring: LogRing = .{},
@@ -637,10 +679,184 @@ fn refreshJava(self: *App) !void {
     self.applyRuntime(.{ .path = java.path, .major = java.major });
 }
 
+// ----------------------------------------------------------------------- java download
+
+/// The runtime component this version asks for, straight out of its JSON
+/// (`javaVersion.component`). Returned string is owned by the caller.
+fn versionComponent(self: *App) ?[]u8 {
+    const id = self.version.slice();
+    if (id.len == 0) return null;
+    const json_path = self.dirs.versionJson(id) catch return null;
+    defer self.dirs.allocator.free(json_path);
+    const json = std.fs.cwd().readFileAlloc(self.allocator, json_path, 8 * 1024 * 1024) catch return null;
+    defer self.allocator.free(json);
+    const component = mcl.runtime.componentOf(json) orelse return null;
+    return self.allocator.dupe(u8, component) catch null;
+}
+
+fn javaDownloadBusy(self: *App) bool {
+    self.java_download.mutex.lock();
+    defer self.java_download.mutex.unlock();
+    return self.java_download.active;
+}
+
+/// Whether the current pick can actually run the selected version. Drives the
+/// "下载 Java" affordance: it only appears when nothing on disk is new enough.
+fn javaSatisfied(self: *App) bool {
+    const required = self.requiredJavaMajor() orelse return true;
+    if (self.java_major >= required) return true;
+    if (self.runtimes.len == 0) return false;
+    const index = @min(self.runtime_index, self.runtimes.len - 1);
+    return self.runtimes[index].major >= required;
+}
+
+/// Text for the Java card's second line: either the pick or the download progress.
+fn javaCaption(self: *App, buf: []u8) []const u8 {
+    self.java_download.mutex.lock();
+    defer self.java_download.mutex.unlock();
+    if (self.java_download.active) {
+        const percent: u32 = if (self.java_download.total_bytes == 0) 0 else @intCast(
+            @min(self.java_download.done_bytes * 100 / self.java_download.total_bytes, 100),
+        );
+        return std.fmt.bufPrint(buf, "正在下载 {s}：{d}% · {d}/{d} 个文件", .{
+            self.java_download.component,
+            percent,
+            self.java_download.done_files,
+            self.java_download.total_files,
+        }) catch self.java_download.text();
+    }
+    return self.java_line;
+}
+
+fn startJavaDownload(self: *App) void {
+    if (self.javaDownloadBusy()) return;
+    const component = self.versionComponent() orelse {
+        self.logger.log(.warn, "java", "无法从 {s} 的 JSON 读取 javaVersion.component", .{self.version.slice()});
+        return;
+    };
+
+    {
+        self.java_download.mutex.lock();
+        defer self.java_download.mutex.unlock();
+        self.java_download = .{
+            .active = true,
+            .component = component,
+        };
+    }
+    self.logger.log(.info, "java", "开始下载运行时 {s}", .{component});
+
+    const thread = std.Thread.spawn(.{}, javaWorkerMain, .{JavaWorkerArgs{
+        .app = self,
+        .component = component,
+    }}) catch |err| {
+        self.allocator.free(component);
+        self.java_download.mutex.lock();
+        self.java_download.active = false;
+        self.java_download.mutex.unlock();
+        self.logger.log(.err, "java", "无法启动下载线程: {s}", .{@errorName(err)});
+        return;
+    };
+    thread.detach();
+    self.java_worker = thread;
+    self.invalidate();
+}
+
+fn pollJavaDownload(self: *App) void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var path_len: usize = 0;
+    var ok = false;
+    {
+        self.java_download.mutex.lock();
+        defer self.java_download.mutex.unlock();
+        if (!self.java_download.finished or self.java_download.consumed) return;
+        self.java_download.consumed = true;
+        ok = self.java_download.ok;
+        path_len = self.java_download.java_path_len;
+        @memcpy(path_buf[0..path_len], self.java_download.java_path[0..path_len]);
+    }
+
+    if (!ok) {
+        self.logger.log(.err, "java", "Java 运行时下载失败", .{});
+        self.invalidate();
+        return;
+    }
+
+    self.logger.log(.info, "java", "Java 运行时已安装: {s}", .{path_buf[0..path_len]});
+    self.setConfigString(&self.config.java_path, path_buf[0..path_len]);
+    self.reloadRuntimes();
+    self.applyRuntime(self.runtimes[self.runtime_index]);
+    self.saveConfig();
+    self.invalidate();
+}
+
+const JavaWorkerArgs = struct {
+    app: *App,
+    component: []u8,
+};
+
+fn javaWorkerMain(args: JavaWorkerArgs) void {
+    const self = args.app;
+    const allocator = self.allocator;
+    defer allocator.free(args.component);
+
+    var plan = mcl.runtime.fetchPlan(allocator, args.component, .{}) catch |err| {
+        self.java_download.mutex.lock();
+        defer self.java_download.mutex.unlock();
+        self.java_download.active = false;
+        self.java_download.finished = true;
+        self.java_download.ok = false;
+        self.java_download.setMessage("获取清单失败: {s}", .{@errorName(err)});
+        return;
+    };
+    defer plan.deinit();
+
+    {
+        self.java_download.mutex.lock();
+        self.java_download.total_files = plan.files.len;
+        self.java_download.total_bytes = plan.totalBytes();
+        self.java_download.mutex.unlock();
+    }
+
+    const result = mcl.runtime.install(allocator, self.launcher_dir, &plan, .{
+        .progress = onJavaInstallProgress,
+        .ctx = &self.java_download,
+    }) catch |err| {
+        self.java_download.mutex.lock();
+        defer self.java_download.mutex.unlock();
+        self.java_download.active = false;
+        self.java_download.finished = true;
+        self.java_download.ok = false;
+        self.java_download.setMessage("下载失败: {s}", .{@errorName(err)});
+        return;
+    };
+    defer result.deinit(allocator);
+
+    self.java_download.mutex.lock();
+    defer self.java_download.mutex.unlock();
+    self.java_download.active = false;
+    self.java_download.finished = true;
+    self.java_download.ok = true;
+    const path = result.java_path;
+    self.java_download.java_path_len = @min(path.len, self.java_download.java_path.len);
+    @memcpy(self.java_download.java_path[0..self.java_download.java_path_len], path[0..self.java_download.java_path_len]);
+    self.java_download.setMessage("安装完成", .{});
+}
+
+fn onJavaInstallProgress(ctx: *anyopaque, done_files: usize, total_files: usize, done_bytes: u64, total_bytes: u64) void {
+    const state: *JavaDownload = @ptrCast(@alignCast(ctx));
+    state.mutex.lock();
+    defer state.mutex.unlock();
+    state.done_files = done_files;
+    state.total_files = total_files;
+    state.done_bytes = done_bytes;
+    state.total_bytes = total_bytes;
+}
+
 // ----------------------------------------------------------------------- frame
 
 fn tick(self: *App) void {
     self.pollWorker();
+    self.pollJavaDownload();
 
     const now = std.time.milliTimestamp();
     if (now - self.caret_at_ms > 530) {
@@ -1353,10 +1569,11 @@ fn paintSettings(self: *App, u: f32, body: Rect) void {
     widgets.card(r, &self.theme, java_card, u, false);
     const java_inner = java_card.inset(20 * u);
     self.cardTitle(r, .{ .x = java_inner.x, .y = java_inner.y, .w = java_inner.w, .h = 22 * u }, "Java 运行时", u);
+    var java_caption_buf: [192]u8 = undefined;
     self.labelElided(
         r,
         .{ .x = java_inner.x, .y = java_inner.y + 28 * u, .w = java_inner.w, .h = 40 * u },
-        self.java_line,
+        self.javaCaption(&java_caption_buf),
         tokens.typography.caption,
         theme_mod.color(p.text_secondary),
         u,
@@ -1381,7 +1598,21 @@ fn paintSettings(self: *App, u: f32, body: Rect) void {
     }, u);
     self.pushHit(next_rect, .java_next);
 
-    if (self.runtimes.len > 0) {
+    if (!self.javaSatisfied()) {
+        // No detected runtime can run this version: offer Mojang's own runtime.
+        const busy = self.javaDownloadBusy();
+        var label_buf: [32]u8 = undefined;
+        const text = if (busy)
+            "下载中…"
+        else
+            std.fmt.bufPrint(&label_buf, "下载 Java {d}", .{self.requiredJavaMajor() orelse 0}) catch "下载 Java";
+        const download_rect = Rect{ .x = next_rect.right() + 8 * u, .y = next_rect.y, .w = 116 * u, .h = 32 * u };
+        widgets.button(r, &self.theme, download_rect, text, .accent, .{
+            .hovered = sameHit(self.hot, .java_download),
+            .disabled = busy,
+        }, u);
+        self.pushHit(download_rect, .java_download);
+    } else if (self.runtimes.len > 0) {
         var counter: [32]u8 = undefined;
         const text = std.fmt.bufPrint(&counter, "{d} / {d}", .{ self.runtime_index + 1, self.runtimes.len }) catch "";
         widgets.label(r, &self.theme, .{ .x = next_rect.right() + 8 * u, .y = next_rect.y, .w = 56 * u, .h = 32 * u }, text, tokens.typography.caption, theme_mod.color(p.text_tertiary), u, .left);
@@ -1817,6 +2048,7 @@ fn activate(self: *App, hit: Hit) void {
             self.refreshJava() catch {};
             self.invalidate();
         },
+        .java_download => self.startJavaDownload(),
         .java_prev => self.cycleRuntime(-1),
         .java_next => self.cycleRuntime(1),
         .log_level => |level| {
@@ -2115,7 +2347,15 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
         std.Thread.sleep(4 * std.time.ns_per_ms);
     }
 
-    if (self.running) self.progress.requestCancel() else self.shutdown();
+    if (self.running) {
+        self.progress.requestCancel();
+    } else if (self.javaDownloadBusy()) {
+        // The download worker still owns App fields; leaking the App is the only
+        // safe option and matches what a running game already does.
+        self.logger.log(.warn, "java", "窗口已关闭，但 Java 下载仍在进行，启动器将留在后台", .{});
+    } else {
+        self.shutdown();
+    }
 }
 
 const WorkerArgs = struct {
