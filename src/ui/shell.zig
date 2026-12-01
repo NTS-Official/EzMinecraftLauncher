@@ -8,13 +8,13 @@
 
 const std = @import("std");
 const capy = @import("capy");
-const d2d = @import("platform").d2d;
-const system = @import("platform").system;
+const d2d = @import("win32").d2d;
+const system = @import("win32").system;
 const c = d2d.c;
 const tokens = @import("tokens.zig");
 const theme_mod = @import("theme.zig");
 const widgets = @import("widgets.zig");
-const mcl = @import("mcl");
+const mcl = @import("emcl");
 
 const config_mod = mcl.config;
 const logging = mcl.logging;
@@ -81,6 +81,7 @@ const Hit = union(enum) {
     log_level: u8,
     instance: usize,
     instance_launch,
+    instance_verify,
     instance_default,
     instance_new,
     instance_delete,
@@ -1220,7 +1221,14 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
     }, u);
     self.pushHit(launch_rect, .instance_launch);
 
-    const default_rect = Rect{ .x = launch_rect.right() + 8 * u, .y = launch_rect.y, .w = 120 * u, .h = button_h };
+    const verify_rect = Rect{ .x = launch_rect.right() + 8 * u, .y = launch_rect.y, .w = 110 * u, .h = button_h };
+    widgets.button(r, &self.theme, verify_rect, "校验并修复", .standard, .{
+        .hovered = sameHit(self.hot, .instance_verify),
+        .disabled = busy or inst == null,
+    }, u);
+    self.pushHit(verify_rect, .instance_verify);
+
+    const default_rect = Rect{ .x = verify_rect.right() + 8 * u, .y = launch_rect.y, .w = 120 * u, .h = button_h };
     widgets.button(r, &self.theme, default_rect, "设为默认", .standard, .{
         .hovered = sameHit(self.hot, .instance_default),
         .disabled = inst == null,
@@ -1538,6 +1546,14 @@ fn progressFraction(self: *App) f32 {
 }
 
 fn startLaunch(self: *App) void {
+    self.startLaunchMode(.play);
+}
+
+/// What the Launcher button does: play for real, or run the whole preparation
+/// and stop before java (`校验并修复`).
+const LaunchMode = enum { play, verify };
+
+fn startLaunchMode(self: *App, mode: LaunchMode) void {
     if (self.running) return;
 
     const username = self.username.slice();
@@ -1576,6 +1592,7 @@ fn startLaunch(self: *App) void {
         .username = self.allocator.dupe(u8, username) catch return,
         .version_id = undefined,
         .check_assets = if (instance) |inst| inst.check_assets else self.config.check_assets,
+        .dry_run = mode == .verify,
     };
     args.version_id = self.allocator.dupe(u8, version_id) catch {
         self.allocator.free(args.username);
@@ -1602,7 +1619,11 @@ fn startLaunch(self: *App) void {
     self.progress.reset();
     self.progress.mutex.unlock();
 
-    self.logger.log(.info, "launch", "启动 {s}（离线用户 {s}）", .{ version_id, username });
+    self.logger.log(.info, "launch", "{s} {s}（离线用户 {s}）", .{
+        if (mode == .verify) "校验" else "启动",
+        version_id,
+        username,
+    });
     self.running = true;
     self.last_stage = .idle;
     self.last_message_len = 0;
@@ -1698,6 +1719,7 @@ fn activate(self: *App, hit: Hit) void {
             self.invalidate();
         },
         .launch, .instance_launch => self.startLaunch(),
+        .instance_verify => self.startLaunchMode(.verify),
         .cancel => if (self.game_pid != 0) self.terminateGame() else self.progress.requestCancel(),
         .username => {
             self.focus = .username;
@@ -2049,6 +2071,9 @@ const WorkerArgs = struct {
     jvm_args: []const u8 = "",
     memory_mb: ?u32 = null,
     check_assets: bool = true,
+    /// Stop before spawning java: the "校验并修复" path runs the whole
+    /// preparation (check, repair, assets, natives) and reports instead.
+    dry_run: bool = false,
 
     fn deinit(self: WorkerArgs, allocator: std.mem.Allocator) void {
         allocator.free(self.username);
@@ -2074,6 +2099,7 @@ fn workerMain(args: WorkerArgs) void {
         .extra_jvm_args = args.jvm_args,
         .memory_mb = args.memory_mb,
         .check_assets = args.check_assets,
+        .dry_run = args.dry_run,
     }, &self.progress) catch |err| {
         const name = @errorName(err);
         self.logger.log(.err, "launch", "启动失败: {s}", .{name});

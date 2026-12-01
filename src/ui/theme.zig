@@ -4,8 +4,8 @@
 
 const std = @import("std");
 const tokens = @import("tokens.zig");
-const d2d = @import("platform").d2d;
-const system = @import("platform").system;
+const d2d = @import("win32").d2d;
+const system = @import("win32").system;
 
 pub const Mode = tokens.ThemeMode;
 

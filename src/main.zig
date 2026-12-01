@@ -9,7 +9,7 @@
 //! * anything else opens the capy window.
 
 const std = @import("std");
-const mcl = @import("mcl");
+const mcl = @import("emcl");
 
 const paths = mcl.paths;
 const pipeline = mcl.pipeline;
@@ -52,7 +52,7 @@ const Options = struct {
     /// of stopping after printing the command line.
     launch: bool = false,
 
-    const Mode = enum { gui, print_command, list_versions };
+    const Mode = enum { gui, print_command, list_versions, verify };
 };
 
 const usage =
@@ -63,6 +63,8 @@ const usage =
     \\  EzMinecraftLauncher --print-command <版本> [用户名]
     \\                                              打印启动命令但不启动游戏
     \\  EzMinecraftLauncher --list-versions         列出已安装的 26.x 版本
+    \\  EzMinecraftLauncher --verify <版本> [用户名]
+    \\                                              校验并修复版本文件，不启动游戏
     \\
     \\选项:
     \\  --root <目录>     覆盖 .minecraft 根目录（默认 %APPDATA%\.minecraft）
@@ -94,6 +96,7 @@ pub fn main() !void {
         .gui => try runGui(allocator, options),
         .print_command => try printCommand(allocator, options),
         .list_versions => try listVersions(allocator, options),
+        .verify => try verifyOnly(allocator, options),
     }
 }
 
@@ -112,6 +115,8 @@ fn parseArgs(args: []const []const u8) ArgError!Options {
             options.mode = .print_command;
         } else if (std.mem.eql(u8, arg, "--list-versions")) {
             options.mode = .list_versions;
+        } else if (std.mem.eql(u8, arg, "--verify")) {
+            options.mode = .verify;
         } else if (std.mem.eql(u8, arg, "--no-assets")) {
             options.check_assets = false;
         } else if (std.mem.eql(u8, arg, "--launch")) {
@@ -136,6 +141,9 @@ fn parseArgs(args: []const []const u8) ArgError!Options {
     }
 
     if (options.mode == .print_command and options.version.len == 0) {
+        return error.MissingValue;
+    }
+    if (options.mode == .verify and options.version.len == 0) {
         return error.MissingValue;
     }
     return options;
@@ -185,8 +193,43 @@ fn printCommand(allocator: std.mem.Allocator, options: Options) !void {
         // come up.
         const cwd = dirs.root;
         const child = try launch.spawn(allocator, outcome.command.argv.items, cwd);
-        try stdout.print("// launched pid {d}\n", .{child.id});
+        try stdout.print("// launched pid {d}\n", .{launch.processId(child)});
     }
+}
+
+/// 校验并修复：跑完整的准备流程（检查本地文件、补齐缺失文件、校验资源、解压本地库），
+/// 但停在启动之前。GUI 的「校验并修复」走同一条 `dry_run` 路径。
+fn verifyOnly(allocator: std.mem.Allocator, options: Options) !void {
+    var dirs = try openDirs(allocator, options);
+    defer dirs.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+
+    var progress = pipeline.Progress{};
+    defer progress.deinit(allocator);
+
+    var outcome = pipeline.run(arena_state.allocator(), allocator, &dirs, .{
+        .version_id = options.version,
+        .username = options.username,
+        .dry_run = true,
+        .check_assets = options.check_assets,
+    }, &progress) catch |err| {
+        std.debug.print("校验失败: {s}\n", .{@errorName(err)});
+        if (progress.message().len > 0) std.debug.print("  {s}\n", .{progress.message()});
+        return err;
+    };
+    defer outcome.deinit(allocator);
+
+    var stdout = std.io.getStdOut().writer();
+    try stdout.print("版本 {s}\n", .{options.version});
+    try stdout.print("java: {s} ({d})\n", .{ outcome.java.path, outcome.java.major });
+    try stdout.print("下载 {d} 个文件，资源 {d} 个对象（缺失 {d}）\n", .{
+        outcome.downloaded,
+        outcome.assets_total,
+        outcome.assets_missing,
+    });
+    try stdout.print("校验完成\n", .{});
 }
 
 fn listVersions(allocator: std.mem.Allocator, options: Options) !void {

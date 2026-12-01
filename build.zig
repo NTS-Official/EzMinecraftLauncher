@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
     // Pure-std logic: version parsing, rules, downloads, natives, launching,
     // configuration and logging. Kept free of capy *and* of win32 so
     // `zig build test` needs no window, no GPU and no D2D import libraries.
-    const mcl_mod = b.createModule(.{
+    const emcl_mod = b.createModule(.{
         .root_source_file = b.path("src/core/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
 
     // win32 platform layer: the single cimport, Direct2D renderer, system
     // integration (theme, accent, backdrop, dark title bar).
-    const platform_mod = b.createModule(.{
+    const platform_win32_mod = b.createModule(.{
         .root_source_file = b.path("src/platform/win/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -35,17 +35,17 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    ui_mod.addImport("mcl", mcl_mod);
-    ui_mod.addImport("platform", platform_mod);
+    ui_mod.addImport("emcl", emcl_mod);
+    ui_mod.addImport("win32", platform_win32_mod);
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
-    exe_mod.addImport("mcl", mcl_mod);
+    exe_mod.addImport("emcl", emcl_mod);
     exe_mod.addImport("ui", ui_mod);
-    exe_mod.addImport("platform", platform_mod);
+    exe_mod.addImport("win32", platform_win32_mod);
     exe_mod.addImport("capy", capy_dep.module("capy"));
 
     // Our own manifest, emitted as *numeric* RT_MANIFEST(24)/1. See
@@ -77,7 +77,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_cmd.step);
 
     // Core tests: no win32, no capy, no window.
-    const lib_unit_tests = b.addTest(.{ .root_module = mcl_mod });
+    const lib_unit_tests = b.addTest(.{ .root_module = emcl_mod });
     const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
 
     const test_step = b.step("test", "Run unit tests");

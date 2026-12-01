@@ -222,7 +222,11 @@ pub fn run(
         const full = try dirs.library(relative);
         defer dirs.allocator.free(full);
 
-        if (lib.nativeClassifier() != null) {
+        // Only legacy `natives` maps need unzipping into the natives folder;
+        // 26.x ships its natives as ordinary classpath jars that LWJGL unpacks
+        // itself (Prism gates `ExtractNatives` on `Library::isNative()` the
+        // same way).
+        if (lib.has_natives_map) {
             try native_jars.append(arena, try arena.dupe(u8, full));
         }
         // Prism keeps every active artifact on the classpath, natives included.
@@ -326,23 +330,33 @@ pub fn run(
     }
 
     // ---- natives ----------------------------------------------------------
-    progress.mutex.lock();
-    progress.setMessage("解压本地库", .{});
-    progress.stage = .extracting;
-    progress.mutex.unlock();
-
+    // Versions without legacy `natives` maps need no extraction at all: their
+    // natives jars stay on the classpath and LWJGL unpacks the DLLs into
+    // `${natives_directory}/lwjgl` itself. Prism behaves identically
+    // (`ExtractNatives::executeTask` returns early when `getNativeJars()` is
+    // empty), and skipping it keeps our natives folder from filling up with a
+    // `windows/x64/...` tree that nothing loads.
+    // `${natives_directory}` is referenced by the version's own jvm args even
+    // when we extract nothing, so it is resolved unconditionally.
     const natives_dir = try dirs.nativesDir(options.version_id);
     defer dirs.allocator.free(natives_dir);
 
-    // A natives folder that already holds the right files does not need to be
-    // rebuilt, but detecting that reliably is more work than it is worth here;
-    // rebuilding is cheap next to the download.
-    _ = natives.wipeAndExtract(arena, natives_dir, native_jars.items) catch |err| switch (err) {
-        // Missing natives jars mean the download step could not finish; report
-        // it as a download failure rather than an exotic extraction error.
-        natives.Error.MissingJar => return Error.NoLibraries,
-        else => return err,
-    };
+    if (native_jars.items.len > 0) {
+        progress.mutex.lock();
+        progress.setMessage("解压本地库", .{});
+        progress.stage = .extracting;
+        progress.mutex.unlock();
+
+        // A natives folder that already holds the right files does not need to
+        // be rebuilt, but detecting that reliably is more work than it is worth
+        // here; rebuilding is cheap next to the download.
+        _ = natives.wipeAndExtract(arena, natives_dir, native_jars.items) catch |err| switch (err) {
+            // Missing natives jars mean the download step could not finish;
+            // report it as a download failure rather than an exotic error.
+            natives.Error.MissingJar => return Error.NoLibraries,
+            else => return err,
+        };
+    }
 
     // ---- build the command ------------------------------------------------
     progress.mutex.lock();

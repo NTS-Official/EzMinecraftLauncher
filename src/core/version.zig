@@ -233,6 +233,12 @@ pub const Library = struct {
     url: ?[]const u8 = null,
     sha1: ?[]const u8 = null,
     size: ?u64 = null,
+    /// True when the entry carries a legacy `natives` map, i.e. the natives live
+    /// in a separate classifier artifact that has to be unzipped into the
+    /// natives folder before java starts (Prism's `Library::isNative()`).
+    /// 26.x has no such maps: its `natives-windows` artifacts are ordinary
+    /// classpath jars whose DLLs LWJGL extracts itself.
+    has_natives_map: bool = false,
 
     pub fn isActive(self: Library, target: Target) bool {
         if (!rulesAllow(self.rules, target)) return false;
@@ -436,6 +442,12 @@ fn parseLibraries(arena: std.mem.Allocator, value: std.json.Value) ![]const Libr
 
         var lib = Library{ .name = name, .gradle = gradle };
         if (field(item, "rules")) |r| lib.rules = try parseRules(arena, r);
+        if (field(item, "natives")) |natives_map| {
+            lib.has_natives_map = switch (natives_map) {
+                .object => |o| o.count() != 0,
+                else => false,
+            };
+        }
         if (field(item, "downloads")) |downloads| {
             if (field(downloads, "artifact")) |artifact| {
                 lib.path_hint = str(artifact, "path");
@@ -674,6 +686,35 @@ test "natives are selected by classifier suffix, not rules alone" {
 
     try std.testing.expectEqualStrings("natives-windows", version.libraries[2].nativeClassifier().?);
     try std.testing.expect(version.libraries[0].nativeClassifier() == null);
+}
+
+test "legacy natives maps are told apart from 26.x classifier artifacts" {
+    const a = std.testing.allocator;
+    const json =
+        \\{
+        \\  "id": "legacy",
+        \\  "mainClass": "net.minecraft.client.main.Main",
+        \\  "libraries": [
+        \\    {
+        \\      "name": "org.lwjgl.lwjgl:lwjgl:2.9.4",
+        \\      "natives": { "windows": "natives-windows", "osx": "natives-osx" }
+        \\    },
+        \\    { "name": "org.lwjgl:lwjgl:3.4.3:natives-windows" },
+        \\    { "name": "org.lwjgl:lwjgl:3.4.3", "natives": {} }
+        \\  ]
+        \\}
+    ;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const version = try parse(arena_state.allocator(), json);
+
+    try std.testing.expectEqual(@as(usize, 3), version.libraries.len);
+    // The first one must be unzipped into the natives folder...
+    try std.testing.expect(version.libraries[0].has_natives_map);
+    // ...while 26.x's `:natives-windows` artifact is just a classpath jar, and
+    // an empty map counts as no map at all.
+    try std.testing.expect(!version.libraries[1].has_natives_map);
+    try std.testing.expect(!version.libraries[2].has_natives_map);
 }
 
 test "argument expansion drops feature-gated and non-matching entries" {

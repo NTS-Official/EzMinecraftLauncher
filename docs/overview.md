@@ -43,11 +43,12 @@ src/
     args.zig          参数展开、规则与 feature 过滤
     assets.zig        asset index → objects 映射
     download.zig      SHA-1 校验下载（.part + 原子 rename）
-    natives.zig       本地库解压（覆盖写，跳过重复条目）
+    natives.zig       本地库解压（仅旧版 
+atives 映射需要；覆盖写，跳过重复条目）
     java.zig          Java 运行时探测与扫描（MCL_JAVA → JAVA_HOME → PATH → 常见安装路径）
     instances.zig     实例存储：instances\<id>\instance.json + 隔离的 minecraft\ 目录
     launch.zig        子进程创建
-    pipeline.zig      准备阶段编排：检查 → 下载 → 校验资源 → 解压 → 启动（-Xms/-Xmx 与额外 JVM 参数在此注入）
+    pipeline.zig      准备阶段编排：检查 → 下载 → 校验资源 → 解压（仅旧版）→ 启动（-Xms/-Xmx 与额外 JVM 参数在此注入）
     config.zig        config.json 读写（原子写、未知字段容忍、内存钳制）
     logging.zig       结构化日志、文件轮转、监听器、诊断导出
   platform/win/       win32 平台层
@@ -78,6 +79,14 @@ src/
 
 选择优先级：实例自带的 `java_path` → 全局 `java_path` → 符合版本 `javaVersion.majorVersion`
 的最小可用运行时。界面上如果所选版本低于要求，会直接写出来（例："Java 8（低于 26.3 需要的 25）"）。
+
+## 本地库（natives）
+
+只有带旧式 `"natives": { "windows": "natives-windows" }` 映射的库才会被解压到
+`versions/<id>/natives/`，这与 Prism 的 `ExtractNatives` 一致（它只处理 `Library::isNative()`
+为真的库）。26.x 没有这种映射：它的 `:natives-windows` 制品是普通 classpath jar，游戏自己按
+`-Djava.library.path`、`-Djna.tmpdir`、`-Dorg.lwjgl.system.SharedLibraryExtractPath` 把 DLL 解到
+`natives/lwjgl`、`natives/jna` 等子目录。因此 26.x 走完整流程时不会在我们这边产生任何解压动作。
 
 ## 数据位置
 

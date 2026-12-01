@@ -9,7 +9,7 @@
 //! `ProgressBar`, `ToggleSwitch`, `InfoBar`, `Card`.
 
 const std = @import("std");
-const d2d = @import("platform").d2d;
+const d2d = @import("win32").d2d;
 const tokens = @import("tokens.zig");
 const theme_mod = @import("theme.zig");
 
