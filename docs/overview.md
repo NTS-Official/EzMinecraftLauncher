@@ -12,7 +12,7 @@ Java 运行时枚举与手动选择、设置持久化、结构化日志与诊断
 ```powershell
 zig build                 # 生成 zig-out\bin\EzMinecraftLauncher.exe
 zig build run             # 直接运行
-zig build test            # 核心 54 个 + UI 20 个单元测试，无需窗口
+zig build test            # 核心 65 个 + UI 22 个单元测试，无需窗口
 ```
 
 要求 Zig 0.14.1、Windows 10/11。依赖（capy）由 `build.zig.zon` 固定到指定 commit。
@@ -68,6 +68,7 @@ src/
     widgets.zig       控件视觉：按钮、文本框、导航项、开关、进度条、卡片、滚动条、省略号
     shell.zig         NavigationView 外壳与五个页面（主页 / 版本 / 实例 / 设置 / 日志）
     text_field.zig   单行文本编辑缓冲区（UTF-8 边界、代理对、容量钳制），纯 std 可直接单测
+logfmt.zig       日志时间戳解析（UTC → 本地时钟），纯 std 可直接单测
 ```
 
 依赖方向是单向的：`app → ui → platform`，`ui → core`，`platform → core`，`core` 不依赖任何上层。

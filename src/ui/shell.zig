@@ -128,6 +128,7 @@ const Focus = union(enum) {
 // ------------------------------------------------------------------ text field
 
 const TextField = @import("text_field.zig").TextField;
+const logfmt = @import("logfmt.zig");
 
 // --------------------------------------------------------------------- log ring
 
@@ -164,16 +165,46 @@ const LogRing = struct {
     }
 };
 
+/// Formats a UTC millisecond timestamp as local `HH:MM:SS`. The log file stays
+/// in UTC (so two machines can be compared), but on screen a line written at
+/// 14:48 UTC has to read 22:48 for someone in UTC+8.
+fn localClock(buf: []u8, timestamp_ms: i64) []const u8 {
+    const epoch_seconds = std.time.epoch.EpochSeconds{
+        .secs = @intCast(@divFloor(timestamp_ms, 1000)),
+    };
+    const epoch_day = epoch_seconds.getEpochDay();
+    const year_day = epoch_day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const day_seconds = epoch_seconds.getDaySeconds();
+
+    var utc = c.SYSTEMTIME{
+        .wYear = @intCast(year_day.year),
+        .wMonth = month_day.month.numeric(),
+        .wDayOfWeek = 0,
+        .wDay = month_day.day_index + 1,
+        .wHour = day_seconds.getHoursIntoDay(),
+        .wMinute = day_seconds.getMinutesIntoHour(),
+        .wSecond = day_seconds.getSecondsIntoMinute(),
+        .wMilliseconds = @intCast(@mod(timestamp_ms, 1000)),
+    };
+    var local = utc;
+    if (c.SystemTimeToTzSpecificLocalTime(null, &utc, &local) == 0) local = utc;
+    return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{
+        local.wHour,
+        local.wMinute,
+        local.wSecond,
+    }) catch buf[0..0];
+}
+
 fn onLogRecord(ctx: *anyopaque, record: logging.Record) void {
     // The ring only exists once the 日志 page has been opened; until then the
     // file is the record and the ring would be pure overhead.
     const app: *App = @ptrCast(@alignCast(ctx));
     const ring = app.log_ring orelse return;
 
-    var stamp_buf: [32]u8 = undefined;
-    const stamp = logging.formatTimestamp(&stamp_buf, record.timestamp_ms);
-    // "HH:MM:SS" is enough on screen; the file keeps the full timestamp.
-    const clock = if (stamp.len >= 19) stamp[11..19] else stamp;
+    var stamp_buf: [16]u8 = undefined;
+    const clock = localClock(&stamp_buf, record.timestamp_ms);
+    _ = &stamp_buf;
 
     var line_buf: [LogRing.line_len]u8 = undefined;
     const line = std.fmt.bufPrint(&line_buf, "{s} {s:<5} {s} · {s}", .{
@@ -620,6 +651,17 @@ fn ensureLogRing(self: *App) void {
     self.seedLogRingFromFile(ring);
 }
 
+
+/// Rewrites a log line taken from the file (`YYYY-MM-DD HH:MM:SS.mmm LEVEL …`,
+/// written in UTC) so the clock reads local time. Lines that do not start with
+/// such a timestamp are returned untouched.
+fn localizeSeededLine(line: []const u8, buf: []u8) []const u8 {
+    const stamp_ms = logfmt.parseStamp(line) orelse return line;
+    var clock_buf: [16]u8 = undefined;
+    const clock = localClock(&clock_buf, stamp_ms);
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ clock, line[19..] }) catch line;
+}
+
 fn seedLogRingFromFile(self: *App, ring: *LogRing) void {
     const path = std.fs.path.join(self.allocator, &.{ self.launcher_dir, "launcher.log" }) catch return;
     defer self.allocator.free(path);
@@ -642,7 +684,8 @@ fn seedLogRingFromFile(self: *App, ring: *LogRing) void {
             continue;
         }
         if (line.len == 0) continue;
-        ring.push(line);
+        var seeded_buf: [LogRing.line_len]u8 = undefined;
+        ring.push(localizeSeededLine(line, &seeded_buf));
     }
 }
 
@@ -1262,6 +1305,22 @@ fn labelElided(
     widgets.label(r, &self.theme, rect, clipped, style, color_value, u, .left);
 }
 
+/// Same as `labelElided`, but keeps the end of the text, which is what makes a
+/// path recognisable.
+fn labelPathElided(
+    self: *App,
+    r: *d2d.Renderer,
+    rect: Rect,
+    text: []const u8,
+    style: tokens.TypeStyle,
+    color_value: Color,
+    u: f32,
+) void {
+    var buf: [512]u8 = undefined;
+    const clipped = widgets.elideLeft(r, text, rect.w, style.size * u, .ui, &buf);
+    widgets.label(r, &self.theme, rect, clipped, style, color_value, u, .left);
+}
+
 fn formLabel(self: *App, r: *d2d.Renderer, rect: Rect, text: []const u8, u: f32) void {
     widgets.label(
         r,
@@ -1372,7 +1431,7 @@ fn paintHome(self: *App, u: f32, body: Rect) void {
     var row_y = env.y + 28 * u;
     for (rows) |row| {
         self.formLabel(r, .{ .x = env.x, .y = row_y, .w = 76 * u, .h = 22 * u }, row.key, u);
-        self.labelElided(
+        self.labelPathElided(
             r,
             .{ .x = env.x + 76 * u, .y = row_y, .w = env.w - 76 * u, .h = 22 * u },
             row.value,
@@ -1511,7 +1570,7 @@ fn paintVersions(self: *App, u: f32, body: Rect) void {
             u,
             .left,
         );
-        self.labelElided(
+        self.labelPathElided(
             r,
             .{ .x = inner.x + 88 * u, .y = y, .w = inner.w - 88 * u, .h = 20 * u },
             row.value,
@@ -1666,7 +1725,7 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
         const root = if (self.store) |*s| s.root else "";
         break :blk std.fmt.bufPrint(&dir_buf, "{s}\\{s}\\minecraft", .{ root, it.id }) catch "";
     } else "";
-    self.labelElided(
+    self.labelPathElided(
         r,
         .{ .x = inner.x, .y = inner.y + 38 * u, .w = inner.w, .h = 20 * u },
         version_dir,
@@ -1706,7 +1765,7 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
     // Java — "跟随全局" (empty path) or a pinned runtime.
     self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "Java", u);
     const java_w = inner.w - 76 * u - 72 * u;
-    self.labelElided(
+    self.labelPathElided(
         r,
         .{ .x = inner.x + 76 * u, .y = row_y, .w = java_w, .h = small_h },
         java_text,
@@ -1790,38 +1849,65 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
         self.pushHit(jvm_rect, .instance_jvm);
     }
 
-    // Five actions share one row, so widths are fractions of the space that is
-    // actually available: the old fixed 120/110/120/96 constants added up to
-    // more than the card's inner width and the last button hung outside it.
+    // Two rows: the primary actions get a full-width pair, the instance
+    // operations share a narrower row underneath. A single row could not hold
+    // five Chinese labels inside the card.
     const button_h = tokens.sizes.control_height * u;
     const gap_between = 8 * u;
-    const actions = [_]struct {
+    const row2_y = inner.bottom() - button_h;
+    const row1_y = row2_y - button_h - gap_between;
+
+    const primary = [_]struct {
         label: []const u8,
-        units: f32,
         hit: Hit,
         style: widgets.ButtonStyle,
         disabled: bool,
     }{
-        .{ .label = "启动此实例", .units = 112, .hit = .instance_launch, .style = .accent, .disabled = busy or inst == null },
-        .{ .label = "校验并修复", .units = 104, .hit = .instance_verify, .style = .standard, .disabled = busy or inst == null },
-        .{ .label = "复制", .units = 64, .hit = .instance_duplicate, .style = .standard, .disabled = inst == null or busy },
-        .{ .label = "设为默认", .units = 96, .hit = .instance_default, .style = .standard, .disabled = inst == null },
-        .{ .label = "删除", .units = 72, .hit = .instance_delete, .style = .standard, .disabled = inst == null or busy },
+        .{ .label = "启动此实例", .hit = .instance_launch, .style = .accent, .disabled = busy or inst == null },
+        .{ .label = "校验并修复", .hit = .instance_verify, .style = .standard, .disabled = busy or inst == null },
     };
-    var total_units: f32 = 0;
-    for (actions) |action| total_units += action.units;
-    const unit_w = @max((inner.w - gap_between * @as(f32, @floatFromInt(actions.len - 1))) / total_units, 40 * u);
-
-    var action_x = inner.x;
-    const action_y = inner.bottom() - button_h;
-    for (actions) |action| {
-        const rect = Rect{ .x = action_x, .y = action_y, .w = action.units * unit_w, .h = button_h };
+    const half_w = (inner.w - gap_between) / 2;
+    for (primary, 0..) |action, index| {
+        const rect = Rect{
+            .x = inner.x + (half_w + gap_between) * @as(f32, @floatFromInt(index)),
+            .y = row1_y,
+            .w = half_w,
+            .h = button_h,
+        };
         widgets.button(r, &self.theme, rect, action.label, action.style, .{
             .hovered = sameHit(self.hot, action.hit),
             .disabled = action.disabled,
         }, u);
         self.pushHit(rect, action.hit);
-        action_x = rect.right() + gap_between;
+    }
+
+    const secondary = [_]struct {
+        label: []const u8,
+        hit: Hit,
+        disabled: bool,
+    }{
+        .{ .label = "复制", .hit = .instance_duplicate, .disabled = inst == null or busy },
+        .{ .label = "设为默认", .hit = .instance_default, .disabled = inst == null },
+        .{ .label = "删除", .hit = .instance_delete, .disabled = inst == null or busy },
+    };
+    const third_w = (inner.w - gap_between * 3) / 4;
+    var secondary_x = inner.x;
+    for (secondary, 0..) |action, index| {
+        // 删除 is the destructive one, so it keeps the same width but is pushed
+        // to the right edge with the leftover space as its own gap.
+        const is_last = index == secondary.len - 1;
+        const rect = Rect{
+            .x = if (is_last) inner.right() - third_w else secondary_x,
+            .y = row2_y,
+            .w = third_w,
+            .h = button_h,
+        };
+        widgets.button(r, &self.theme, rect, action.label, .standard, .{
+            .hovered = sameHit(self.hot, action.hit),
+            .disabled = action.disabled,
+        }, u);
+        self.pushHit(rect, action.hit);
+        secondary_x = rect.right() + gap_between;
     }
 }
 
@@ -1949,7 +2035,7 @@ fn paintSettings(self: *App, u: f32, body: Rect) void {
     const java_inner = java_card.inset(20 * u);
     self.cardTitle(r, .{ .x = java_inner.x, .y = java_inner.y, .w = java_inner.w, .h = 22 * u }, "Java 运行时", u);
     var java_caption_buf: [192]u8 = undefined;
-    self.labelElided(
+    self.labelPathElided(
         r,
         .{ .x = java_inner.x, .y = java_inner.y + 28 * u, .w = java_inner.w, .h = 40 * u },
         self.javaCaption(&java_caption_buf),
@@ -2025,7 +2111,7 @@ fn paintSettings(self: *App, u: f32, body: Rect) void {
     widgets.button(r, &self.theme, export_rect, "导出诊断包", .standard, .{ .hovered = sameHit(self.hot, .export_diag) }, u);
     self.pushHit(export_rect, .export_diag);
 
-    self.labelElided(
+    self.labelPathElided(
         r,
         .{ .x = export_rect.right() + 12 * u, .y = export_rect.y, .w = diag_inner.right() - export_rect.right() - 12 * u, .h = 32 * u },
         self.launcher_dir,

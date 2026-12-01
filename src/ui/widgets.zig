@@ -460,6 +460,52 @@ pub fn scrollbar(
 /// Truncate `text` with a trailing ellipsis so it fits `max_width`. Returns a
 /// slice of `buf` (or `text` itself when it already fits). D2D has no ellipsis
 /// mode in this header, so the measurement is done by hand.
+/// Like `elide`, but keeps the tail of the text. Windows paths share a long
+/// uninteresting prefix (`C:\Users\<name>\AppData\Roaming\...`), so the part
+/// that identifies the file has to survive the truncation.
+pub fn elideLeft(
+    r: *d2d.Renderer,
+    text: []const u8,
+    max_width: f32,
+    size: f32,
+    family: d2d.Family,
+    buf: []u8,
+) []const u8 {
+    if (text.len == 0) return text;
+    if (r.measure(text, size, false, family) <= max_width) return text;
+
+    const ellipsis = "\u{2026}";
+    const ellipsis_width = r.measure(ellipsis, size, false, family);
+
+    var low: usize = 0;
+    var high: usize = text.len;
+    while (low < high) {
+        const mid = (low + high + 1) / 2;
+        const suffix = text[text.len - mid ..];
+        if (r.measure(suffix, size, false, family) + ellipsis_width <= max_width) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+
+    var len = @min(low, buf.len - ellipsis.len);
+    var start = text.len - len;
+    // Do not start in the middle of a UTF-8 sequence.
+    while (start < text.len and (text[start] & 0xC0) == 0x80) start += 1;
+    len = text.len - start;
+    if (len > buf.len - ellipsis.len) {
+        len = buf.len - ellipsis.len;
+        start = text.len - len;
+        while (start < text.len and (text[start] & 0xC0) == 0x80) start += 1;
+        len = text.len - start;
+    }
+
+    @memcpy(buf[0..ellipsis.len], ellipsis);
+    @memcpy(buf[ellipsis.len..][0..len], text[start..]);
+    return buf[0 .. ellipsis.len + len];
+}
+
 pub fn elide(
     r: *d2d.Renderer,
     text: []const u8,
