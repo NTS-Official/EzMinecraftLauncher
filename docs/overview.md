@@ -25,6 +25,7 @@ zig build test            # 核心 54 个 + UI 20 个单元测试，无需窗口
 | `--print-command <版本> [用户名]` | 只解析并打印最终 java 命令行，不启动 |
 | `--verify <版本> [用户名]` | 校验并修复版本文件（缺失的库、客户端 jar、资源对象），不启动 |
 | `--install-java <版本\|组件>` | 下载对应版本要求的 Mojang Java 运行时 |
+| `--diagnostics` | 导出诊断信息（系统、配置、日志尾部）到 `diagnostics.txt` |
 | `--no-assets` | 跳过资源文件校验/下载 |
 | `--root <目录>` | 指定游戏目录（默认 `%APPDATA%\.minecraft`） |
 | `<版本> [用户名]` | 图形界面启动时预填版本与用户名 |

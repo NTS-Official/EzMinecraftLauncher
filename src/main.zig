@@ -52,7 +52,7 @@ const Options = struct {
     /// of stopping after printing the command line.
     launch: bool = false,
 
-    const Mode = enum { gui, print_command, list_versions, verify, install_java };
+    const Mode = enum { gui, print_command, list_versions, verify, install_java, diagnostics };
 };
 
 const usage =
@@ -100,6 +100,7 @@ pub fn main() !void {
         .list_versions => try listVersions(allocator, options),
         .verify => try verifyOnly(allocator, options),
         .install_java => try installJava(allocator, options),
+        .diagnostics => try exportDiagnostics(allocator, options),
     }
 }
 
@@ -122,6 +123,8 @@ fn parseArgs(args: []const []const u8) ArgError!Options {
             options.mode = .verify;
         } else if (std.mem.eql(u8, arg, "--install-java")) {
             options.mode = .install_java;
+        } else if (std.mem.eql(u8, arg, "--diagnostics")) {
+            options.mode = .diagnostics;
         } else if (std.mem.eql(u8, arg, "--no-assets")) {
             options.check_assets = false;
         } else if (std.mem.eql(u8, arg, "--launch")) {
@@ -324,6 +327,33 @@ fn resolveRuntimeComponent(allocator: std.mem.Allocator, spec: []const u8) ![]u8
     return allocator.dupe(u8, component);
 }
 
+/// 导出诊断信息（系统、配置、日志尾部）到 `<launcher_dir>/diagnostics.txt`。
+///
+/// 界面上的「导出诊断包」按钮走的是同一条 `logging.exportDiagnostics`，这个模式
+/// 只是让它能在没有桌面会话的情况下验证：跑一次，文件就该带着当前配置和日志。
+fn exportDiagnostics(allocator: std.mem.Allocator, options: Options) !void {
+    _ = options;
+    var stdout = std.io.getStdOut().writer();
+
+    const launcher_dir = launcherDir(allocator) catch |err| {
+        try stdout.print("无法确定启动器目录: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    defer allocator.free(launcher_dir);
+
+    const config_path = try std.fs.path.join(allocator, &.{ launcher_dir, "config.json" });
+    defer allocator.free(config_path);
+    const log_path = try std.fs.path.join(allocator, &.{ launcher_dir, "launcher.log" });
+    defer allocator.free(log_path);
+    const out_path = try std.fs.path.join(allocator, &.{ launcher_dir, "diagnostics.txt" });
+    defer allocator.free(out_path);
+
+    try mcl.logging.exportDiagnostics(allocator, out_path, config_path, log_path);
+
+    const stat = try std.fs.cwd().statFile(out_path);
+    try stdout.print("诊断包: {s}（{d} 字节）\n", .{ out_path, stat.size });
+    try stdout.print("包含: 系统信息、{s}、{s} 末尾 128 KiB\n", .{ config_path, log_path });
+}
 fn launcherDir(allocator: std.mem.Allocator) ![]u8 {
     const base = std.process.getEnvVarOwned(allocator, "APPDATA") catch |err| switch (err) {
         error.EnvironmentVariableNotFound => return error.NoAppData,
