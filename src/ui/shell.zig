@@ -76,6 +76,8 @@ const Hit = union(enum) {
     check_assets,
     export_diag,
     refind_java,
+    java_prev,
+    java_next,
     log_level: u8,
     instance: usize,
     instance_launch,
@@ -247,6 +249,9 @@ pub const App = struct {
     selected_instance: usize = 0,
     java_line: []const u8 = "",
     java_major: u32 = 0,
+    /// Every Java runtime found on this machine, so the user can pick one.
+    runtimes: []java_mod.Runtime = &.{},
+    runtime_index: usize = 0,
 
     // logging
     log_ring: LogRing = .{},
@@ -336,6 +341,8 @@ fn shutdown(self: *App) void {
     self.logger.deinit();
     if (self.has_renderer) self.renderer.deinit();
     mcl.instances.Store.freeList(self.allocator, self.instances);
+    if (self.runtimes.len > 0) java_mod.freeRuntimes(self.allocator, self.runtimes);
+    if (self.java_line.len > 0) self.allocator.free(self.java_line);
     if (self.store) |*store| store.deinit();
     for (self.version_ids.items) |id| self.allocator.free(id);
     self.version_ids.deinit(self.allocator);
@@ -506,19 +513,80 @@ fn deleteSelectedInstance(self: *App) void {
     self.invalidate();
 }
 
-fn refreshJava(self: *App) !void {    if (self.java_line.len > 0) self.allocator.free(self.java_line);
+/// Re-scans every Java runtime installed on this machine.
+fn reloadRuntimes(self: *App) void {
+    if (self.runtimes.len > 0) {
+        java_mod.freeRuntimes(self.allocator, self.runtimes);
+        self.runtimes = &.{};
+    }
+    self.runtimes = java_mod.scan(self.allocator) catch &.{};
+    self.logger.log(.info, "java", "检测到 {d} 个 Java 运行时", .{self.runtimes.len});
 
-    const required = self.requiredJavaMajor();
-    var result = java_mod.find(self.allocator, required) catch |err| {
+    self.runtime_index = 0;
+    if (self.config.java_path.len > 0) {
+        for (self.runtimes, 0..) |runtime, index| {
+            if (std.ascii.eqlIgnoreCase(runtime.path, self.config.java_path)) {
+                self.runtime_index = index;
+                break;
+            }
+        }
+    }
+}
+
+/// Remembers the user's pick and refreshes the summary line.
+fn selectRuntime(self: *App, index: usize) void {
+    if (index >= self.runtimes.len) return;
+    const runtime = self.runtimes[index];
+    self.runtime_index = index;
+    self.setConfigString(&self.config.java_path, runtime.path);
+    self.saveConfig();
+    self.applyRuntime(runtime);
+}
+
+fn cycleRuntime(self: *App, delta: i32) void {
+    if (self.runtimes.len == 0) {
+        self.logger.log(.warn, "java", "没有可切换的 Java 运行时", .{});
+        self.invalidate();
+        return;
+    }
+    const count: i32 = @intCast(self.runtimes.len);
+    const next = @mod(@as(i32, @intCast(self.runtime_index)) + delta, count);
+    self.selectRuntime(@intCast(next));
+    self.invalidate();
+}
+
+fn applyRuntime(self: *App, runtime: java_mod.Runtime) void {
+    if (self.java_line.len > 0) self.allocator.free(self.java_line);
+    self.java_major = runtime.major;
+
+    // Version first: the path is what gets elided, so the important part must
+    // survive truncation.
+    const required = self.requiredJavaMajor() orelse 0;
+    self.java_line = if (required > 0 and runtime.major < required)
+        std.fmt.allocPrint(self.allocator, "Java {d}（低于 {s} 需要的 {d}）· {s}", .{
+            runtime.major, self.version.slice(), required, runtime.path,
+        }) catch ""
+    else
+        std.fmt.allocPrint(self.allocator, "Java {d} · {s}", .{ runtime.major, runtime.path }) catch "";
+    self.logger.log(.info, "java", "使用 Java {d}: {s}", .{ runtime.major, runtime.path });
+}
+
+fn refreshJava(self: *App) !void {
+    self.reloadRuntimes();
+    if (self.runtimes.len > 0) {
+        self.applyRuntime(self.runtimes[self.runtime_index]);
+        return;
+    }
+
+    // Nothing enumerable on disk: fall back to PATH / JAVA_HOME / MCL_JAVA.
+    if (self.java_line.len > 0) self.allocator.free(self.java_line);
+    var java = java_mod.find(self.allocator, self.requiredJavaMajor()) catch |err| {
         self.java_line = try std.fmt.allocPrint(self.allocator, "未找到可用的 Java（{s}）", .{@errorName(err)});
         self.java_major = 0;
         return;
     };
-    defer result.deinit(self.allocator);
-
-    self.java_major = result.major;
-    self.java_line = try std.fmt.allocPrint(self.allocator, "{s}（Java {d}）", .{ result.path, result.major });
-    self.logger.log(.info, "java", "检测到 Java {d}: {s}", .{ result.major, result.path });
+    defer java.deinit(self.allocator);
+    self.applyRuntime(.{ .path = java.path, .major = java.major });
 }
 
 // ----------------------------------------------------------------------- frame
@@ -839,7 +907,7 @@ fn paintHome(self: *App, u: f32, body: Rect) void {
     self.cardTitle(r, .{ .x = env.x, .y = env.y, .w = env.w, .h = 22 * u }, "运行环境", u);
 
     const rows = [_]struct { key: []const u8, value: []const u8 }{
-        .{ .key = "Java", .value = self.java_line },
+        .{ .key = "Java 版本", .value = self.java_line },
         .{ .key = "内存", .value = self.memoryLabel() },
         .{ .key = "游戏目录", .value = self.dirs.root },
     };
@@ -1157,9 +1225,31 @@ fn paintSettings(self: *App, u: f32, body: Rect) void {
         theme_mod.color(p.text_secondary),
         u,
     );
-    const refind_rect = Rect{ .x = java_inner.x, .y = java_inner.bottom() - 32 * u, .w = 120 * u, .h = 32 * u };
+    const refind_rect = Rect{ .x = java_inner.right() - 120 * u, .y = java_inner.bottom() - 32 * u, .w = 120 * u, .h = 32 * u };
     widgets.button(r, &self.theme, refind_rect, "重新检测", .standard, .{ .hovered = sameHit(self.hot, .refind_java) }, u);
     self.pushHit(refind_rect, .refind_java);
+
+    // Runtime picker: ‹ n/m › walks the detected runtimes, the choice is persisted
+    // as config.java_path (a full popup list is not worth its own hit-testing).
+    const prev_rect = Rect{ .x = java_inner.x, .y = java_inner.bottom() - 32 * u, .w = 32 * u, .h = 32 * u };
+    widgets.button(r, &self.theme, prev_rect, "‹", .standard, .{
+        .hovered = sameHit(self.hot, .java_prev),
+        .disabled = self.runtimes.len < 2,
+    }, u);
+    self.pushHit(prev_rect, .java_prev);
+
+    const next_rect = Rect{ .x = prev_rect.right() + 4 * u, .y = prev_rect.y, .w = 32 * u, .h = 32 * u };
+    widgets.button(r, &self.theme, next_rect, "›", .standard, .{
+        .hovered = sameHit(self.hot, .java_next),
+        .disabled = self.runtimes.len < 2,
+    }, u);
+    self.pushHit(next_rect, .java_next);
+
+    if (self.runtimes.len > 0) {
+        var counter: [32]u8 = undefined;
+        const text = std.fmt.bufPrint(&counter, "{d} / {d}", .{ self.runtime_index + 1, self.runtimes.len }) catch "";
+        widgets.label(r, &self.theme, .{ .x = next_rect.right() + 8 * u, .y = next_rect.y, .w = 56 * u, .h = 32 * u }, text, tokens.typography.caption, theme_mod.color(p.text_tertiary), u, .left);
+    }
 
     // ---- diagnostics
     const diag = Rect{ .x = right_x, .y = java_card.bottom() + gap, .w = left_w, .h = 172 * u };
@@ -1175,13 +1265,14 @@ fn paintSettings(self: *App, u: f32, body: Rect) void {
         .{ .index = 3, .label = "错误" },
     };
     var lx = diag_inner.x + 76 * u;
+    const level_w = @max(@min((diag_inner.w - 76 * u - 18 * u) / 4, 64 * u), 44 * u);
     for (levels) |entry| {
-        const rect = Rect{ .x = lx, .y = diag_inner.y + 32 * u, .w = 64 * u, .h = 32 * u };
+        const rect = Rect{ .x = lx, .y = diag_inner.y + 32 * u, .w = level_w, .h = 32 * u };
         widgets.button(r, &self.theme, rect, entry.label, if (self.log_level == entry.index) .accent else .standard, .{
             .hovered = sameHit(self.hot, .{ .log_level = entry.index }),
         }, u);
         self.pushHit(rect, .{ .log_level = entry.index });
-        lx += 64 * u + 6 * u;
+        lx += level_w + 6 * u;
     }
 
     const export_rect = Rect{ .x = diag_inner.x, .y = diag_inner.bottom() - 32 * u, .w = 140 * u, .h = 32 * u };
@@ -1369,6 +1460,9 @@ fn startLaunch(self: *App) void {
         if (inst.java_path.len > 0) args.java_path = self.allocator.dupe(u8, inst.java_path) catch null;
         if (inst.memory_mb > 0) args.memory_mb = inst.memory_mb;
     }
+    if (args.java_path == null and self.config.java_path.len > 0) {
+        args.java_path = self.allocator.dupe(u8, self.config.java_path) catch null;
+    }
     if (args.memory_mb == null) args.memory_mb = self.config.memory_mb;
 
     self.progress.mutex.lock();
@@ -1494,6 +1588,8 @@ fn activate(self: *App, hit: Hit) void {
             self.refreshJava() catch {};
             self.invalidate();
         },
+        .java_prev => self.cycleRuntime(-1),
+        .java_next => self.cycleRuntime(1),
         .log_level => |level| {
             self.log_level = level;
             self.logger.setMinLevel(@enumFromInt(@min(level, 3)));

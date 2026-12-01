@@ -15,6 +15,7 @@ But here comes the difference:
 
 - **NO BROWSER**
 - **NO WEBUI**
+- **Zero runtime requirement**
 - **Cross-platform without browser or WebUI**(flag, not even planned actually)
 
 To be specified, the author is a Chinese and, most launchers created by the community in China the author lays eyes on are like absoulutely trashes using .NET or Webview(like Tauri and ...) frameworks.

@@ -202,10 +202,29 @@ pub fn scan(allocator: std.mem.Allocator) ![]Runtime {
     }
     try collectCandidates(allocator, &candidates);
 
-    var runtimes = try allocator.alloc(Runtime, candidates.items.len);
+    // One entry per installation: a JDK ships both java.exe and javaw.exe, and
+    // listing both turns the picker into noise. Unprobeable runtimes are dropped
+    // because we cannot tell the user what version they are.
+    var unique = std.ArrayListUnmanaged(Candidate){};
+    defer unique.deinit(allocator);
+    for (candidates.items) |candidate| {
+        if (candidate.major == 0) continue;
+        const dir = std.fs.path.dirname(candidate.path) orelse candidate.path;
+        var duplicate = false;
+        for (unique.items) |existing| {
+            const existing_dir = std.fs.path.dirname(existing.path) orelse existing.path;
+            if (std.ascii.eqlIgnoreCase(existing_dir, dir)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) try unique.append(allocator, candidate);
+    }
+
+    var runtimes = try allocator.alloc(Runtime, unique.items.len);
     errdefer allocator.free(runtimes);
 
-    for (candidates.items, 0..) |candidate, index| {
+    for (unique.items, 0..) |candidate, index| {
         runtimes[index] = .{ .path = try allocator.dupe(u8, candidate.path), .major = candidate.major };
     }
 
