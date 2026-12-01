@@ -84,6 +84,11 @@ const Hit = union(enum) {
     instance_default,
     instance_new,
     instance_delete,
+    instance_memory_dec,
+    instance_memory_inc,
+    instance_java_prev,
+    instance_java_next,
+    instance_check,
     log_clear,
     log_autoscroll,
     memory_dec,
@@ -263,6 +268,7 @@ pub const App = struct {
     progress: pipeline.Progress = .{},
     worker: ?std.Thread = null,
     running: bool = false,
+    game_pid: u32 = 0,
     last_stage: pipeline.Stage = .idle,
     last_message_len: usize = 0,
     detail_buf: [512]u8 = undefined,
@@ -496,8 +502,65 @@ fn createInstance(self: *App) void {
     self.invalidate();
 }
 
-fn deleteSelectedInstance(self: *App) void {
+fn saveSelectedInstance(self: *App) void {
     const store = if (self.store) |*s| s else return;
+    const inst = self.selectedInstance() orelse return;
+    store.save(self.allocator, inst) catch |err| {
+        self.logger.log(.err, "instances", "保存实例 {s} 失败: {s}", .{ inst.id, @errorName(err) });
+    };
+    self.invalidate();
+}
+
+/// 内存: 0 means "inherit the global value"; stepping pins it for this instance.
+fn instanceMemoryStep(self: *App, delta: i32) void {
+    const inst = self.selectedInstance() orelse return;
+    const current: i32 = @intCast(if (inst.memory_mb > 0) inst.memory_mb else self.config.memory_mb);
+    const next: u32 = @intCast(std.math.clamp(current + delta * 512, 512, 65536));
+    inst.memory_mb = next;
+    self.logger.log(.info, "instances", "{s} 内存设为 {d} MB", .{ inst.id, next });
+    self.saveSelectedInstance();
+}
+
+/// Java: empty path follows the global pick; otherwise a pinned runtime.
+fn instanceJavaStep(self: *App, delta: i32) void {
+    const inst = self.selectedInstance() orelse return;
+    if (self.runtimes.len == 0) return;
+
+    var index: i32 = -1;
+    if (inst.java_path.len > 0) {
+        for (self.runtimes, 0..) |runtime, i| {
+            if (std.ascii.eqlIgnoreCase(runtime.path, inst.java_path)) {
+                index = @intCast(i);
+                break;
+            }
+        }
+    }
+
+    const count: i32 = @intCast(self.runtimes.len);
+    var next = index + delta;
+    if (next < -1) next = count - 1;
+    if (next > count - 1) next = -1;
+
+    if (inst.java_path.len > 0) self.allocator.free(inst.java_path);
+    if (next == -1) {
+        inst.java_path = "";
+        self.logger.log(.info, "instances", "{s} 的 Java 跟随全局", .{inst.id});
+    } else {
+        const runtime = self.runtimes[@intCast(next)];
+        inst.java_path = self.allocator.dupe(u8, runtime.path) catch "";
+        self.logger.log(.info, "instances", "{s} 的 Java 固定为 {d}: {s}", .{ inst.id, runtime.major, runtime.path });
+    }
+    self.saveSelectedInstance();
+}
+
+fn instanceToggleCheck(self: *App) void {
+    const inst = self.selectedInstance() orelse return;
+    inst.check_assets = !inst.check_assets;
+    self.logger.log(.info, "instances", "{s} 资源校验: {s}", .{ inst.id, if (inst.check_assets) "开" else "关" });
+    self.saveSelectedInstance();
+}
+
+fn deleteSelectedInstance(self: *App) void {    const store = if (self.store) |*s| s else return;
     const inst = self.selectedInstance() orelse return;
     const id_copy = self.allocator.dupe(u8, inst.id) catch return;
     defer self.allocator.free(id_copy);
@@ -856,19 +919,20 @@ fn paintHome(self: *App, u: f32, body: Rect) void {
     y += field_h + gap;
 
     const busy = self.running and !self.progress.finished;
+    const game_running = self.game_pid != 0;
     const launch_rect = Rect{ .x = inner.x, .y = y, .w = 120 * u, .h = field_h };
     widgets.button(r, &self.theme, launch_rect, "启动游戏", .accent, .{
         .hovered = sameHit(self.hot, .launch),
         .pressed = sameHit(self.pressed, .launch),
-        .disabled = busy or self.username.slice().len == 0 or self.version.slice().len == 0,
+        .disabled = busy or game_running or self.username.slice().len == 0 or self.version.slice().len == 0,
     }, u);
     self.pushHit(launch_rect, .launch);
 
     const cancel_rect = Rect{ .x = launch_rect.right() + 8 * u, .y = y, .w = 96 * u, .h = field_h };
-    widgets.button(r, &self.theme, cancel_rect, "取消", .standard, .{
+    widgets.button(r, &self.theme, cancel_rect, if (game_running) "结束游戏" else "取消", .standard, .{
         .hovered = sameHit(self.hot, .cancel),
         .pressed = sameHit(self.pressed, .cancel),
-        .disabled = !busy,
+        .disabled = !(busy or game_running),
     }, u);
     self.pushHit(cancel_rect, .cancel);
 
@@ -1059,24 +1123,93 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
     const java_text = if (inst) |it| (if (it.java_path.len > 0) it.java_path else self.java_line) else self.java_line;
     const check_text = if (inst) |it| (if (it.check_assets) "启动时校验" else "跳过") else "启动时校验";
 
-    const env_rows = [_]struct { key: []const u8, value: []const u8 }{
-        .{ .key = "版本", .value = if (inst) |it| it.version_id else "—" },
-        .{ .key = "Java", .value = java_text },
-        .{ .key = "内存", .value = memory_text },
-        .{ .key = "资源校验", .value = check_text },
-    };
     var row_y = inner.y + 80 * u;
-    for (env_rows) |row| {
-        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = 22 * u }, row.key, u);
-        self.labelElided(
-            r,
-            .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = 22 * u },
-            row.value,
-            tokens.typography.caption,
-            theme_mod.color(p.text_secondary),
-            u,
-        );
-        row_y += 24 * u;
+    const small_h = 22 * u;
+
+    // 版本 — read-only, the instance is bound to one version id.
+    self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "版本", u);
+    self.labelElided(
+        r,
+        .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = small_h },
+        if (inst) |it| it.version_id else "—",
+        tokens.typography.caption,
+        theme_mod.color(p.text_secondary),
+        u,
+    );
+    row_y += 24 * u;
+
+    // Java — "跟随全局" (empty path) or a pinned runtime.
+    self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "Java", u);
+    const java_w = inner.w - 76 * u - 72 * u;
+    self.labelElided(
+        r,
+        .{ .x = inner.x + 76 * u, .y = row_y, .w = java_w, .h = small_h },
+        java_text,
+        tokens.typography.caption,
+        theme_mod.color(if (inst) |it| (if (it.java_path.len > 0) p.text_secondary else p.text_tertiary) else p.text_tertiary),
+        u,
+    );
+    if (inst != null) {
+        const before = Rect{ .x = inner.right() - 68 * u, .y = row_y, .w = 30 * u, .h = small_h };
+        widgets.button(r, &self.theme, before, "‹", .subtle, .{
+            .hovered = sameHit(self.hot, .instance_java_prev),
+            .disabled = self.runtimes.len == 0,
+        }, u);
+        self.pushHit(before, .instance_java_prev);
+
+        const after = Rect{ .x = before.right() + 6 * u, .y = row_y, .w = 30 * u, .h = small_h };
+        widgets.button(r, &self.theme, after, "›", .subtle, .{
+            .hovered = sameHit(self.hot, .instance_java_next),
+            .disabled = self.runtimes.len == 0,
+        }, u);
+        self.pushHit(after, .instance_java_next);
+    }
+    row_y += 24 * u;
+
+    // 内存 — per-instance override of the global value.
+    self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "内存", u);
+    self.labelElided(
+        r,
+        .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u - 72 * u, .h = small_h },
+        memory_text,
+        tokens.typography.caption,
+        theme_mod.color(p.text_secondary),
+        u,
+    );
+    if (inst != null) {
+        const dec = Rect{ .x = inner.right() - 68 * u, .y = row_y, .w = 30 * u, .h = small_h };
+        widgets.button(r, &self.theme, dec, "−", .subtle, .{
+            .hovered = sameHit(self.hot, .instance_memory_dec),
+            .disabled = busy,
+        }, u);
+        self.pushHit(dec, .instance_memory_dec);
+
+        const inc = Rect{ .x = dec.right() + 6 * u, .y = row_y, .w = 30 * u, .h = small_h };
+        widgets.button(r, &self.theme, inc, "+", .subtle, .{
+            .hovered = sameHit(self.hot, .instance_memory_inc),
+            .disabled = busy,
+        }, u);
+        self.pushHit(inc, .instance_memory_inc);
+    }
+    row_y += 24 * u;
+
+    // 资源校验 — toggles per instance.
+    self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "资源校验", u);
+    self.labelElided(
+        r,
+        .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u - 72 * u, .h = small_h },
+        check_text,
+        tokens.typography.caption,
+        theme_mod.color(p.text_secondary),
+        u,
+    );
+    if (inst != null) {
+        const toggle = Rect{ .x = inner.right() - 68 * u, .y = row_y, .w = 66 * u, .h = small_h };
+        widgets.button(r, &self.theme, toggle, "切换", .subtle, .{
+            .hovered = sameHit(self.hot, .instance_check),
+            .disabled = busy,
+        }, u);
+        self.pushHit(toggle, .instance_check);
     }
 
     const button_h = tokens.sizes.control_height * u;
@@ -1484,6 +1617,29 @@ fn startLaunch(self: *App) void {
     self.invalidate();
 }
 
+/// Stop a running game by pid. The worker thread owns the child handle and
+/// reaps it via `child.wait()`, so terminating by pid keeps the termination
+/// path entirely out of the worker and cannot race with it.
+fn terminateGame(self: *App) void {
+    const pid = self.game_pid;
+    if (pid == 0) return;
+
+    // PROCESS_TERMINATE; no inherit.
+    const handle = c.OpenProcess(0x0001, 0, pid);
+    if (handle == null) {
+        self.logger.log(.err, "launch", "无法结束游戏进程 {d}（已退出或权限不足）", .{pid});
+        return;
+    }
+    defer _ = c.CloseHandle(handle);
+
+    if (c.TerminateProcess(handle, 1) == 0) {
+        self.logger.log(.err, "launch", "结束游戏进程 {d} 失败", .{pid});
+        return;
+    }
+    self.logger.log(.warn, "launch", "已结束游戏进程 {d}", .{pid});
+    self.invalidate();
+}
+
 fn pollWorker(self: *App) void {
     if (!self.running) return;
 
@@ -1495,7 +1651,10 @@ fn pollWorker(self: *App) void {
     const total = self.progress.total;
     const message_len = self.progress.message_len;
     const message_copy = self.progress.message_buf;
+    const game_pid = self.progress.game_pid;
     self.progress.mutex.unlock();
+
+    self.game_pid = game_pid;
 
     if (stage != self.last_stage and stage != .idle) {
         self.last_stage = stage;
@@ -1539,7 +1698,7 @@ fn activate(self: *App, hit: Hit) void {
             self.invalidate();
         },
         .launch, .instance_launch => self.startLaunch(),
-        .cancel => self.progress.requestCancel(),
+        .cancel => if (self.game_pid != 0) self.terminateGame() else self.progress.requestCancel(),
         .username => {
             self.focus = .username;
             self.username.caret = self.username.len;
@@ -1616,6 +1775,11 @@ fn activate(self: *App, hit: Hit) void {
         },
         .instance_new => self.createInstance(),
         .instance_delete => self.deleteSelectedInstance(),
+        .instance_memory_dec => self.instanceMemoryStep(-1),
+        .instance_memory_inc => self.instanceMemoryStep(1),
+        .instance_java_prev => self.instanceJavaStep(-1),
+        .instance_java_next => self.instanceJavaStep(1),
+        .instance_check => self.instanceToggleCheck(),
         .log_clear => {
             self.log_ring.mutex.lock();
             self.log_ring.head = 0;

@@ -92,6 +92,15 @@ pub fn spawn(
     return child;
 }
 
+/// `std.process.Child.id` is the process HANDLE on Windows, not a pid, so
+/// anything that wants to show or act on a pid has to ask the kernel.
+pub fn processId(child: std.process.Child) u32 {
+    if (@import("builtin").os.tag != .windows) return 0;
+    return GetProcessId(child.id);
+}
+
+extern "kernel32" fn GetProcessId(process: std.os.windows.HANDLE) callconv(.winapi) u32;
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

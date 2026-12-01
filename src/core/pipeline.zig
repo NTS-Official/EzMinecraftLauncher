@@ -33,6 +33,7 @@ pub const Stage = enum {
     assets,
     extracting,
     launching,
+    running,
     done,
     failed,
 
@@ -45,6 +46,7 @@ pub const Stage = enum {
             .assets => "校验资源文件",
             .extracting => "解压本地库",
             .launching => "启动游戏",
+            .running => "游戏运行中",
             .done => "已启动",
             .failed => "失败",
         };
@@ -67,6 +69,10 @@ pub const Progress = struct {
     /// Fully substituted command line, for the log pane and `--print-command`.
     command_line_buf: std.ArrayListUnmanaged(u8) = .{},
     command_line_ready: bool = false,
+    /// Process id of the running game, `0` when nothing is running. Published
+    /// before the pipeline blocks in `child.wait()` so the UI can offer
+    /// "结束游戏" while the log is still being read.
+    game_pid: u32 = 0,
 
     pub fn message(self: *const Progress) []const u8 {
         return self.message_buf[0..self.message_len];
@@ -95,6 +101,7 @@ pub const Progress = struct {
         self.finished = false;
         self.ok = false;
         self.command_line_ready = false;
+        self.game_pid = 0;
         self.cancel.store(false, .seq_cst);
     }
 
@@ -431,14 +438,27 @@ pub fn run(
     if (!options.dry_run) {
         const cwd = options.game_dir orelse dirs.root;
         var child = try launch.spawn(allocator, command.argv.items, cwd);
-        // The launcher stays open so the user can read the log, exactly like
-        // Prism's "keep launcher open" behaviour.
+        // Publish the pid before blocking: the launcher stays open so the user
+        // can read the log, exactly like Prism's "keep launcher open"
+        // behaviour, and needs a way to stop a game that is already running.
+        // `Child.id` is the process HANDLE on Windows, not a pid.
+        const pid = launch.processId(child);
+        progress.mutex.lock();
+        progress.game_pid = pid;
+        progress.stage = .running;
+        progress.setMessage("游戏运行中（PID {d}）", .{pid});
+        progress.mutex.unlock();
+
         _ = child.wait() catch {};
+
+        progress.mutex.lock();
+        progress.game_pid = 0;
+        progress.mutex.unlock();
     }
 
     progress.mutex.lock();
     progress.stage = .done;
-    progress.setMessage("已启动 {s}", .{version.id});
+    progress.setMessage("{s}", .{if (options.dry_run) "已生成启动命令" else "游戏已退出"});
     progress.mutex.unlock();
 
     return .{

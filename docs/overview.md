@@ -98,7 +98,9 @@ src/
   `CreateSwapChainForComposition`（或 `IDCompositionSurface`）+ 预乘 alpha 的 D2D 表面，
   代价是窗口创建与消息循环要由我们自己持有，不能再借 capy 的窗口；mingw 的 `dcomp.h` 目前也无法
   翻译，需手工声明 COM 接口或运行时 `GetProcAddress`（[DirectComposition 与 Direct2D 的官方建议](https://learn.microsoft.com/en-us/windows/win32/directcomp/directcomposition-portal)）。
-- **启动阻塞**：`pipeline.run` 在游戏退出前不返回，取消只在准备阶段生效；后续改为进程监控 + 可取消。
+- **进程生命周期**：`pipeline.run` 在工作线程里阻塞等待游戏退出（不阻塞 UI）。启动后界面进入
+  `游戏运行中`，`取消` 变成 `结束游戏`，按 PID 调用 `TerminateProcess` 终止；游戏退出后状态回到
+  `已启动`。后续可加入退出码与崩溃报告。
 - **版本范围**：只解析 26.x（`minecraftArguments` 旧格式不支持）。
 - **登录**：仅离线模式，没有微软账号登录。
 - **实例管理**：目前只能新建/删除/设为默认，尚不能重命名、复制或导入整合包；实例的内存/JVM 参数已有
