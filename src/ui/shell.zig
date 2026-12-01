@@ -1673,6 +1673,7 @@ fn pollWorker(self: *App) void {
     const message_len = self.progress.message_len;
     const message_copy = self.progress.message_buf;
     const game_pid = self.progress.game_pid;
+    const exit_code = self.progress.exit_code;
     self.progress.mutex.unlock();
 
     self.game_pid = game_pid;
@@ -1697,11 +1698,58 @@ fn pollWorker(self: *App) void {
         self.running = false;
         if (ok) {
             self.logger.log(.info, "launch", "启动流程完成", .{});
+            // A non-zero exit usually means a crash; the game writes its own
+            // report, so point at the folder instead of guessing.
+            if (exit_code > 0) {
+                self.logger.log(.warn, "launch", "游戏以退出码 {d} 结束，请查看 crash-reports 目录", .{exit_code});
+                self.reportCrashFiles();
+            }
         } else {
             self.logger.log(.err, "launch", "启动流程失败", .{});
         }
     }
     self.invalidate();
+}
+
+/// Lists the newest file in `<game dir>/crash-reports`, if the game left one.
+fn reportCrashFiles(self: *App) void {
+    const game_dir = blk: {
+        if (self.selectedInstance()) |inst| {
+            if (self.store) |*store| {
+                if (inst.minecraftDir(self.allocator, store.root)) |dir| {
+                    break :blk dir;
+                } else |_| {}
+            }
+        }
+        break :blk self.allocator.dupe(u8, self.dirs.root) catch return;
+    };
+    defer self.allocator.free(game_dir);
+
+    const path = std.fs.path.join(self.allocator, &.{ game_dir, "crash-reports" }) catch return;
+    defer self.allocator.free(path);
+
+    var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch {
+        self.logger.log(.info, "launch", "没有找到 crash-reports 目录", .{});
+        return;
+    };
+    defer dir.close();
+
+    var newest: ?[]const u8 = null;
+    var newest_ms: i128 = 0;
+    defer if (newest) |name| self.allocator.free(name);
+
+    var iterator = dir.iterate();
+    while (iterator.next() catch null) |entry| {
+        if (entry.kind != .file) continue;
+        const stat = dir.statFile(entry.name) catch continue;
+        const stamp = stat.mtime;
+        if (newest == null or stamp > newest_ms) {
+            if (newest) |old| self.allocator.free(old);
+            newest = self.allocator.dupe(u8, entry.name) catch null;
+            newest_ms = stamp;
+        }
+    }
+    if (newest) |name| self.logger.log(.warn, "launch", "崩溃报告: {s}", .{name});
 }
 
 fn setDetail(self: *App, comptime fmt: []const u8, args: anytype) void {

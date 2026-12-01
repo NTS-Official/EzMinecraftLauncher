@@ -73,6 +73,9 @@ pub const Progress = struct {
     /// before the pipeline blocks in `child.wait()` so the UI can offer
     /// "结束游戏" while the log is still being read.
     game_pid: u32 = 0,
+    /// Exit code of the game process; -1 while it runs and after a kill that
+    /// left no code behind.
+    exit_code: i32 = -1,
 
     pub fn message(self: *const Progress) []const u8 {
         return self.message_buf[0..self.message_len];
@@ -102,6 +105,7 @@ pub const Progress = struct {
         self.ok = false;
         self.command_line_ready = false;
         self.game_pid = 0;
+        self.exit_code = -1;
         self.cancel.store(false, .seq_cst);
     }
 
@@ -249,19 +253,19 @@ pub fn run(
     // that order matters here.
     const client_present = download.fileHasSize(arena, client_jar, version.client_size) catch false;
     if (!client_present) {
-        if (version.client_url) |url| {
-            try download_jobs.append(arena, .{
-                .url = try arena.dupe(u8, url),
-                .dest = try arena.dupe(u8, client_jar),
-                .sha1 = if (version.client_sha1) |s| try arena.dupe(u8, s) else null,
-                .size = version.client_size,
-            });
-            total_bytes += version.client_size orelse 0;
-        }
-    } else {
-        try classpath_entries.append(arena, try arena.dupe(u8, client_jar));
+        const url = version.client_url orelse return Error.NoClientJar;
+        try download_jobs.append(arena, .{
+            .url = try arena.dupe(u8, url),
+            .dest = try arena.dupe(u8, client_jar),
+            .sha1 = if (version.client_sha1) |s| try arena.dupe(u8, s) else null,
+            .size = version.client_size,
+        });
+        total_bytes += version.client_size orelse 0;
     }
-    if (!client_present and version.client_url == null) return Error.NoClientJar;
+    // Appended whether it was already there or just queued for download:
+    // leaving it out after a repair would launch a game whose own classes are
+    // missing from the classpath.
+    try classpath_entries.append(arena, try arena.dupe(u8, client_jar));
 
     // ---- download ---------------------------------------------------------
     progress.mutex.lock();
@@ -463,16 +467,28 @@ pub fn run(
         progress.setMessage("游戏运行中（PID {d}）", .{pid});
         progress.mutex.unlock();
 
-        _ = child.wait() catch {};
+        // The exit code is the only crash signal a launcher gets for free: the
+        // game writes `crash-reports/` itself, but a hard kill (or a JVM that
+        // never got that far) is only visible here.
+        const term: ?std.process.Child.Term = child.wait() catch null;
+        const exit_code: i32 = if (term) |t| switch (t) {
+            .Exited => |code| @intCast(code),
+            else => -1,
+        } else -1;
 
         progress.mutex.lock();
         progress.game_pid = 0;
+        progress.exit_code = exit_code;
         progress.mutex.unlock();
     }
 
     progress.mutex.lock();
     progress.stage = .done;
-    progress.setMessage("{s}", .{if (options.dry_run) "已生成启动命令" else "游戏已退出"});
+    if (options.dry_run) {
+        progress.setMessage("已生成启动命令", .{});
+    } else {
+        progress.setMessage("游戏已退出（退出码 {d}）", .{progress.exit_code});
+    }
     progress.mutex.unlock();
 
     return .{

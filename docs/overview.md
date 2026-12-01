@@ -109,7 +109,7 @@ atives 映射需要；覆盖写，跳过重复条目）
   翻译，需手工声明 COM 接口或运行时 `GetProcAddress`（[DirectComposition 与 Direct2D 的官方建议](https://learn.microsoft.com/en-us/windows/win32/directcomp/directcomposition-portal)）。
 - **进程生命周期**：`pipeline.run` 在工作线程里阻塞等待游戏退出（不阻塞 UI）。启动后界面进入
   `游戏运行中`，`取消` 变成 `结束游戏`，按 PID 调用 `TerminateProcess` 终止；游戏退出后状态回到
-  `已启动`。后续可加入退出码与崩溃报告。
+  `已启动`。游戏退出后 progress.exit_code 记录退出码：非零时日志会提示，并列出 crash-reports 里最新的一份报告。
 - **版本范围**：只解析 26.x（`minecraftArguments` 旧格式不支持）。
 - **登录**：仅离线模式，没有微软账号登录。
 - **实例管理**：目前只能新建/删除/设为默认，尚不能重命名、复制或导入整合包；实例的内存/JVM 参数已有
