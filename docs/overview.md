@@ -12,7 +12,7 @@ Java 运行时枚举与手动选择、设置持久化、结构化日志与诊断
 ```powershell
 zig build                 # 生成 zig-out\bin\EzMinecraftLauncher.exe
 zig build run             # 直接运行
-zig build test            # 核心 54 个 + UI 11 个单元测试，无需窗口
+zig build test            # 核心 54 个 + UI 20 个单元测试，无需窗口
 ```
 
 要求 Zig 0.14.1、Windows 10/11。依赖（capy）由 `build.zig.zon` 固定到指定 commit。
@@ -62,6 +62,7 @@ atives 映射需要；覆盖写，跳过重复条目）
     theme.zig         运行时主题（跟随系统 / 浅色 / 深色 + 系统强调色）
     widgets.zig       控件视觉：按钮、文本框、导航项、开关、进度条、卡片、滚动条、省略号
     shell.zig         NavigationView 外壳与四个页面（主页 / 实例 / 设置 / 日志）
+text_field.zig  单行文本编辑缓冲区（UTF-8 边界、代理对、容量钳制），纯 std 可直接单测
 ```
 
 依赖方向是单向的：`app → ui → platform`，`ui → core`，`platform → core`，`core` 不依赖任何上层。
@@ -112,6 +113,8 @@ atives 映射需要；覆盖写，跳过重复条目）
   `已启动`。游戏退出后 progress.exit_code 记录退出码：非零时日志会提示，并列出 crash-reports 里最新的一份报告。
 - **版本范围**：只解析 26.x（`minecraftArguments` 旧格式不支持）。
 - **登录**：仅离线模式，没有微软账号登录。
-- **实例管理**：目前只能新建/删除/设为默认，尚不能重命名、复制或导入整合包；实例的内存/JVM 参数已有
-  数据结构与启动通路，但还没有编辑界面（先用设置页的全局值）。
+- **实例管理**：可新建/删除/设为默认/重命名（详情卡标题即名称输入框），内存、Java、资源校验均可在
+  实例详情里直接改；尚不能复制实例或导入整合包，实例级 JVM 参数也还只有数据结构没有输入框。
+- **文本输入**：TextField 按 UTF-8 边界编辑，WM_CHAR 会重组 UTF-16 代理对，因此中文可以正常输入；
+  版本号字段仍然只收 ASCII。
 - **Java 自动下载**：只做检测与选择，不下载运行时。
