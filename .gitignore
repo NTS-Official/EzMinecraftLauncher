@@ -1,0 +1,16 @@
+# Zig build artifacts
+.zig-cache/
+zig-out/
+*.pdb
+*.obj
+
+# Generated at runtime / scratch
+shots/
+err.txt
+out.txt
+d2d_smoke
+d2d_smoke.exe
+d2d_smoke.pdb
+
+# Third-party reference checkout (Prism Launcher sources, read-only study material)
+reference/

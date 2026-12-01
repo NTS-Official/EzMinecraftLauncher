@@ -1,0 +1,227 @@
+//! Asset index parsing and completeness checking.
+//!
+//! Mirrors Prism's `AssetsUtils::loadAssetsIndexJson()` /
+//! `AssetsUtils::getAssetsDir()` on the modern path: an index is a map of
+//! logical path -> {hash, size}, and every object lives at
+//! `assets/objects/<hash[0..2]>/<hash>`.
+//!
+//! The `virtual` / `map_to_resources` keys are parsed (so we can report them)
+//! but reconstruction is out of scope: no 26.x index sets either flag.
+
+const std = @import("std");
+
+pub const Error = error{
+    NotAnObject,
+    MissingField,
+    WrongType,
+};
+
+pub const Object = struct {
+    /// Logical path inside the resource pack, e.g. "minecraft/sounds/..."
+    path: []const u8,
+    hash: []const u8,
+    size: u64,
+};
+
+pub const Index = struct {
+    objects: []const Object = &.{},
+    /// Legacy indexes only; informational for the demo.
+    is_virtual: bool = false,
+    map_to_resources: bool = false,
+
+    pub fn totalBytes(self: Index) u64 {
+        var sum: u64 = 0;
+        for (self.objects) |object| sum +|= object.size;
+        return sum;
+    }
+};
+
+fn field(obj: std.json.Value, key: []const u8) ?std.json.Value {
+    return switch (obj) {
+        .object => |o| o.get(key),
+        else => null,
+    };
+}
+
+fn asBool(obj: std.json.Value, key: []const u8) bool {
+    const value = field(obj, key) orelse return false;
+    return switch (value) {
+        .bool => |b| b,
+        else => false,
+    };
+}
+
+/// Parses an asset index. All returned memory lives in `arena`.
+pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Index {
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_bytes, .{});
+
+    const objects_value = field(root, "objects") orelse return Error.MissingField;
+    const map = switch (objects_value) {
+        .object => |o| o,
+        else => return Error.NotAnObject,
+    };
+
+    var objects = std.ArrayListUnmanaged(Object){};
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        const hash_value = field(entry.value_ptr.*, "hash") orelse return Error.MissingField;
+        const hash = switch (hash_value) {
+            .string => |s| s,
+            else => return Error.MissingField,
+        };
+        const size_value = field(entry.value_ptr.*, "size") orelse return Error.MissingField;
+        const size = switch (size_value) {
+            .integer => |i| if (i >= 0) @as(u64, @intCast(i)) else 0,
+            else => return Error.WrongType,
+        };
+        // Prism derives the on-disk path from the hash, so a short hash is a
+        // corrupt index rather than something to paper over.
+        if (hash.len < 2) return Error.WrongType;
+
+        try objects.append(arena, .{
+            .path = entry.key_ptr.*,
+            .hash = hash,
+            .size = size,
+        });
+    }
+
+    return .{
+        .objects = try objects.toOwnedSlice(arena),
+        .is_virtual = asBool(root, "virtual"),
+        .map_to_resources = asBool(root, "map_to_resources"),
+    };
+}
+
+pub const Missing = struct {
+    hash: []const u8,
+    size: u64,
+};
+
+/// Scans the index and returns every object whose file is absent or whose size
+/// disagrees with the index (a truncated download is as bad as a missing one).
+/// Caller owns the returned list.
+pub fn collectMissing(
+    allocator: std.mem.Allocator,
+    index: Index,
+    objects_dir: std.fs.Dir,
+) !std.ArrayListUnmanaged(Missing) {
+    var missing = std.ArrayListUnmanaged(Missing){};
+    errdefer missing.deinit(allocator);
+
+    for (index.objects) |object| {
+        const relative = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ object.hash[0..2], object.hash });
+        defer allocator.free(relative);
+
+        const stat = objects_dir.statFile(relative) catch |err| switch (err) {
+            error.FileNotFound => {
+                try missing.append(allocator, .{ .hash = object.hash, .size = object.size });
+                continue;
+            },
+            else => return err,
+        };
+        if (stat.size != object.size) {
+            try missing.append(allocator, .{ .hash = object.hash, .size = object.size });
+        }
+    }
+
+    return missing;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const sample_index =
+    \\{
+    \\  "objects": {
+    \\    "minecraft/sounds/a.ogg": { "hash": "aabbccdd", "size": 10 },
+    \\    "minecraft/sounds/b.ogg": { "hash": "eeff0011", "size": 20 }
+    \\  }
+    \\}
+;
+
+test "parse reads object paths, hashes and sizes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const index = try parse(arena_state.allocator(), sample_index);
+    try std.testing.expectEqual(@as(usize, 2), index.objects.len);
+    try std.testing.expectEqual(@as(u64, 30), index.totalBytes());
+    try std.testing.expect(!index.is_virtual);
+    try std.testing.expect(!index.map_to_resources);
+}
+
+test "parse reports virtual and map_to_resources flags" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const json =
+        \\{ "virtual": true, "map_to_resources": true,
+        \\  "objects": { "a": { "hash": "00112233", "size": 1 } } }
+    ;
+    const index = try parse(arena_state.allocator(), json);
+    try std.testing.expect(index.is_virtual);
+    try std.testing.expect(index.map_to_resources);
+}
+
+test "parse rejects a missing objects map" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectError(Error.MissingField, parse(arena_state.allocator(), "{}"));
+    try std.testing.expectError(Error.NotAnObject, parse(arena_state.allocator(), "{\"objects\": []}"));
+}
+
+test "collectMissing finds absent and wrong-sized objects" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Present with the right size.
+    try tmp.dir.makePath("aa");
+    try tmp.dir.writeFile(.{ .sub_path = "aa/aabbccdd", .data = "0123456789" });
+    // Present but truncated.
+    try tmp.dir.makePath("ee");
+    try tmp.dir.writeFile(.{ .sub_path = "ee/eeff0011", .data = "012" });
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const index = try parse(arena_state.allocator(), sample_index);
+
+    var missing = try collectMissing(a, index, tmp.dir);
+    defer missing.deinit(a);
+
+    try std.testing.expectEqual(@as(usize, 1), missing.items.len);
+    try std.testing.expectEqualStrings("eeff0011", missing.items[0].hash);
+    try std.testing.expectEqual(@as(u64, 20), missing.items[0].size);
+}
+
+test "collectMissing lists everything when the directory is empty" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const index = try parse(arena_state.allocator(), sample_index);
+
+    var missing = try collectMissing(a, index, tmp.dir);
+    defer missing.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), missing.items.len);
+}
+
+test "an empty index totals zero bytes and has nothing missing" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const index = try parse(arena_state.allocator(), "{\"objects\": {}}");
+
+    try std.testing.expectEqual(@as(usize, 0), index.objects.len);
+    try std.testing.expectEqual(@as(u64, 0), index.totalBytes());
+
+    var missing = try collectMissing(a, index, tmp.dir);
+    defer missing.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), missing.items.len);
+}

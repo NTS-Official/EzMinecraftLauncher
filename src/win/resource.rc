@@ -1,0 +1,13 @@
+// Win32 resources for the launcher executable.
+//
+// The manifest MUST be emitted under the *numeric* resource type 24
+// (RT_MANIFEST) with id 1. Capy ships its own resource.rc that uses the
+// symbolic form `1 MANIFEST "manifest.xml"`; Zig 0.14.1's bundled resource
+// compiler writes that as a string-typed resource ("MANIFEST"), which Windows
+// ignores. Without an honored manifest the process binds comctl32 5.82 instead
+// of 6.0, ICC_STANDARD_CLASSES is rejected, and capy logs
+// "Failed to initialize Common Controls".
+//
+// Writing the type as the number 24 makes resinator emit an integer type id,
+// which Windows picks up.
+1 24 "app.manifest"
