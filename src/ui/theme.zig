@@ -15,7 +15,10 @@ pub const Request = enum { system, light, dark };
 pub const Theme = struct {
     request: Request = .system,
     mode: Mode = .dark,
+    /// Base accent colour (the middle shade of the ramp).
     accent: tokens.Rgba = tokens.default_accent,
+    /// All seven shell shades; falls back to fixed-step blends.
+    accent_shades: tokens.Accent = undefined,
     palette: tokens.Palette = undefined,
 
     pub fn init(request: Request) Theme {
@@ -33,10 +36,17 @@ pub const Theme = struct {
             .light => .light,
             .dark => .dark,
         };
-        if (system.accentRgb()) |rgb| {
-            self.accent = tokens.Rgba.fromHex(rgb);
+        if (system.accentRamp()) |ramp| {
+            var shades: [7]tokens.Rgba = undefined;
+            for (ramp, 0..) |rgb, i| shades[i] = tokens.Rgba.fromHex(rgb);
+            self.accent_shades = tokens.Accent.fromShades(shades);
+        } else if (system.accentRgb()) |rgb| {
+            self.accent_shades = tokens.Accent.fromBase(tokens.Rgba.fromHex(rgb));
+        } else {
+            self.accent_shades = tokens.Accent.fromBase(tokens.default_accent);
         }
-        self.palette = tokens.palette(self.mode, self.accent);
+        self.accent = self.accent_shades.base;
+        self.palette = tokens.palette(self.mode, self.accent_shades);
     }
 
     pub fn setRequest(self: *Theme, request: Request) void {

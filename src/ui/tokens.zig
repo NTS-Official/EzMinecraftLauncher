@@ -86,8 +86,8 @@ pub const Rgba = struct {
 
 pub const ThemeMode = enum { light, dark };
 
-/// System accent converted into the three WinUI shades plus a readable
-/// foreground colour. `dark1`/`dark2` are used for hover/pressed states.
+/// The seven-step accent luminance ramp Windows shell computes and WinUI 3
+/// exposes as SystemAccentColorLight3..SystemAccentColorDark3.
 pub const Accent = struct {
     base: Rgba,
     light1: Rgba,
@@ -96,10 +96,23 @@ pub const Accent = struct {
     dark1: Rgba,
     dark2: Rgba,
     dark3: Rgba,
-    text_on_accent: Rgba,
 
-    /// WinUI's accent shade ramp: light variants blend toward white, dark
-    /// variants toward black, in fixed steps.
+    /// Build from the shell ramp (`system.accentRamp` order:
+    /// light3, light2, light1, base, dark1, dark2, dark3).
+    pub fn fromShades(ramp: [7]Rgba) Accent {
+        return .{
+            .light3 = ramp[0],
+            .light2 = ramp[1],
+            .light1 = ramp[2],
+            .base = ramp[3],
+            .dark1 = ramp[4],
+            .dark2 = ramp[5],
+            .dark3 = ramp[6],
+        };
+    }
+
+    /// Fallback when the shell ramp is unavailable: blend toward white/black
+    /// in fixed steps, keeping the ramp strictly ordered.
     pub fn fromBase(rgb: Rgba) Accent {
         const white = Rgba{ .r = 255, .g = 255, .b = 255 };
         const black = Rgba{ .r = 0, .g = 0, .b = 0 };
@@ -111,11 +124,6 @@ pub const Accent = struct {
             .dark1 = blend(rgb, black, 0.10),
             .dark2 = blend(rgb, black, 0.20),
             .dark3 = blend(rgb, black, 0.30),
-            // Windows picks black text on light accents and white on dark ones.
-            .text_on_accent = if (rgb.luminance() > 0.55)
-                Rgba{ .r = 0, .g = 0, .b = 0 }
-            else
-                Rgba{ .r = 255, .g = 255, .b = 255 },
         };
     }
 
@@ -176,6 +184,11 @@ pub const Palette = struct {
     control_fill_disabled: Rgba,
     control_stroke: Rgba,
     control_stroke_focus: Rgba,
+    /// `AccentFillColorDefault`: the shell shade WinUI uses as the primary
+    /// button fill — Light2 in dark mode, Dark1 in light mode.
+    accent_fill: Rgba,
+    /// `AccentFillColorDisabled`.
+    accent_fill_disabled: Rgba,
     /// Gradient rim for the accent (primary) button: a bright accent-light rim
     /// at the top easing into a darker accent-dark rim, painted over the pure
     /// accent fill so the button reads as glass, not a flat chip.
@@ -203,15 +216,17 @@ pub const Palette = struct {
     accent: Accent,
 };
 
-pub fn palette(mode: ThemeMode, accent_color: Rgba) Palette {
-    const accent = Accent.fromBase(accent_color);
+pub fn palette(mode: ThemeMode, accent: Accent) Palette {
     return switch (mode) {
         .dark => .{
             .text_primary = Rgba{ .r = 255, .g = 255, .b = 255, .a = 255 },
             .text_secondary = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xC5 },
             .text_tertiary = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x87 },
             .text_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x5D },
-            .text_on_accent = accent.text_on_accent,
+            // TextOnAccentFillColorPrimary is theme-dependent in WinUI: a
+            // dark theme fills accent buttons with a *light* shade, so the
+            // glyph on them is black.
+            .text_on_accent = Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 },
 
             .window_background = Rgba.fromHex(0x202020),
             .card_background = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0D },
@@ -233,6 +248,8 @@ pub fn palette(mode: ThemeMode, accent_color: Rgba) Palette {
             .control_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0B },
             .control_stroke = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x18 },
             .control_stroke_focus = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xFF },
+            .accent_fill = accent.light2,
+            .accent_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x28 },
             .accent_stroke_top = accent.light3,
             .accent_stroke_bottom = accent.dark2,
 
@@ -246,7 +263,9 @@ pub fn palette(mode: ThemeMode, accent_color: Rgba) Palette {
             .success = Rgba.fromHex(0x6CCB5F),
             .caution = Rgba.fromHex(0xFCE100),
             .critical = Rgba.fromHex(0xFF99A4),
-            .attention = Rgba.fromHex(0x60CDFF),
+            // AccentTextFillColorPrimary: links and highlighted text follow
+            // the user's accent instead of a fixed blue.
+            .attention = accent.light3,
 
             .focus_outer = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xFF },
             .focus_inner = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0xFF },
@@ -257,7 +276,7 @@ pub fn palette(mode: ThemeMode, accent_color: Rgba) Palette {
             .text_secondary = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x9E },
             .text_tertiary = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x72 },
             .text_disabled = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x5D },
-            .text_on_accent = accent.text_on_accent,
+            .text_on_accent = Rgba{ .r = 255, .g = 255, .b = 255, .a = 255 },
 
             .window_background = Rgba.fromHex(0xF3F3F3),
             .card_background = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xB3 },
@@ -278,6 +297,8 @@ pub fn palette(mode: ThemeMode, accent_color: Rgba) Palette {
             .control_fill_disabled = Rgba{ .r = 249, .g = 249, .b = 249, .a = 0x4D },
             .control_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x10 },
             .control_stroke_focus = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0xFF },
+            .accent_fill = accent.dark1,
+            .accent_fill_disabled = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x37 },
             .accent_stroke_top = accent.light3,
             .accent_stroke_bottom = accent.dark2,
 
@@ -291,7 +312,7 @@ pub fn palette(mode: ThemeMode, accent_color: Rgba) Palette {
             .success = Rgba.fromHex(0x0F7B0F),
             .caution = Rgba.fromHex(0x9D5D00),
             .critical = Rgba.fromHex(0xC42B1C),
-            .attention = Rgba.fromHex(0x005FB8),
+            .attention = accent.dark2,
 
             .focus_outer = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0xFF },
             .focus_inner = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xFF },
@@ -397,22 +418,43 @@ test "Rgba hex and blend" {
     try testing.expectEqual(c.r, fully_opaque.r);
 }
 
-test "accent ramp darkens and lightens around the base" {
+test "accent ramp orders the seven shades" {
     const accent = Accent.fromBase(Rgba.fromHex(0x0078D4));
     // Compare luminance: a saturated blue already has r == 0, so the red
     // channel alone cannot express "darker".
     try testing.expect(accent.light1.luminance() > accent.base.luminance());
     try testing.expect(accent.dark1.luminance() < accent.base.luminance());
-    // #0078D4 is dark enough to need white text.
-    try testing.expectEqual(@as(u8, 255), accent.text_on_accent.r);
+    try testing.expect(accent.light3.luminance() > accent.light2.luminance());
+    try testing.expect(accent.dark3.luminance() < accent.dark2.luminance());
 
-    const yellow = Accent.fromBase(Rgba.fromHex(0xFFD700));
-    try testing.expectEqual(@as(u8, 0), yellow.text_on_accent.r);
+    // A shell ramp maps index-for-index onto the shade order.
+    var ramp: [7]Rgba = undefined;
+    for (&ramp, 0..) |*shade, i| {
+        shade.* = Rgba.fromHex(@intCast(i * 0x111111 + 0x101010));
+    }
+    const from_shell = Accent.fromShades(ramp);
+    try testing.expectEqual(ramp[3], from_shell.base);
+    try testing.expectEqual(ramp[0], from_shell.light3);
+    try testing.expectEqual(ramp[6], from_shell.dark3);
+}
+
+test "accent fill follows the theme, text on it inverts" {
+    const accent = Accent.fromBase(default_accent);
+    const dark = palette(.dark, accent);
+    const light = palette(.light, accent);
+
+    // Dark theme fills accent controls with the light shade, light theme
+    // with the dark one (AccentFillColorDefault).
+    try testing.expect(dark.accent_fill.luminance() > accent.base.luminance());
+    try testing.expect(light.accent_fill.luminance() < accent.base.luminance());
+    // ...so the glyph on them inverts with the theme (TextOnAccent...).
+    try testing.expectEqual(@as(u8, 0), dark.text_on_accent.r);
+    try testing.expectEqual(@as(u8, 255), light.text_on_accent.r);
 }
 
 test "light and dark palettes disagree where it matters" {
-    const light = palette(.light, default_accent);
-    const dark = palette(.dark, default_accent);
+    const light = palette(.light, Accent.fromBase(default_accent));
+    const dark = palette(.dark, Accent.fromBase(default_accent));
 
     try testing.expect(light.window_background.luminance() > 0.8);
     try testing.expect(dark.window_background.luminance() < 0.2);
@@ -424,7 +466,7 @@ test "light and dark palettes disagree where it matters" {
 
 test "cards are translucent layers, not opaque fills" {
     inline for (.{ ThemeMode.light, ThemeMode.dark }) |mode| {
-        const p = palette(mode, default_accent);
+        const p = palette(mode, Accent.fromBase(default_accent));
         try testing.expect(p.card_background.a < 255);
         try testing.expect(p.card_stroke.a < 255);
         try testing.expect(p.mica_overlay_top.a < 255);
@@ -434,7 +476,7 @@ test "cards are translucent layers, not opaque fills" {
 
 test "glass-edge strokes are translucent and directional" {
     inline for (.{ ThemeMode.light, ThemeMode.dark }) |mode| {
-        const p = palette(mode, default_accent);
+        const p = palette(mode, Accent.fromBase(default_accent));
         // Raised surfaces: the lit top rim is brighter than the bottom rim.
         try testing.expect(p.card_stroke_top.luminance() > p.card_stroke_bottom.luminance());
         // Recesses invert the highlight direction.

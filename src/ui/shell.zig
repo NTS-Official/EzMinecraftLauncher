@@ -384,2619 +384,2618 @@ pub const App = struct {
     /// WinUI caption buttons are 46 DIP wide and span the top bar's height.
     const caption_button_width: f32 = 46;
 
-// ------------------------------------------------------------------- lifecycle
+    // ------------------------------------------------------------------- lifecycle
 
-fn launcherDir(allocator: std.mem.Allocator) ![]u8 {
-    const appdata = mcl.io.getEnvVarOwned(allocator, "APPDATA") catch {
-        return allocator.dupe(u8, ".");
-    };
-    defer allocator.free(appdata);
-    return std.fs.path.join(allocator, &.{ appdata, "EzMinecraftLauncher" });
-}
-
-/// Keeps the swapchain buffers in step with the client area. The render target
-/// holds a reference to the old back buffer, so it has to be released while the
-/// buffer still exists.
-fn syncSurfaceSize(self: *App) void {
-    if (!self.has_composition) return;
-    const size = self.clientSize();
-    const w: u32 = @intFromFloat(@max(size.w, 1));
-    const h: u32 = @intFromFloat(@max(size.h, 1));
-    if (w == self.composition.width and h == self.composition.height) return;
-
-    if (self.has_renderer) self.renderer.beforeResize();
-    self.composition.resize(w, h) catch |err| {
-        self.logger.log(.warn, "app", "调整交换链失败: {s}", .{@errorName(err)});
-        return;
-    };
-    if (self.has_renderer) self.renderer.afterResize();
-}
-
-fn navWidth(self: *const App) f32 {
-    return if (self.nav_expanded) App.nav_width else App.compact_nav_width;
-}
-
-/// Frameless since the custom top bar: the whole window rect is client area,
-/// so the outer size is the design size directly.
-fn resizeToDesignSize(hwnd: c.HWND) void {
-    const dpi = d2d.windowDpi(hwnd);
-    const scale: f32 = @as(f32, @floatFromInt(dpi)) / 96.0;
-
-    var width: c_int = @intFromFloat(App.design_width * scale);
-    var height: c_int = @intFromFloat(App.design_height * scale);
-
-    var window_rect: c.RECT = undefined;
-    var work: c.RECT = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
-    if (c.GetWindowRect(hwnd, &window_rect) != 0) {
-        work.right = window_rect.right;
-        work.bottom = window_rect.bottom;
-    }
-    if (c.SystemParametersInfoW(c.SPI_GETWORKAREA, 0, &work, 0) != 0) {
-        width = @min(width, work.right - work.left);
-        height = @min(height, work.bottom - work.top);
+    fn launcherDir(allocator: std.mem.Allocator) ![]u8 {
+        const appdata = mcl.io.getEnvVarOwned(allocator, "APPDATA") catch {
+            return allocator.dupe(u8, ".");
+        };
+        defer allocator.free(appdata);
+        return std.fs.path.join(allocator, &.{ appdata, "EzMinecraftLauncher" });
     }
 
-    const x = @divTrunc((work.right - work.left) - width, 2) + work.left;
-    const y = @divTrunc((work.bottom - work.top) - height, 2) + work.top;
+    /// Keeps the swapchain buffers in step with the client area. The render target
+    /// holds a reference to the old back buffer, so it has to be released while the
+    /// buffer still exists.
+    fn syncSurfaceSize(self: *App) void {
+        if (!self.has_composition) return;
+        const size = self.clientSize();
+        const w: u32 = @intFromFloat(@max(size.w, 1));
+        const h: u32 = @intFromFloat(@max(size.h, 1));
+        if (w == self.composition.width and h == self.composition.height) return;
 
-    _ = c.SetWindowPos(
-        hwnd,
-        null,
-        x,
-        y,
-        width,
-        height,
-        c.SWP_NOZORDER | c.SWP_NOACTIVATE | c.SWP_FRAMECHANGED,
-    );
-}
-
-fn shutdown(self: *App) void {
-    self.saveConfig();
-    logging.global = null;
-    self.history.deinit(self.allocator);
-    self.logger.deinit();
-    if (self.has_renderer) self.renderer.deinit();
-    if (self.has_composition) {
-        self.composition.deinit();
-        self.has_composition = false;
-    }
-    mcl.instances.Store.freeList(self.allocator, self.instances);
-    if (self.runtimes.len > 0) java_mod.freeRuntimes(self.allocator, self.runtimes);
-    if (self.java_line.len > 0) self.allocator.free(self.java_line);
-    if (self.store) |*store| store.deinit();
-    for (self.version_ids.items) |id| self.allocator.free(id);
-    self.version_ids.deinit(self.allocator);
-    self.hits.deinit(self.allocator);
-    if (self.log_ring) |ring| self.allocator.destroy(ring);
-    self.progress.deinit(self.allocator);
-    self.dirs.deinit();
-    self.config.deinit(self.allocator);
-    self.allocator.free(self.config_path);
-    self.allocator.free(self.launcher_dir);
-    g_app = null;
-    // The App allocation itself is released by `run` after this returns: other
-    // deferred teardown in `run` still needs to read `self`, and freeing it here
-    // turned window close into a use-after-free.
-}
-
-fn setConfigString(self: *App, field: *[]const u8, value: []const u8) void {
-    if (std.mem.eql(u8, field.*, value)) return;
-    const copy = self.allocator.dupe(u8, value) catch return;
-    if (field.*.len > 0) self.allocator.free(field.*);
-    field.* = copy;
-}
-
-fn saveConfig(self: *App) void {
-    self.setConfigString(&self.config.username, self.username.slice());
-    self.config.theme = switch (self.theme.request) {
-        .system => .system,
-        .light => .light,
-        .dark => .dark,
-    };
-    self.setConfigString(&self.config.game_root, self.dirs.root);
-    self.config.memory_mb = self.memory.toInt() orelse self.config.memory_mb;
-    self.config.log_level = @enumFromInt(@min(self.log_level, 3));
-    // Only trust the list once it has been loaded; otherwise this would write
-    // an empty selection over the stored one.
-    if (self.instances_loaded) {
-        if (self.selectedInstance()) |inst| {
-            self.setConfigString(&self.config.selected_instance, inst.id);
-        }
-    }
-    config_mod.save(self.allocator, self.config, self.config_path) catch |err| {
-        self.logger.log(.warn, "config", "保存配置失败: {s}", .{@errorName(err)});
-    };
-}
-
-fn resetMemoryField(self: *App) !void {
-    var buf: [32]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buf, "{d}", .{self.config.memory_mb});
-    self.memory.set(text);
-}
-
-/// Major version the currently typed version id asks for, if the JSON can be
-/// parsed. Used to pick the right runtime instead of "whatever comes first".
-/// `javaVersion.majorVersion` of the version in the version field. Parsing the
-/// version JSON is a ~200 KiB read plus a full parse, and paint paths ask for
-/// this several times per frame, so the answer is cached until the field
-/// changes.
-fn requiredJavaMajor(self: *App) ?u32 {
-    const id = self.version.slice();
-    if (id.len == 0) return null;
-
-    if (self.java_req_loaded and id.len == self.java_req_id_len and
-        std.mem.eql(u8, self.java_req_id[0..id.len], id))
-    {
-        return self.java_req_major;
-    }
-
-    const major = self.readRequiredJavaMajor(id);
-    self.java_req_loaded = true;
-    self.java_req_id_len = @min(id.len, self.java_req_id.len);
-    @memcpy(self.java_req_id[0..self.java_req_id_len], id[0..self.java_req_id_len]);
-    self.java_req_major = major;
-    return major;
-}
-
-fn readRequiredJavaMajor(self: *App, id: []const u8) ?u32 {
-    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-    defer arena_state.deinit();
-
-    const path = self.dirs.versionJson(id) catch return null;
-    defer self.dirs.allocator.free(path);
-
-    const raw = mcl.io_fs.cwd().readFileAlloc(arena_state.allocator(), path, 8 * 1024 * 1024) catch return null;
-    const parsed = mcl.version.parse(arena_state.allocator(), raw) catch return null;
-    return parsed.java_major;
-}
-
-fn memoryLabel(self: *App) []const u8 {
-    const value = self.memory.toInt() orelse self.config.memory_mb;
-    return std.fmt.bufPrint(&self.memory_label_buf, "{d} MB", .{value}) catch "2048 MB";
-}
-
-/// New instances default to a release build when one is installed; snapshots
-/// are still selectable, but they usually lack a client jar and make a poor
-/// first impression.
-fn preferredVersionId(self: *App) []const u8 {
-    for (self.version_ids.items) |id| {
-        if (std.mem.indexOf(u8, id, "snapshot") == null and
-            std.mem.indexOf(u8, id, "pre") == null and
-            std.mem.indexOf(u8, id, "Fabric") == null)
-        {
-            return id;
-        }
-    }
-    return if (self.version_ids.items.len > 0) self.version_ids.items[0] else "";
-}
-
-fn selectedInstance(self: *App) ?*mcl.instances.Instance {
-    if (self.instances.len == 0) return null;
-    return &self.instances[@min(self.selected_instance, self.instances.len - 1)];
-}
-
-/// Opens the selected instance's isolated game directory in Explorer.
-fn openInstanceFolder(self: *App) void {
-    self.ensureInstances();
-    const inst = self.selectedInstance() orelse return;
-    const dir = inst.minecraftDir(self.allocator, self.store.?.root) catch return;
-    defer self.allocator.free(dir);
-    if (system.openPath(dir)) {
-        self.logger.log(.info, "instances", "打开实例目录 {s}", .{dir});
-    } else {
-        self.logger.log(.warn, "instances", "无法打开实例目录 {s}", .{dir});
-    }
-}
-
-/// Opens the selected version directory in Explorer.
-fn openVersionFolder(self: *App) void {
-    if (self.version_ids.items.len == 0) return;
-    const id = self.version_ids.items[@min(self.version_index, self.version_ids.items.len - 1)];
-    const dir = self.dirs.versionDir(id) catch return;
-    defer self.dirs.allocator.free(dir);
-    if (system.openPath(dir)) {
-        self.logger.log(.info, "versions", "打开版本目录 {s}", .{dir});
-    } else {
-        self.logger.log(.warn, "versions", "无法打开版本目录 {s}", .{dir});
-    }
-}
-
-/// Re-reads `instances/` and keeps the selection on the configured instance.
-/// Called at startup and after every create/delete.
-fn reloadInstances(self: *App) void {
-    mcl.instances.Store.freeList(self.allocator, self.instances);
-    self.instances = &.{};
-
-    const store = if (self.store) |*s| s else return;
-
-    self.instances = store.list(self.allocator) catch |err| {
-        self.logger.log(.warn, "instances", "读取实例失败: {s}", .{@errorName(err)});
-        return;
-    };
-
-    // First run: seed one instance for the newest installed version so the
-    // 主页 launch button works out of the box.
-    if (self.instances.len == 0 and self.version_ids.items.len > 0) {
-        const seed_version = self.preferredVersionId();
-        var created = store.create(self.allocator, "默认实例", seed_version) catch |err| {
-            self.logger.log(.warn, "instances", "创建默认实例失败: {s}", .{@errorName(err)});
+        if (self.has_renderer) self.renderer.beforeResize();
+        self.composition.resize(w, h) catch |err| {
+            self.logger.log(.warn, "app", "调整交换链失败: {s}", .{@errorName(err)});
             return;
         };
-        created.deinit(self.allocator);
+        if (self.has_renderer) self.renderer.afterResize();
+    }
+
+    fn navWidth(self: *const App) f32 {
+        return if (self.nav_expanded) App.nav_width else App.compact_nav_width;
+    }
+
+    /// Frameless since the custom top bar: the whole window rect is client area,
+    /// so the outer size is the design size directly.
+    fn resizeToDesignSize(hwnd: c.HWND) void {
+        const dpi = d2d.windowDpi(hwnd);
+        const scale: f32 = @as(f32, @floatFromInt(dpi)) / 96.0;
+
+        var width: c_int = @intFromFloat(App.design_width * scale);
+        var height: c_int = @intFromFloat(App.design_height * scale);
+
+        var window_rect: c.RECT = undefined;
+        var work: c.RECT = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+        if (c.GetWindowRect(hwnd, &window_rect) != 0) {
+            work.right = window_rect.right;
+            work.bottom = window_rect.bottom;
+        }
+        if (c.SystemParametersInfoW(c.SPI_GETWORKAREA, 0, &work, 0) != 0) {
+            width = @min(width, work.right - work.left);
+            height = @min(height, work.bottom - work.top);
+        }
+
+        const x = @divTrunc((work.right - work.left) - width, 2) + work.left;
+        const y = @divTrunc((work.bottom - work.top) - height, 2) + work.top;
+
+        _ = c.SetWindowPos(
+            hwnd,
+            null,
+            x,
+            y,
+            width,
+            height,
+            c.SWP_NOZORDER | c.SWP_NOACTIVATE | c.SWP_FRAMECHANGED,
+        );
+    }
+
+    fn shutdown(self: *App) void {
+        self.saveConfig();
+        logging.global = null;
+        self.history.deinit(self.allocator);
+        self.logger.deinit();
+        if (self.has_renderer) self.renderer.deinit();
+        if (self.has_composition) {
+            self.composition.deinit();
+            self.has_composition = false;
+        }
+        mcl.instances.Store.freeList(self.allocator, self.instances);
+        if (self.runtimes.len > 0) java_mod.freeRuntimes(self.allocator, self.runtimes);
+        if (self.java_line.len > 0) self.allocator.free(self.java_line);
+        if (self.store) |*store| store.deinit();
+        for (self.version_ids.items) |id| self.allocator.free(id);
+        self.version_ids.deinit(self.allocator);
+        self.hits.deinit(self.allocator);
+        if (self.log_ring) |ring| self.allocator.destroy(ring);
+        self.progress.deinit(self.allocator);
+        self.dirs.deinit();
+        self.config.deinit(self.allocator);
+        self.allocator.free(self.config_path);
+        self.allocator.free(self.launcher_dir);
+        g_app = null;
+        // The App allocation itself is released by `run` after this returns: other
+        // deferred teardown in `run` still needs to read `self`, and freeing it here
+        // turned window close into a use-after-free.
+    }
+
+    fn setConfigString(self: *App, field: *[]const u8, value: []const u8) void {
+        if (std.mem.eql(u8, field.*, value)) return;
+        const copy = self.allocator.dupe(u8, value) catch return;
+        if (field.*.len > 0) self.allocator.free(field.*);
+        field.* = copy;
+    }
+
+    fn saveConfig(self: *App) void {
+        self.setConfigString(&self.config.username, self.username.slice());
+        self.config.theme = switch (self.theme.request) {
+            .system => .system,
+            .light => .light,
+            .dark => .dark,
+        };
+        self.setConfigString(&self.config.game_root, self.dirs.root);
+        self.config.memory_mb = self.memory.toInt() orelse self.config.memory_mb;
+        self.config.log_level = @fromBackingInt(@intCast(@min(self.log_level, 3)));
+        // Only trust the list once it has been loaded; otherwise this would write
+        // an empty selection over the stored one.
+        if (self.instances_loaded) {
+            if (self.selectedInstance()) |inst| {
+                self.setConfigString(&self.config.selected_instance, inst.id);
+            }
+        }
+        config_mod.save(self.allocator, self.config, self.config_path) catch |err| {
+            self.logger.log(.warn, "config", "保存配置失败: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn resetMemoryField(self: *App) !void {
+        var buf: [32]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{d}", .{self.config.memory_mb});
+        self.memory.set(text);
+    }
+
+    /// Major version the currently typed version id asks for, if the JSON can be
+    /// parsed. Used to pick the right runtime instead of "whatever comes first".
+    /// `javaVersion.majorVersion` of the version in the version field. Parsing the
+    /// version JSON is a ~200 KiB read plus a full parse, and paint paths ask for
+    /// this several times per frame, so the answer is cached until the field
+    /// changes.
+    fn requiredJavaMajor(self: *App) ?u32 {
+        const id = self.version.slice();
+        if (id.len == 0) return null;
+
+        if (self.java_req_loaded and id.len == self.java_req_id_len and
+            std.mem.eql(u8, self.java_req_id[0..id.len], id))
+        {
+            return self.java_req_major;
+        }
+
+        const major = self.readRequiredJavaMajor(id);
+        self.java_req_loaded = true;
+        self.java_req_id_len = @min(id.len, self.java_req_id.len);
+        @memcpy(self.java_req_id[0..self.java_req_id_len], id[0..self.java_req_id_len]);
+        self.java_req_major = major;
+        return major;
+    }
+
+    fn readRequiredJavaMajor(self: *App, id: []const u8) ?u32 {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+
+        const path = self.dirs.versionJson(id) catch return null;
+        defer self.dirs.allocator.free(path);
+
+        const raw = mcl.io_fs.cwd().readFileAlloc(arena_state.allocator(), path, 8 * 1024 * 1024) catch return null;
+        const parsed = mcl.version.parse(arena_state.allocator(), raw) catch return null;
+        return parsed.java_major;
+    }
+
+    fn memoryLabel(self: *App) []const u8 {
+        const value = self.memory.toInt() orelse self.config.memory_mb;
+        return std.fmt.bufPrint(&self.memory_label_buf, "{d} MB", .{value}) catch "2048 MB";
+    }
+
+    /// New instances default to a release build when one is installed; snapshots
+    /// are still selectable, but they usually lack a client jar and make a poor
+    /// first impression.
+    fn preferredVersionId(self: *App) []const u8 {
+        for (self.version_ids.items) |id| {
+            if (std.mem.indexOf(u8, id, "snapshot") == null and
+                std.mem.indexOf(u8, id, "pre") == null and
+                std.mem.indexOf(u8, id, "Fabric") == null)
+            {
+                return id;
+            }
+        }
+        return if (self.version_ids.items.len > 0) self.version_ids.items[0] else "";
+    }
+
+    fn selectedInstance(self: *App) ?*mcl.instances.Instance {
+        if (self.instances.len == 0) return null;
+        return &self.instances[@min(self.selected_instance, self.instances.len - 1)];
+    }
+
+    /// Opens the selected instance's isolated game directory in Explorer.
+    fn openInstanceFolder(self: *App) void {
+        self.ensureInstances();
+        const inst = self.selectedInstance() orelse return;
+        const dir = inst.minecraftDir(self.allocator, self.store.?.root) catch return;
+        defer self.allocator.free(dir);
+        if (system.openPath(dir)) {
+            self.logger.log(.info, "instances", "打开实例目录 {s}", .{dir});
+        } else {
+            self.logger.log(.warn, "instances", "无法打开实例目录 {s}", .{dir});
+        }
+    }
+
+    /// Opens the selected version directory in Explorer.
+    fn openVersionFolder(self: *App) void {
+        if (self.version_ids.items.len == 0) return;
+        const id = self.version_ids.items[@min(self.version_index, self.version_ids.items.len - 1)];
+        const dir = self.dirs.versionDir(id) catch return;
+        defer self.dirs.allocator.free(dir);
+        if (system.openPath(dir)) {
+            self.logger.log(.info, "versions", "打开版本目录 {s}", .{dir});
+        } else {
+            self.logger.log(.warn, "versions", "无法打开版本目录 {s}", .{dir});
+        }
+    }
+
+    /// Re-reads `instances/` and keeps the selection on the configured instance.
+    /// Called at startup and after every create/delete.
+    fn reloadInstances(self: *App) void {
+        mcl.instances.Store.freeList(self.allocator, self.instances);
+        self.instances = &.{};
+
+        const store = if (self.store) |*s| s else return;
+
         self.instances = store.list(self.allocator) catch |err| {
             self.logger.log(.warn, "instances", "读取实例失败: {s}", .{@errorName(err)});
             return;
         };
-        self.logger.log(.info, "instances", "已创建默认实例（{s}）", .{seed_version});
-    }
 
-    self.selected_instance = 0;
-    if (self.config.selected_instance.len > 0) {
-        for (self.instances, 0..) |inst, index| {
-            if (std.mem.eql(u8, inst.id, self.config.selected_instance)) {
-                self.selected_instance = index;
-                break;
+        // First run: seed one instance for the newest installed version so the
+        // 主页 launch button works out of the box.
+        if (self.instances.len == 0 and self.version_ids.items.len > 0) {
+            const seed_version = self.preferredVersionId();
+            var created = store.create(self.allocator, "默认实例", seed_version) catch |err| {
+                self.logger.log(.warn, "instances", "创建默认实例失败: {s}", .{@errorName(err)});
+                return;
+            };
+            created.deinit(self.allocator);
+            self.instances = store.list(self.allocator) catch |err| {
+                self.logger.log(.warn, "instances", "读取实例失败: {s}", .{@errorName(err)});
+                return;
+            };
+            self.logger.log(.info, "instances", "已创建默认实例（{s}）", .{seed_version});
+        }
+
+        self.selected_instance = 0;
+        if (self.config.selected_instance.len > 0) {
+            for (self.instances, 0..) |inst, index| {
+                if (std.mem.eql(u8, inst.id, self.config.selected_instance)) {
+                    self.selected_instance = index;
+                    break;
+                }
             }
         }
-    }
-    if (self.selectedInstance()) |inst| {
-        self.version.set(inst.version_id);
-        self.instance_name.set(inst.name);
-        self.instance_jvm.set(inst.jvm_args);
-        self.setConfigString(&self.config.selected_instance, inst.id);
-    }
-}
-
-/// Renames the selected instance to whatever its name field now holds.
-fn renameSelectedInstance(self: *App) void {
-    const store = if (self.store) |*s| s else return;
-    const inst = self.selectedInstance() orelse return;
-    const name = std.mem.trim(u8, self.instance_name.slice(), " \t");
-    if (name.len == 0 or std.mem.eql(u8, name, inst.name)) {
-        self.instance_name.set(inst.name);
-        self.invalidate();
-        return;
-    }
-    self.allocator.free(inst.name);
-    inst.name = self.allocator.dupe(u8, name) catch {
-        inst.name = self.allocator.dupe(u8, "实例") catch return;
-        return;
-    };
-    store.save(self.allocator, inst) catch |err| {
-        self.logger.log(.err, "instances", "重命名失败: {s}", .{@errorName(err)});
-        self.setDetail("重命名失败: {s}", .{@errorName(err)});
-        return;
-    };
-    self.logger.log(.info, "instances", "实例 {s} 改名为 {s}", .{ inst.id, inst.name });
-    self.invalidate();
-}
-
-/// 实例级 JVM 参数：空字符串表示沿用全局设置。
-fn saveSelectedJvmArgs(self: *App) void {
-    const store = if (self.store) |*s| s else return;
-    const inst = self.selectedInstance() orelse return;
-    const args = std.mem.trim(u8, self.instance_jvm.slice(), " \t");
-    if (std.mem.eql(u8, args, inst.jvm_args)) return;
-    const replacement = self.allocator.dupe(u8, args) catch return;
-    self.allocator.free(inst.jvm_args);
-    inst.jvm_args = replacement;
-    store.save(self.allocator, inst) catch |err| {
-        self.logger.log(.err, "instances", "保存 JVM 参数失败: {s}", .{@errorName(err)});
-        return;
-    };
-    self.logger.log(.info, "instances", "实例 {s} 的 JVM 参数：{s}", .{ inst.id, if (args.len == 0) "（沿用全局）" else args });
-    self.invalidate();
-}
-
-/// Creates an instance for the version currently typed on 主页.
-fn createInstance(self: *App) void {
-    self.ensureInstances();
-    const store = if (self.store) |*s| s else return;
-    const version_id = self.version.slice();
-    if (version_id.len == 0) {
-        self.setDetail("先输入版本号，例如 26.3", .{});
-        return;
-    }
-    var created = store.create(self.allocator, version_id, version_id) catch |err| {
-        self.logger.log(.err, "instances", "创建实例失败: {s}", .{@errorName(err)});
-        self.setDetail("创建实例失败: {s}", .{@errorName(err)});
-        return;
-    };
-    defer created.deinit(self.allocator);
-    self.logger.log(.info, "instances", "已创建实例 {s}（{s}）", .{ created.id, version_id });
-    self.setConfigString(&self.config.selected_instance, created.id);
-    const id = self.allocator.dupe(u8, created.id) catch "";
-    defer if (id.len > 0) self.allocator.free(id);
-    self.reloadInstances();
-    self.saveConfig();
-    self.invalidate();
-}
-
-// ---- lazily loaded page state -------------------------------------------
-//
-// Only the home page is built up front: every other page pulls its data the
-// first time it is opened, so an idle window holds just the config, the
-// version list and one Java probe.
-
-/// The 日志 page owns a 400-line ring (100 KiB of line buffers). A launcher
-/// that never shows that page should not pay for it, so the ring is created on
-/// first paint and seeded from the log file — opening the page late still shows
-/// the startup lines instead of an empty box.
-fn ensureLogRing(self: *App) void {
-    if (self.log_ring != null) return;
-    const ring = self.allocator.create(LogRing) catch return;
-    ring.* = .{};
-    self.log_ring = ring;
-    self.seedLogRingFromFile(ring);
-}
-
-
-/// Rewrites a log line taken from the file (`YYYY-MM-DD HH:MM:SS.mmm LEVEL …`,
-/// written in UTC) so the clock reads local time. Lines that do not start with
-/// such a timestamp are returned untouched.
-fn localizeSeededLine(line: []const u8, buf: []u8) []const u8 {
-    const stamp_ms = logfmt.parseStamp(line) orelse return line;
-    var clock_buf: [16]u8 = undefined;
-    const clock = localClock(&clock_buf, stamp_ms);
-    return std.fmt.bufPrint(buf, "{s}{s}", .{ clock, line[19..] }) catch line;
-}
-
-fn seedLogRingFromFile(self: *App, ring: *LogRing) void {
-    const path = std.fs.path.join(self.allocator, &.{ self.launcher_dir, "launcher.log" }) catch return;
-    defer self.allocator.free(path);
-
-    const file = mcl.io_fs.cwd().openFile(path, .{}) catch return;
-    defer file.close();
-    const size = file.getEndPos() catch return;
-    const max_tail: u64 = 64 * 1024;
-    const start = if (size > max_tail) size - max_tail else 0;
-    file.seekTo(start) catch return;
-    const data = file.readToEndAlloc(self.allocator, max_tail) catch return;
-    defer self.allocator.free(data);
-
-    var first = start != 0;
-    var iterator = std.mem.splitScalar(u8, data, '\n');
-    while (iterator.next()) |raw| {
-        const line = std.mem.trimEnd(u8, raw, "\r");
-        if (first) {
-            first = false;
-            continue;
-        }
-        if (line.len == 0) continue;
-        var seeded_buf: [LogRing.line_len]u8 = undefined;
-        ring.push(localizeSeededLine(line, &seeded_buf));
-    }
-}
-
-fn logCount(self: *App) usize {
-    const ring = self.log_ring orelse return 0;
-    return ring.count;
-}
-
-fn logLine(self: *App, index: usize) []const u8 {
-    const ring = self.log_ring orelse return "";
-    return ring.get(index);
-}
-
-/// Instance metadata is one JSON file per instance; load it when a page or a
-/// launch actually needs it.
-fn ensureInstances(self: *App) void {
-    if (self.instances_loaded) return;
-    self.instances_loaded = true;
-    self.reloadInstances();
-}
-
-fn saveSelectedInstance(self: *App) void {
-    const store = if (self.store) |*s| s else return;
-    const inst = self.selectedInstance() orelse return;
-    store.save(self.allocator, inst) catch |err| {
-        self.logger.log(.err, "instances", "保存实例 {s} 失败: {s}", .{ inst.id, @errorName(err) });
-    };
-    self.invalidate();
-}
-
-/// 内存: 0 means "inherit the global value"; stepping pins it for this instance.
-fn instanceMemoryStep(self: *App, delta: i32) void {
-    const inst = self.selectedInstance() orelse return;
-    const current: i32 = @intCast(if (inst.memory_mb > 0) inst.memory_mb else self.config.memory_mb);
-    const next: u32 = @intCast(std.math.clamp(current + delta * 512, 512, 65536));
-    inst.memory_mb = next;
-    self.logger.log(.info, "instances", "{s} 内存设为 {d} MB", .{ inst.id, next });
-    self.saveSelectedInstance();
-}
-
-/// Java: empty path follows the global pick; otherwise a pinned runtime.
-fn instanceJavaStep(self: *App, delta: i32) void {
-    const inst = self.selectedInstance() orelse return;
-    if (self.runtimes.len == 0) return;
-
-    var index: i32 = -1;
-    if (inst.java_path.len > 0) {
-        for (self.runtimes, 0..) |runtime, i| {
-            if (std.ascii.eqlIgnoreCase(runtime.path, inst.java_path)) {
-                index = @intCast(i);
-                break;
-            }
+        if (self.selectedInstance()) |inst| {
+            self.version.set(inst.version_id);
+            self.instance_name.set(inst.name);
+            self.instance_jvm.set(inst.jvm_args);
+            self.setConfigString(&self.config.selected_instance, inst.id);
         }
     }
 
-    const count: i32 = @intCast(self.runtimes.len);
-    var next = index + delta;
-    if (next < -1) next = count - 1;
-    if (next > count - 1) next = -1;
-
-    if (inst.java_path.len > 0) self.allocator.free(inst.java_path);
-    if (next == -1) {
-        inst.java_path = "";
-        self.logger.log(.info, "instances", "{s} 的 Java 跟随全局", .{inst.id});
-    } else {
-        const runtime = self.runtimes[@intCast(next)];
-        inst.java_path = self.allocator.dupe(u8, runtime.path) catch "";
-        self.logger.log(.info, "instances", "{s} 的 Java 固定为 {d}: {s}", .{ inst.id, runtime.major, runtime.path });
-    }
-    self.saveSelectedInstance();
-}
-
-fn instanceToggleCheck(self: *App) void {
-    const inst = self.selectedInstance() orelse return;
-    inst.check_assets = !inst.check_assets;
-    self.logger.log(.info, "instances", "{s} 资源校验: {s}", .{ inst.id, if (inst.check_assets) "开" else "关" });
-    self.saveSelectedInstance();
-}
-
-fn deleteSelectedInstance(self: *App) void {
-    self.ensureInstances();
-    const store = if (self.store) |*s| s else return;
-    const inst = self.selectedInstance() orelse return;
-    const id_copy = self.allocator.dupe(u8, inst.id) catch return;
-    defer self.allocator.free(id_copy);
-    store.remove(self.allocator, id_copy) catch |err| {
-        self.logger.log(.err, "instances", "删除实例失败: {s}", .{@errorName(err)});
-        self.setDetail("删除实例失败: {s}", .{@errorName(err)});
-        return;
-    };
-    self.logger.log(.info, "instances", "已删除实例 {s}", .{id_copy});
-    self.setConfigString(&self.config.selected_instance, "");
-    self.reloadInstances();
-    self.saveConfig();
-    self.invalidate();
-}
-
-/// Clones the selected instance, game directory included, and selects the copy.
-///
-/// This is the cheap way to try a mod configuration: the original keeps running
-/// untouched, the copy carries the same saves and the same JVM overrides.
-fn duplicateSelectedInstance(self: *App) void {
-    self.ensureInstances();
-    const store = if (self.store) |*s| s else return;
-    const inst = self.selectedInstance() orelse return;
-
-    const name = std.fmt.allocPrint(self.allocator, "{s} 副本", .{inst.name}) catch return;
-    defer self.allocator.free(name);
-
-    var copy = store.duplicate(self.allocator, inst.id, name) catch |err| {
-        self.logger.log(.err, "instances", "复制实例失败: {s}", .{@errorName(err)});
-        self.setDetail("复制实例失败: {s}", .{@errorName(err)});
-        return;
-    };
-    defer copy.deinit(self.allocator);
-
-    const new_id = self.allocator.dupe(u8, copy.id) catch return;
-    defer self.allocator.free(new_id);
-
-    self.logger.log(.info, "instances", "已复制实例 {s} → {s}", .{ inst.id, new_id });
-    self.setConfigString(&self.config.selected_instance, new_id);
-    self.reloadInstances();
-    self.saveConfig();
-    self.invalidate();
-}
-
-/// Re-scans every Java runtime installed on this machine.
-fn reloadRuntimes(self: *App) void {
-    if (self.runtimes.len > 0) {
-        java_mod.freeRuntimes(self.allocator, self.runtimes);
-        self.runtimes = &.{};
-    }
-    self.runtimes = java_mod.scan(self.allocator) catch &.{};
-    self.logger.log(.info, "java", "检测到 {d} 个 Java 运行时", .{self.runtimes.len});
-
-    self.runtime_index = 0;
-    if (self.config.java_path.len > 0) {
-        for (self.runtimes, 0..) |runtime, index| {
-            if (std.ascii.eqlIgnoreCase(runtime.path, self.config.java_path)) {
-                self.runtime_index = index;
-                break;
-            }
+    /// Renames the selected instance to whatever its name field now holds.
+    fn renameSelectedInstance(self: *App) void {
+        const store = if (self.store) |*s| s else return;
+        const inst = self.selectedInstance() orelse return;
+        const name = std.mem.trim(u8, self.instance_name.slice(), " \t");
+        if (name.len == 0 or std.mem.eql(u8, name, inst.name)) {
+            self.instance_name.set(inst.name);
+            self.invalidate();
+            return;
         }
-    }
-}
-
-/// Remembers the user's pick and refreshes the summary line.
-fn selectRuntime(self: *App, index: usize) void {
-    if (index >= self.runtimes.len) return;
-    const runtime = self.runtimes[index];
-    self.runtime_index = index;
-    self.setConfigString(&self.config.java_path, runtime.path);
-    self.saveConfig();
-    self.applyRuntime(runtime);
-}
-
-fn cycleRuntime(self: *App, delta: i32) void {
-    if (self.runtimes.len == 0) {
-        self.logger.log(.warn, "java", "没有可切换的 Java 运行时", .{});
-        self.invalidate();
-        return;
-    }
-    const count: i32 = @intCast(self.runtimes.len);
-    const next = @mod(@as(i32, @intCast(self.runtime_index)) + delta, count);
-    self.selectRuntime(@intCast(next));
-    self.invalidate();
-}
-
-fn applyRuntime(self: *App, runtime: java_mod.Runtime) void {
-    if (self.java_line.len > 0) self.allocator.free(self.java_line);
-    self.java_major = runtime.major;
-
-    // Version first: the path is what gets elided, so the important part must
-    // survive truncation.
-    const required = self.requiredJavaMajor() orelse 0;
-    self.java_line = if (required > 0 and runtime.major < required)
-        std.fmt.allocPrint(self.allocator, "Java {d}（低于 {s} 需要的 {d}）· {s}", .{
-            runtime.major, self.version.slice(), required, runtime.path,
-        }) catch ""
-    else
-        std.fmt.allocPrint(self.allocator, "Java {d} · {s}", .{ runtime.major, runtime.path }) catch "";
-    self.logger.log(.info, "java", "使用 Java {d}: {s}", .{ runtime.major, runtime.path });
-}
-
-/// Startup path: one probe of the best candidate. Enumerating every runtime
-/// spawns a `java -version` per JDK on the machine, which is only worth doing
-/// when the user actually looks at the settings page.
-fn detectJava(self: *App) !void {
-    if (self.java_line.len > 0) self.allocator.free(self.java_line);
-    var java = java_mod.find(self.allocator, self.requiredJavaMajor()) catch |err| {
-        self.java_line = try std.fmt.allocPrint(self.allocator, "未找到可用的 Java（{s}）", .{@errorName(err)});
-        self.java_major = 0;
-        return;
-    };
-    defer java.deinit(self.allocator);
-    self.applyRuntime(.{ .path = java.path, .major = java.major });
-}
-
-/// The settings page needs the whole list, so it is built on first entry.
-fn ensureRuntimes(self: *App) void {
-    if (self.runtimes_loaded) return;
-    self.runtimes_loaded = true;
-    self.reloadRuntimes();
-    if (self.runtimes.len > 0) self.applyRuntime(self.runtimes[self.runtime_index]);
-}
-
-fn refreshJava(self: *App) !void {
-    self.runtimes_loaded = true;
-    self.reloadRuntimes();
-    if (self.runtimes.len > 0) {
-        self.applyRuntime(self.runtimes[self.runtime_index]);
-        return;
-    }
-
-    // Nothing enumerable on disk: fall back to PATH / JAVA_HOME / MCL_JAVA.
-    if (self.java_line.len > 0) self.allocator.free(self.java_line);
-    var java = java_mod.find(self.allocator, self.requiredJavaMajor()) catch |err| {
-        self.java_line = try std.fmt.allocPrint(self.allocator, "未找到可用的 Java（{s}）", .{@errorName(err)});
-        self.java_major = 0;
-        return;
-    };
-    defer java.deinit(self.allocator);
-    self.applyRuntime(.{ .path = java.path, .major = java.major });
-}
-
-// ----------------------------------------------------------------------- java download
-
-/// The runtime component this version asks for, straight out of its JSON
-/// (`javaVersion.component`). Returned string is owned by the caller.
-fn versionComponent(self: *App) ?[]u8 {
-    const id = self.version.slice();
-    if (id.len == 0) return null;
-    const json_path = self.dirs.versionJson(id) catch return null;
-    defer self.dirs.allocator.free(json_path);
-    const json = mcl.io_fs.cwd().readFileAlloc(self.allocator, json_path, 8 * 1024 * 1024) catch return null;
-    defer self.allocator.free(json);
-    const component = mcl.runtime.componentOf(json) orelse return null;
-    return self.allocator.dupe(u8, component) catch null;
-}
-
-fn javaDownloadBusy(self: *App) bool {
-    self.java_download.mutex.lock();
-    defer self.java_download.mutex.unlock();
-    return self.java_download.active;
-}
-
-/// Whether the current pick can actually run the selected version. Drives the
-/// "下载 Java" affordance: it only appears when nothing on disk is new enough.
-fn javaSatisfied(self: *App) bool {
-    const required = self.requiredJavaMajor() orelse return true;
-    if (self.java_major >= required) return true;
-    if (self.runtimes.len == 0) return false;
-    const index = @min(self.runtime_index, self.runtimes.len - 1);
-    return self.runtimes[index].major >= required;
-}
-
-/// Text for the Java card's second line: either the pick or the download progress.
-fn javaCaption(self: *App, buf: []u8) []const u8 {
-    self.java_download.mutex.lock();
-    defer self.java_download.mutex.unlock();
-    if (self.java_download.active) {
-        const percent: u32 = if (self.java_download.total_bytes == 0) 0 else @intCast(
-            @min(self.java_download.done_bytes * 100 / self.java_download.total_bytes, 100),
-        );
-        return std.fmt.bufPrint(buf, "正在下载 {s}：{d}% · {d}/{d} 个文件", .{
-            self.java_download.component,
-            percent,
-            self.java_download.done_files,
-            self.java_download.total_files,
-        }) catch self.java_download.text();
-    }
-    return self.java_line;
-}
-
-fn startJavaDownload(self: *App) void {
-    if (self.javaDownloadBusy()) return;
-    const component = self.versionComponent() orelse {
-        self.logger.log(.warn, "java", "无法从 {s} 的 JSON 读取 javaVersion.component", .{self.version.slice()});
-        return;
-    };
-
-    {
-        self.java_download.mutex.lock();
-        defer self.java_download.mutex.unlock();
-        self.java_download = .{
-            .active = true,
-            .component = component,
+        self.allocator.free(inst.name);
+        inst.name = self.allocator.dupe(u8, name) catch {
+            inst.name = self.allocator.dupe(u8, "实例") catch return;
+            return;
         };
-    }
-    self.logger.log(.info, "java", "开始下载运行时 {s}", .{component});
-
-    const thread = std.Thread.spawn(.{}, javaWorkerMain, .{JavaWorkerArgs{
-        .app = self,
-        .component = component,
-    }}) catch |err| {
-        self.allocator.free(component);
-        self.java_download.mutex.lock();
-        self.java_download.active = false;
-        self.java_download.mutex.unlock();
-        self.logger.log(.err, "java", "无法启动下载线程: {s}", .{@errorName(err)});
-        return;
-    };
-    thread.detach();
-    self.java_worker = thread;
-    self.invalidate();
-}
-
-fn pollJavaDownload(self: *App) void {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var path_len: usize = 0;
-    var ok = false;
-    {
-        self.java_download.mutex.lock();
-        defer self.java_download.mutex.unlock();
-        if (!self.java_download.finished or self.java_download.consumed) return;
-        self.java_download.consumed = true;
-        ok = self.java_download.ok;
-        path_len = self.java_download.java_path_len;
-        @memcpy(path_buf[0..path_len], self.java_download.java_path[0..path_len]);
-    }
-
-    if (!ok) {
-        self.logger.log(.err, "java", "Java 运行时下载失败", .{});
+        store.save(self.allocator, inst) catch |err| {
+            self.logger.log(.err, "instances", "重命名失败: {s}", .{@errorName(err)});
+            self.setDetail("重命名失败: {s}", .{@errorName(err)});
+            return;
+        };
+        self.logger.log(.info, "instances", "实例 {s} 改名为 {s}", .{ inst.id, inst.name });
         self.invalidate();
-        return;
     }
 
-    self.logger.log(.info, "java", "Java 运行时已安装: {s}", .{path_buf[0..path_len]});
-    self.setConfigString(&self.config.java_path, path_buf[0..path_len]);
-    self.reloadRuntimes();
-    self.applyRuntime(self.runtimes[self.runtime_index]);
-    self.saveConfig();
-    self.invalidate();
-}
+    /// 实例级 JVM 参数：空字符串表示沿用全局设置。
+    fn saveSelectedJvmArgs(self: *App) void {
+        const store = if (self.store) |*s| s else return;
+        const inst = self.selectedInstance() orelse return;
+        const args = std.mem.trim(u8, self.instance_jvm.slice(), " \t");
+        if (std.mem.eql(u8, args, inst.jvm_args)) return;
+        const replacement = self.allocator.dupe(u8, args) catch return;
+        self.allocator.free(inst.jvm_args);
+        inst.jvm_args = replacement;
+        store.save(self.allocator, inst) catch |err| {
+            self.logger.log(.err, "instances", "保存 JVM 参数失败: {s}", .{@errorName(err)});
+            return;
+        };
+        self.logger.log(.info, "instances", "实例 {s} 的 JVM 参数：{s}", .{ inst.id, if (args.len == 0) "（沿用全局）" else args });
+        self.invalidate();
+    }
 
-const JavaWorkerArgs = struct {
-    app: *App,
-    component: []u8,
-};
+    /// Creates an instance for the version currently typed on 主页.
+    fn createInstance(self: *App) void {
+        self.ensureInstances();
+        const store = if (self.store) |*s| s else return;
+        const version_id = self.version.slice();
+        if (version_id.len == 0) {
+            self.setDetail("先输入版本号，例如 26.3", .{});
+            return;
+        }
+        var created = store.create(self.allocator, version_id, version_id) catch |err| {
+            self.logger.log(.err, "instances", "创建实例失败: {s}", .{@errorName(err)});
+            self.setDetail("创建实例失败: {s}", .{@errorName(err)});
+            return;
+        };
+        defer created.deinit(self.allocator);
+        self.logger.log(.info, "instances", "已创建实例 {s}（{s}）", .{ created.id, version_id });
+        self.setConfigString(&self.config.selected_instance, created.id);
+        const id = self.allocator.dupe(u8, created.id) catch "";
+        defer if (id.len > 0) self.allocator.free(id);
+        self.reloadInstances();
+        self.saveConfig();
+        self.invalidate();
+    }
 
-fn javaWorkerMain(args: JavaWorkerArgs) void {
-    const self = args.app;
-    const allocator = self.allocator;
-    defer allocator.free(args.component);
+    // ---- lazily loaded page state -------------------------------------------
+    //
+    // Only the home page is built up front: every other page pulls its data the
+    // first time it is opened, so an idle window holds just the config, the
+    // version list and one Java probe.
 
-    var plan = mcl.runtime.fetchPlan(allocator, args.component, .{}) catch |err| {
+    /// The 日志 page owns a 400-line ring (100 KiB of line buffers). A launcher
+    /// that never shows that page should not pay for it, so the ring is created on
+    /// first paint and seeded from the log file — opening the page late still shows
+    /// the startup lines instead of an empty box.
+    fn ensureLogRing(self: *App) void {
+        if (self.log_ring != null) return;
+        const ring = self.allocator.create(LogRing) catch return;
+        ring.* = .{};
+        self.log_ring = ring;
+        self.seedLogRingFromFile(ring);
+    }
+
+    /// Rewrites a log line taken from the file (`YYYY-MM-DD HH:MM:SS.mmm LEVEL …`,
+    /// written in UTC) so the clock reads local time. Lines that do not start with
+    /// such a timestamp are returned untouched.
+    fn localizeSeededLine(line: []const u8, buf: []u8) []const u8 {
+        const stamp_ms = logfmt.parseStamp(line) orelse return line;
+        var clock_buf: [16]u8 = undefined;
+        const clock = localClock(&clock_buf, stamp_ms);
+        return std.fmt.bufPrint(buf, "{s}{s}", .{ clock, line[19..] }) catch line;
+    }
+
+    fn seedLogRingFromFile(self: *App, ring: *LogRing) void {
+        const path = std.fs.path.join(self.allocator, &.{ self.launcher_dir, "launcher.log" }) catch return;
+        defer self.allocator.free(path);
+
+        const file = mcl.io_fs.cwd().openFile(path, .{}) catch return;
+        defer file.close();
+        const size = file.getEndPos() catch return;
+        const max_tail: u64 = 64 * 1024;
+        const start = if (size > max_tail) size - max_tail else 0;
+        file.seekTo(start) catch return;
+        const data = file.readToEndAlloc(self.allocator, max_tail) catch return;
+        defer self.allocator.free(data);
+
+        var first = start != 0;
+        var iterator = std.mem.splitScalar(u8, data, '\n');
+        while (iterator.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (first) {
+                first = false;
+                continue;
+            }
+            if (line.len == 0) continue;
+            var seeded_buf: [LogRing.line_len]u8 = undefined;
+            ring.push(localizeSeededLine(line, &seeded_buf));
+        }
+    }
+
+    fn logCount(self: *App) usize {
+        const ring = self.log_ring orelse return 0;
+        return ring.count;
+    }
+
+    fn logLine(self: *App, index: usize) []const u8 {
+        const ring = self.log_ring orelse return "";
+        return ring.get(index);
+    }
+
+    /// Instance metadata is one JSON file per instance; load it when a page or a
+    /// launch actually needs it.
+    fn ensureInstances(self: *App) void {
+        if (self.instances_loaded) return;
+        self.instances_loaded = true;
+        self.reloadInstances();
+    }
+
+    fn saveSelectedInstance(self: *App) void {
+        const store = if (self.store) |*s| s else return;
+        const inst = self.selectedInstance() orelse return;
+        store.save(self.allocator, inst) catch |err| {
+            self.logger.log(.err, "instances", "保存实例 {s} 失败: {s}", .{ inst.id, @errorName(err) });
+        };
+        self.invalidate();
+    }
+
+    /// 内存: 0 means "inherit the global value"; stepping pins it for this instance.
+    fn instanceMemoryStep(self: *App, delta: i32) void {
+        const inst = self.selectedInstance() orelse return;
+        const current: i32 = @intCast(if (inst.memory_mb > 0) inst.memory_mb else self.config.memory_mb);
+        const next: u32 = @intCast(std.math.clamp(current + delta * 512, 512, 65536));
+        inst.memory_mb = next;
+        self.logger.log(.info, "instances", "{s} 内存设为 {d} MB", .{ inst.id, next });
+        self.saveSelectedInstance();
+    }
+
+    /// Java: empty path follows the global pick; otherwise a pinned runtime.
+    fn instanceJavaStep(self: *App, delta: i32) void {
+        const inst = self.selectedInstance() orelse return;
+        if (self.runtimes.len == 0) return;
+
+        var index: i32 = -1;
+        if (inst.java_path.len > 0) {
+            for (self.runtimes, 0..) |runtime, i| {
+                if (std.ascii.eqlIgnoreCase(runtime.path, inst.java_path)) {
+                    index = @intCast(i);
+                    break;
+                }
+            }
+        }
+
+        const count: i32 = @intCast(self.runtimes.len);
+        var next = index + delta;
+        if (next < -1) next = count - 1;
+        if (next > count - 1) next = -1;
+
+        if (inst.java_path.len > 0) self.allocator.free(inst.java_path);
+        if (next == -1) {
+            inst.java_path = "";
+            self.logger.log(.info, "instances", "{s} 的 Java 跟随全局", .{inst.id});
+        } else {
+            const runtime = self.runtimes[@intCast(next)];
+            inst.java_path = self.allocator.dupe(u8, runtime.path) catch "";
+            self.logger.log(.info, "instances", "{s} 的 Java 固定为 {d}: {s}", .{ inst.id, runtime.major, runtime.path });
+        }
+        self.saveSelectedInstance();
+    }
+
+    fn instanceToggleCheck(self: *App) void {
+        const inst = self.selectedInstance() orelse return;
+        inst.check_assets = !inst.check_assets;
+        self.logger.log(.info, "instances", "{s} 资源校验: {s}", .{ inst.id, if (inst.check_assets) "开" else "关" });
+        self.saveSelectedInstance();
+    }
+
+    fn deleteSelectedInstance(self: *App) void {
+        self.ensureInstances();
+        const store = if (self.store) |*s| s else return;
+        const inst = self.selectedInstance() orelse return;
+        const id_copy = self.allocator.dupe(u8, inst.id) catch return;
+        defer self.allocator.free(id_copy);
+        store.remove(self.allocator, id_copy) catch |err| {
+            self.logger.log(.err, "instances", "删除实例失败: {s}", .{@errorName(err)});
+            self.setDetail("删除实例失败: {s}", .{@errorName(err)});
+            return;
+        };
+        self.logger.log(.info, "instances", "已删除实例 {s}", .{id_copy});
+        self.setConfigString(&self.config.selected_instance, "");
+        self.reloadInstances();
+        self.saveConfig();
+        self.invalidate();
+    }
+
+    /// Clones the selected instance, game directory included, and selects the copy.
+    ///
+    /// This is the cheap way to try a mod configuration: the original keeps running
+    /// untouched, the copy carries the same saves and the same JVM overrides.
+    fn duplicateSelectedInstance(self: *App) void {
+        self.ensureInstances();
+        const store = if (self.store) |*s| s else return;
+        const inst = self.selectedInstance() orelse return;
+
+        const name = std.fmt.allocPrint(self.allocator, "{s} 副本", .{inst.name}) catch return;
+        defer self.allocator.free(name);
+
+        var copy = store.duplicate(self.allocator, inst.id, name) catch |err| {
+            self.logger.log(.err, "instances", "复制实例失败: {s}", .{@errorName(err)});
+            self.setDetail("复制实例失败: {s}", .{@errorName(err)});
+            return;
+        };
+        defer copy.deinit(self.allocator);
+
+        const new_id = self.allocator.dupe(u8, copy.id) catch return;
+        defer self.allocator.free(new_id);
+
+        self.logger.log(.info, "instances", "已复制实例 {s} → {s}", .{ inst.id, new_id });
+        self.setConfigString(&self.config.selected_instance, new_id);
+        self.reloadInstances();
+        self.saveConfig();
+        self.invalidate();
+    }
+
+    /// Re-scans every Java runtime installed on this machine.
+    fn reloadRuntimes(self: *App) void {
+        if (self.runtimes.len > 0) {
+            java_mod.freeRuntimes(self.allocator, self.runtimes);
+            self.runtimes = &.{};
+        }
+        self.runtimes = java_mod.scan(self.allocator) catch &.{};
+        self.logger.log(.info, "java", "检测到 {d} 个 Java 运行时", .{self.runtimes.len});
+
+        self.runtime_index = 0;
+        if (self.config.java_path.len > 0) {
+            for (self.runtimes, 0..) |runtime, index| {
+                if (std.ascii.eqlIgnoreCase(runtime.path, self.config.java_path)) {
+                    self.runtime_index = index;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Remembers the user's pick and refreshes the summary line.
+    fn selectRuntime(self: *App, index: usize) void {
+        if (index >= self.runtimes.len) return;
+        const runtime = self.runtimes[index];
+        self.runtime_index = index;
+        self.setConfigString(&self.config.java_path, runtime.path);
+        self.saveConfig();
+        self.applyRuntime(runtime);
+    }
+
+    fn cycleRuntime(self: *App, delta: i32) void {
+        if (self.runtimes.len == 0) {
+            self.logger.log(.warn, "java", "没有可切换的 Java 运行时", .{});
+            self.invalidate();
+            return;
+        }
+        const count: i32 = @intCast(self.runtimes.len);
+        const next = @mod(@as(i32, @intCast(self.runtime_index)) + delta, count);
+        self.selectRuntime(@intCast(next));
+        self.invalidate();
+    }
+
+    fn applyRuntime(self: *App, runtime: java_mod.Runtime) void {
+        if (self.java_line.len > 0) self.allocator.free(self.java_line);
+        self.java_major = runtime.major;
+
+        // Version first: the path is what gets elided, so the important part must
+        // survive truncation.
+        const required = self.requiredJavaMajor() orelse 0;
+        self.java_line = if (required > 0 and runtime.major < required)
+            std.fmt.allocPrint(self.allocator, "Java {d}（低于 {s} 需要的 {d}）· {s}", .{
+                runtime.major, self.version.slice(), required, runtime.path,
+            }) catch ""
+        else
+            std.fmt.allocPrint(self.allocator, "Java {d} · {s}", .{ runtime.major, runtime.path }) catch "";
+        self.logger.log(.info, "java", "使用 Java {d}: {s}", .{ runtime.major, runtime.path });
+    }
+
+    /// Startup path: one probe of the best candidate. Enumerating every runtime
+    /// spawns a `java -version` per JDK on the machine, which is only worth doing
+    /// when the user actually looks at the settings page.
+    fn detectJava(self: *App) !void {
+        if (self.java_line.len > 0) self.allocator.free(self.java_line);
+        var java = java_mod.find(self.allocator, self.requiredJavaMajor()) catch |err| {
+            self.java_line = try std.fmt.allocPrint(self.allocator, "未找到可用的 Java（{s}）", .{@errorName(err)});
+            self.java_major = 0;
+            return;
+        };
+        defer java.deinit(self.allocator);
+        self.applyRuntime(.{ .path = java.path, .major = java.major });
+    }
+
+    /// The settings page needs the whole list, so it is built on first entry.
+    fn ensureRuntimes(self: *App) void {
+        if (self.runtimes_loaded) return;
+        self.runtimes_loaded = true;
+        self.reloadRuntimes();
+        if (self.runtimes.len > 0) self.applyRuntime(self.runtimes[self.runtime_index]);
+    }
+
+    fn refreshJava(self: *App) !void {
+        self.runtimes_loaded = true;
+        self.reloadRuntimes();
+        if (self.runtimes.len > 0) {
+            self.applyRuntime(self.runtimes[self.runtime_index]);
+            return;
+        }
+
+        // Nothing enumerable on disk: fall back to PATH / JAVA_HOME / MCL_JAVA.
+        if (self.java_line.len > 0) self.allocator.free(self.java_line);
+        var java = java_mod.find(self.allocator, self.requiredJavaMajor()) catch |err| {
+            self.java_line = try std.fmt.allocPrint(self.allocator, "未找到可用的 Java（{s}）", .{@errorName(err)});
+            self.java_major = 0;
+            return;
+        };
+        defer java.deinit(self.allocator);
+        self.applyRuntime(.{ .path = java.path, .major = java.major });
+    }
+
+    // ----------------------------------------------------------------------- java download
+
+    /// The runtime component this version asks for, straight out of its JSON
+    /// (`javaVersion.component`). Returned string is owned by the caller.
+    fn versionComponent(self: *App) ?[]u8 {
+        const id = self.version.slice();
+        if (id.len == 0) return null;
+        const json_path = self.dirs.versionJson(id) catch return null;
+        defer self.dirs.allocator.free(json_path);
+        const json = mcl.io_fs.cwd().readFileAlloc(self.allocator, json_path, 8 * 1024 * 1024) catch return null;
+        defer self.allocator.free(json);
+        const component = mcl.runtime.componentOf(json) orelse return null;
+        return self.allocator.dupe(u8, component) catch null;
+    }
+
+    fn javaDownloadBusy(self: *App) bool {
+        self.java_download.mutex.lock();
+        defer self.java_download.mutex.unlock();
+        return self.java_download.active;
+    }
+
+    /// Whether the current pick can actually run the selected version. Drives the
+    /// "下载 Java" affordance: it only appears when nothing on disk is new enough.
+    fn javaSatisfied(self: *App) bool {
+        const required = self.requiredJavaMajor() orelse return true;
+        if (self.java_major >= required) return true;
+        if (self.runtimes.len == 0) return false;
+        const index = @min(self.runtime_index, self.runtimes.len - 1);
+        return self.runtimes[index].major >= required;
+    }
+
+    /// Text for the Java card's second line: either the pick or the download progress.
+    fn javaCaption(self: *App, buf: []u8) []const u8 {
+        self.java_download.mutex.lock();
+        defer self.java_download.mutex.unlock();
+        if (self.java_download.active) {
+            const percent: u32 = if (self.java_download.total_bytes == 0) 0 else @intCast(
+                @min(self.java_download.done_bytes * 100 / self.java_download.total_bytes, 100),
+            );
+            return std.fmt.bufPrint(buf, "正在下载 {s}：{d}% · {d}/{d} 个文件", .{
+                self.java_download.component,
+                percent,
+                self.java_download.done_files,
+                self.java_download.total_files,
+            }) catch self.java_download.text();
+        }
+        return self.java_line;
+    }
+
+    fn startJavaDownload(self: *App) void {
+        if (self.javaDownloadBusy()) return;
+        const component = self.versionComponent() orelse {
+            self.logger.log(.warn, "java", "无法从 {s} 的 JSON 读取 javaVersion.component", .{self.version.slice()});
+            return;
+        };
+
+        {
+            self.java_download.mutex.lock();
+            defer self.java_download.mutex.unlock();
+            self.java_download = .{
+                .active = true,
+                .component = component,
+            };
+        }
+        self.logger.log(.info, "java", "开始下载运行时 {s}", .{component});
+
+        const thread = std.Thread.spawn(.{}, javaWorkerMain, .{JavaWorkerArgs{
+            .app = self,
+            .component = component,
+        }}) catch |err| {
+            self.allocator.free(component);
+            self.java_download.mutex.lock();
+            self.java_download.active = false;
+            self.java_download.mutex.unlock();
+            self.logger.log(.err, "java", "无法启动下载线程: {s}", .{@errorName(err)});
+            return;
+        };
+        thread.detach();
+        self.java_worker = thread;
+        self.invalidate();
+    }
+
+    fn pollJavaDownload(self: *App) void {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var path_len: usize = 0;
+        var ok = false;
+        {
+            self.java_download.mutex.lock();
+            defer self.java_download.mutex.unlock();
+            if (!self.java_download.finished or self.java_download.consumed) return;
+            self.java_download.consumed = true;
+            ok = self.java_download.ok;
+            path_len = self.java_download.java_path_len;
+            @memcpy(path_buf[0..path_len], self.java_download.java_path[0..path_len]);
+        }
+
+        if (!ok) {
+            self.logger.log(.err, "java", "Java 运行时下载失败", .{});
+            self.invalidate();
+            return;
+        }
+
+        self.logger.log(.info, "java", "Java 运行时已安装: {s}", .{path_buf[0..path_len]});
+        self.setConfigString(&self.config.java_path, path_buf[0..path_len]);
+        self.reloadRuntimes();
+        self.applyRuntime(self.runtimes[self.runtime_index]);
+        self.saveConfig();
+        self.invalidate();
+    }
+
+    const JavaWorkerArgs = struct {
+        app: *App,
+        component: []u8,
+    };
+
+    fn javaWorkerMain(args: JavaWorkerArgs) void {
+        const self = args.app;
+        const allocator = self.allocator;
+        defer allocator.free(args.component);
+
+        var plan = mcl.runtime.fetchPlan(allocator, args.component, .{}) catch |err| {
+            self.java_download.mutex.lock();
+            defer self.java_download.mutex.unlock();
+            self.java_download.active = false;
+            self.java_download.finished = true;
+            self.java_download.ok = false;
+            self.java_download.setMessage("获取清单失败: {s}", .{@errorName(err)});
+            return;
+        };
+        defer plan.deinit();
+
+        {
+            self.java_download.mutex.lock();
+            self.java_download.total_files = plan.files.len;
+            self.java_download.total_bytes = plan.totalBytes();
+            self.java_download.mutex.unlock();
+        }
+
+        const result = mcl.runtime.install(allocator, self.launcher_dir, &plan, .{
+            .progress = onJavaInstallProgress,
+            .ctx = &self.java_download,
+        }) catch |err| {
+            self.java_download.mutex.lock();
+            defer self.java_download.mutex.unlock();
+            self.java_download.active = false;
+            self.java_download.finished = true;
+            self.java_download.ok = false;
+            self.java_download.setMessage("下载失败: {s}", .{@errorName(err)});
+            return;
+        };
+        defer result.deinit(allocator);
+
         self.java_download.mutex.lock();
         defer self.java_download.mutex.unlock();
         self.java_download.active = false;
         self.java_download.finished = true;
-        self.java_download.ok = false;
-        self.java_download.setMessage("获取清单失败: {s}", .{@errorName(err)});
-        return;
-    };
-    defer plan.deinit();
-
-    {
-        self.java_download.mutex.lock();
-        self.java_download.total_files = plan.files.len;
-        self.java_download.total_bytes = plan.totalBytes();
-        self.java_download.mutex.unlock();
+        self.java_download.ok = true;
+        const path = result.java_path;
+        self.java_download.java_path_len = @min(path.len, self.java_download.java_path.len);
+        @memcpy(self.java_download.java_path[0..self.java_download.java_path_len], path[0..self.java_download.java_path_len]);
+        self.java_download.setMessage("安装完成", .{});
     }
 
-    const result = mcl.runtime.install(allocator, self.launcher_dir, &plan, .{
-        .progress = onJavaInstallProgress,
-        .ctx = &self.java_download,
-    }) catch |err| {
-        self.java_download.mutex.lock();
-        defer self.java_download.mutex.unlock();
-        self.java_download.active = false;
-        self.java_download.finished = true;
-        self.java_download.ok = false;
-        self.java_download.setMessage("下载失败: {s}", .{@errorName(err)});
-        return;
-    };
-    defer result.deinit(allocator);
-
-    self.java_download.mutex.lock();
-    defer self.java_download.mutex.unlock();
-    self.java_download.active = false;
-    self.java_download.finished = true;
-    self.java_download.ok = true;
-    const path = result.java_path;
-    self.java_download.java_path_len = @min(path.len, self.java_download.java_path.len);
-    @memcpy(self.java_download.java_path[0..self.java_download.java_path_len], path[0..self.java_download.java_path_len]);
-    self.java_download.setMessage("安装完成", .{});
-}
-
-fn onJavaInstallProgress(ctx: *anyopaque, done_files: usize, total_files: usize, done_bytes: u64, total_bytes: u64) void {
-    const state: *JavaDownload = @ptrCast(@alignCast(ctx));
-    state.mutex.lock();
-    defer state.mutex.unlock();
-    state.done_files = done_files;
-    state.total_files = total_files;
-    state.done_bytes = done_bytes;
-    state.total_bytes = total_bytes;
-}
-
-// ----------------------------------------------------------------------- frame
-
-fn tick(self: *App) void {
-    self.pollWorker();
-    self.pollJavaDownload();
-
-    const now = nowMs();
-    if (now - self.caret_at_ms > 530) {
-        self.caret_at_ms = now;
-        self.caret_on = !self.caret_on;
-        if (self.focus != .none) self.invalidate();
+    fn onJavaInstallProgress(ctx: *anyopaque, done_files: usize, total_files: usize, done_bytes: u64, total_bytes: u64) void {
+        const state: *JavaDownload = @ptrCast(@alignCast(ctx));
+        state.mutex.lock();
+        defer state.mutex.unlock();
+        state.done_files = done_files;
+        state.total_files = total_files;
+        state.done_bytes = done_bytes;
+        state.total_bytes = total_bytes;
     }
 
-    if (self.log_autoscroll) self.log_scroll = 0;
+    // ----------------------------------------------------------------------- frame
 
-    if (self.dirty) {
-        self.dirty = false;
-        _ = c.InvalidateRect(self.hwnd, null, 0);
+    fn tick(self: *App) void {
+        self.pollWorker();
+        self.pollJavaDownload();
+
+        const now = nowMs();
+        if (now - self.caret_at_ms > 530) {
+            self.caret_at_ms = now;
+            self.caret_on = !self.caret_on;
+            if (self.focus != .none) self.invalidate();
+        }
+
+        if (self.log_autoscroll) self.log_scroll = 0;
+
+        if (self.dirty) {
+            self.dirty = false;
+            _ = c.InvalidateRect(self.hwnd, null, 0);
+        }
     }
-}
 
-fn invalidate(self: *App) void {
-    self.dirty = true;
-}
+    fn invalidate(self: *App) void {
+        self.dirty = true;
+    }
 
     const Size = struct { w: f32, h: f32 };
 
-fn clientSize(self: *App) Size {
-    var rect: c.RECT = undefined;
-    _ = c.GetClientRect(self.hwnd, &rect);
-    return .{
-        .w = @floatFromInt(@max(rect.right - rect.left, 1)),
-        .h = @floatFromInt(@max(rect.bottom - rect.top, 1)),
-    };
-}
-
-fn pushHit(self: *App, rect: Rect, hit: Hit) void {
-    self.hits.append(self.allocator, .{ .rect = rect, .hit = hit }) catch {};
-}
-
-fn hitTest(self: *App, x: f32, y: f32) ?Hit {
-    var index = self.hits.items.len;
-    while (index > 0) {
-        index -= 1;
-        const entry = self.hits.items[index];
-        if (entry.rect.contains(x, y)) return entry.hit;
-    }
-    return null;
-}
-
-fn sameHit(a: ?Hit, b: ?Hit) bool {
-    const left = a orelse return b == null;
-    const right = b orelse return false;
-    return std.meta.eql(left, right);
-}
-
-// ---------------------------------------------------------------------- paint
-
-fn paint(self: *App) void {
-    // Nothing to draw into while minimized: the target is released and WM_PAINT
-    // would only recreate it.
-    if (self.minimized) return;
-    const size = self.clientSize();
-    self.scale = @as(f32, @floatFromInt(d2d.windowDpi(self.hwnd))) / 96.0;
-    if (self.scale <= 0) self.scale = 1;
-    const u = self.scale;
-
-    self.layout_width = size.w;
-    self.layout_height = size.h;
-    self.hits.clearRetainingCapacity();
-
-    const r = &self.renderer;
-
-    // With a composition swapchain the back buffer starts transparent, which is
-    // what lets DWM's Mica show through. On top of it sits only a very
-    // low-opacity scrim — white in light mode, black in dark mode — to nudge
-    // contrast while the wallpaper keeps reading through. Without Mica we fall
-    // back to the old opaque gradient.
-    const overlay = self.theme.micaOverlay();
-    r.begin(if (self.mica) Color{ .r = 0, .g = 0, .b = 0, .a = 0 } else self.theme.backdropTop());
-    if (self.mica) {
-        r.fillVerticalGradient(
-            .{ .x = 0, .y = 0, .w = size.w, .h = size.h },
-            overlay.top,
-            overlay.bottom,
-        );
-    } else {
-        r.fillVerticalGradient(
-            .{ .x = 0, .y = 0, .w = size.w, .h = size.h },
-            self.theme.backdropTop(),
-            self.theme.backdropBottom(),
-        );
-    }
-
-    self.paintTopBar(u, size.w);
-    self.paintNav(u, size.h);
-    self.paintContent(u, size);
-    if (r.end()) {
-        // Composition has no implicit present: D2D only fills the back buffer.
-        if (self.has_composition) self.composition.present();
-    } else {
-        // D2D lost the device: drop the target so the next paint rebuilds it.
-        r.beforeResize();
-        r.afterResize();
-    }
-}
-
-/// The custom caption: hamburger, app identity (drag region), a centred
-/// The custom caption: hamburger, app identity (drag region), and the three
-/// caption buttons. The window's title lives only here — the system caption
-fn paintTopBar(self: *App, u: f32, width: f32) void {
-    const r = &self.renderer;
-    const p = &self.theme.palette;
-    const h = App.titlebar_height * u;
-
-    // Hairline top border: the removed system frame leaves nothing here, so
-    // the active window gets its own crisp edge (brighter than when inactive).
-    r.fillRect(.{ .x = 0, .y = 0, .w = width, .h = 1 }, theme_mod.color(if (self.active) p.divider else p.divider).withAlpha(if (self.active) 1.0 else 0.4));
-
-    // Hamburger toggles the nav pane between labels and icon-only.
-    // The back button only exists while the page history has an entry to pop,
-    // like WinUI Gallery: at launch it takes no space at all.
-    // Both buttons keep an equal 4u margin on every side of the top bar.
-    const show_back = self.history.items.len > 0;
-    const back = Rect{ .x = 4 * u, .y = (h - 40 * u) / 2, .w = 40 * u, .h = 40 * u };
-    if (show_back) {
-        const back_hover = sameHit(self.hot, .back);
-        const back_pressed = sameHit(self.pressed, .back);
-        if (back_pressed) {
-            r.fillRound(back, 6 * u, theme_mod.color(p.subtle_pressed));
-        } else if (back_hover) {
-            r.fillRound(back, 6 * u, theme_mod.color(p.subtle_hover));
-        }
-        widgets.glyph(r, back, "\u{e72b}", 14 * u, theme_mod.color(p.text_primary));
-        self.pushHit(back, .back);
-    }
-
-    const burger = Rect{ .x = if (show_back) back.right() + 4 * u else 4 * u, .y = (h - 40 * u) / 2, .w = 40 * u, .h = 40 * u };
-    const burger_state = widgets.NavState{
-        .hovered = sameHit(self.hot, .hamburger),
-        .pressed = sameHit(self.pressed, .hamburger),
-    };
-    widgets.buttonIcon(r, &self.theme, burger, "\u{e700}", burger_state, u);
-    self.pushHit(burger, .hamburger);
-
-    // App identity: tile + product name, entirely a drag region (no hit).
-    const tile = Rect{ .x = burger.right() + 8 * u, .y = (h - 24 * u) / 2, .w = 24 * u, .h = 24 * u };
-    r.fillRound(tile, 5 * u, theme_mod.color(p.accent.base));
-    widgets.label(r, &self.theme, tile, "Ez", tokens.typography.caption, theme_mod.color(p.accent.text_on_accent), u, .center);
-    const title = "EzMinecraftLauncher";
-    const title_w = r.measure(title, tokens.typography.body_strong.size * u, true, .ui);
-    const title_rect = Rect{ .x = tile.right() + 10 * u, .y = 0, .w = title_w + 2, .h = h };
-    widgets.label(
-        r,
-        &self.theme,
-        title_rect,
-        title,
-        tokens.typography.body_strong,
-        theme_mod.color(if (self.active) p.text_primary else p.text_tertiary),
-        u,
-        .left,
-    );
-
-    // Caption buttons: minimize, maximize/restore, close.
-    const button_w = App.caption_button_width * u;
-    const states = [3]widgets.CaptionState{
-        .{ .hovered = sameHit(self.hot, .cap_min), .pressed = sameHit(self.pressed, .cap_min) },
-        .{ .hovered = sameHit(self.hot, .cap_max), .pressed = sameHit(self.pressed, .cap_max) },
-        .{ .hovered = sameHit(self.hot, .cap_close), .pressed = sameHit(self.pressed, .cap_close) },
-    };
-    const cap_rects = [3]Rect{
-        .{ .x = width - button_w * 3, .y = 0, .w = button_w, .h = h },
-        .{ .x = width - button_w * 2, .y = 0, .w = button_w, .h = h },
-        .{ .x = width - button_w, .y = 0, .w = button_w, .h = h },
-    };
-    widgets.captionButton(r, &self.theme, cap_rects[0], "\u{e921}", states[0], false, u);
-    widgets.captionButton(r, &self.theme, cap_rects[1], if (self.maximized) "\u{e923}" else "\u{e922}", states[1], false, u);
-    widgets.captionButton(r, &self.theme, cap_rects[2], "\u{e8bb}", states[2], true, u);
-    self.pushHit(cap_rects[0], .cap_min);
-    self.pushHit(cap_rects[1], .cap_max);
-    self.pushHit(cap_rects[2], .cap_close);
-}
-
-fn paintNav(self: *App, u: f32, height: f32) void {
-    const r = &self.renderer;
-    const p = &self.theme.palette;
-    const nav_w = self.navWidth() * u;
-    const top = App.titlebar_height * u;
-
-    // The rail sits on a slightly raised surface, like WinUI's NavigationView.
-    r.fillRect(.{ .x = 0, .y = top, .w = nav_w, .h = height - top }, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.12 else 0.03));
-    r.fillRect(.{ .x = nav_w - u, .y = top, .w = u, .h = height - top }, theme_mod.color(p.divider));
-
-    // Navigation items: labels when expanded, icon-only when collapsed.
-    var y = top + 8 * u;
-    for (nav_pages) |page| {
-        const rect = Rect{ .x = 8 * u, .y = y, .w = nav_w - 16 * u, .h = tokens.sizes.nav_item_height * u };
-        const selected = self.page == page;
-        const state = widgets.NavState{
-            .selected = selected,
-            .hovered = sameHit(self.hot, .{ .nav = page }),
-            .pressed = sameHit(self.pressed, .{ .nav = page }),
+    fn clientSize(self: *App) Size {
+        var rect: c.RECT = undefined;
+        _ = c.GetClientRect(self.hwnd, &rect);
+        return .{
+            .w = @floatFromInt(@max(rect.right - rect.left, 1)),
+            .h = @floatFromInt(@max(rect.bottom - rect.top, 1)),
         };
-        widgets.navItem(r, &self.theme, rect, page.icon(), if (self.nav_expanded) page.title() else "", state, u);
-        self.pushHit(rect, .{ .nav = page });
-        y += tokens.sizes.nav_item_height * u + 2 * u;
     }
 
-    // Settings is pinned to the pane footer, like WinUI NavigationView.
-    const footer_rect = Rect{
-        .x = 8 * u,
-        .y = height - tokens.sizes.nav_item_height * u - 8 * u,
-        .w = nav_w - 16 * u,
-        .h = tokens.sizes.nav_item_height * u,
-    };
-    const footer_state = widgets.NavState{
-        .selected = self.page == footer_page,
-        .hovered = sameHit(self.hot, .{ .nav = footer_page }),
-        .pressed = sameHit(self.pressed, .{ .nav = footer_page }),
-    };
-    widgets.navItem(r, &self.theme, footer_rect, footer_page.icon(), if (self.nav_expanded) footer_page.title() else "", footer_state, u);
-    self.pushHit(footer_rect, .{ .nav = footer_page });
-
-    if (self.nav_expanded) {
-        // Footer: installed version count, above the settings row.
-        var footer_buf: [64]u8 = undefined;
-        const footer = std.fmt.bufPrint(&footer_buf, "已安装 {d} 个 26.x 版本", .{self.version_ids.items.len}) catch "";
-        widgets.label(
-            r,
-            &self.theme,
-            .{ .x = 16 * u, .y = footer_rect.y - 28 * u, .w = nav_w - 24 * u, .h = 20 * u },
-            footer,
-            tokens.typography.caption,
-            theme_mod.color(p.text_tertiary),
-            u,
-            .left,
-        );
-    }
-}
-
-fn paintContent(self: *App, u: f32, size: Size) void {
-    const r = &self.renderer;
-    const p = &self.theme.palette;
-
-    const left = self.navWidth() * u;
-    const padding = 24 * u;
-    const top = App.titlebar_height * u;
-    const content = Rect{
-        .x = left + padding,
-        .y = top + padding,
-        .w = size.w - left - padding * 2,
-        .h = size.h - top - padding * 2,
-    };
-
-    // Header
-    const title_h = 44 * u;
-    widgets.label(
-        r,
-        &self.theme,
-        .{ .x = content.x, .y = content.y + 4 * u, .w = content.w * 0.5, .h = title_h },
-        self.page.title(),
-        tokens.typography.title,
-        theme_mod.color(p.text_primary),
-        u,
-        .left,
-    );
-    widgets.label(
-        r,
-        &self.theme,
-        .{ .x = content.x + content.w * 0.5, .y = content.y + 4 * u, .w = content.w * 0.5, .h = title_h },
-        self.page.subtitle(),
-        tokens.typography.body,
-        theme_mod.color(p.text_tertiary),
-        u,
-        .right,
-    );
-
-    const body = Rect{
-        .x = content.x,
-        .y = content.y + title_h + 12 * u,
-        .w = content.w,
-        .h = content.h - title_h - 12 * u,
-    };
-
-    switch (self.page) {
-        .home => self.paintHome(u, body),
-        .versions => self.paintVersions(u, body),
-        .instances => self.paintInstances(u, body),
-        .settings => self.paintSettings(u, body),
-        .logs => self.paintLogs(u, body),
-    }
-}
-
-fn cardTitle(self: *App, r: *d2d.Renderer, rect: Rect, text: []const u8, u: f32) void {
-    widgets.label(
-        r,
-        &self.theme,
-        rect,
-        text,
-        tokens.typography.body_strong,
-        theme_mod.color(self.theme.palette.text_primary),
-        u,
-        .left,
-    );
-}
-
-/// Single-line text that gets an ellipsis instead of hard clipping — long java
-/// paths and directories are the common case here.
-fn labelElided(
-    self: *App,
-    r: *d2d.Renderer,
-    rect: Rect,
-    text: []const u8,
-    style: tokens.TypeStyle,
-    color_value: Color,
-    u: f32,
-) void {
-    var buf: [512]u8 = undefined;
-    const clipped = widgets.elide(r, text, rect.w, style.size * u, .ui, &buf);
-    widgets.label(r, &self.theme, rect, clipped, style, color_value, u, .left);
-}
-
-/// Same as `labelElided`, but keeps the end of the text, which is what makes a
-/// path recognisable.
-fn labelPathElided(
-    self: *App,
-    r: *d2d.Renderer,
-    rect: Rect,
-    text: []const u8,
-    style: tokens.TypeStyle,
-    color_value: Color,
-    u: f32,
-) void {
-    var buf: [512]u8 = undefined;
-    const clipped = widgets.elideLeft(r, text, rect.w, style.size * u, .ui, &buf);
-    widgets.label(r, &self.theme, rect, clipped, style, color_value, u, .left);
-}
-
-fn formLabel(self: *App, r: *d2d.Renderer, rect: Rect, text: []const u8, u: f32) void {
-    widgets.label(
-        r,
-        &self.theme,
-        rect,
-        text,
-        tokens.typography.body,
-        theme_mod.color(self.theme.palette.text_secondary),
-        u,
-        .left,
-    );
-}
-
-// ------------------------------------------------------------------ home page
-
-fn paintHome(self: *App, u: f32, body: Rect) void {
-    const r = &self.renderer;
-    const p = &self.theme.palette;
-    const gap = 12 * u;
-    const card_w = body.w;
-
-    // ---- launch card
-    const launch_card = Rect{ .x = body.x, .y = body.y, .w = card_w, .h = 232 * u };
-    widgets.card(r, &self.theme, launch_card, u, false);
-    const inner = launch_card.inset(20 * u);
-
-    self.cardTitle(r, .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 22 * u }, "启动游戏", u);
-
-    const label_w = 76 * u;
-    const field_h = tokens.sizes.control_height * u;
-    var y = inner.y + 32 * u;
-
-    self.formLabel(r, .{ .x = inner.x, .y = y, .w = label_w, .h = field_h }, "用户名", u);
-    const user_rect = Rect{ .x = inner.x + label_w, .y = y, .w = inner.w - label_w, .h = field_h };
-    widgets.textBox(r, &self.theme, user_rect, self.username.slice(), "离线用户名", if (self.focus == .username and self.caret_on) self.username.caret else null, .{
-        .focused = self.focus == .username,
-        .hovered = sameHit(self.hot, .username),
-    }, u);
-    self.pushHit(user_rect, .username);
-    y += field_h + gap;
-
-    self.formLabel(r, .{ .x = inner.x, .y = y, .w = label_w, .h = field_h }, "游戏版本", u);
-    const version_rect = Rect{ .x = inner.x + label_w, .y = y, .w = inner.w - label_w, .h = field_h };
-    widgets.textBox(r, &self.theme, version_rect, self.version.slice(), "例如 26.3", if (self.focus == .version and self.caret_on) self.version.caret else null, .{
-        .focused = self.focus == .version,
-        .hovered = sameHit(self.hot, .version),
-    }, u);
-    self.pushHit(version_rect, .version);
-    y += field_h + gap;
-
-    const busy = self.running and !self.progress.finished;
-    const game_running = self.game_pid != 0;
-    const launch_rect = Rect{ .x = inner.x, .y = y, .w = 120 * u, .h = field_h };
-    widgets.button(r, &self.theme, launch_rect, "启动游戏", .accent, .{
-        .hovered = sameHit(self.hot, .launch),
-        .pressed = sameHit(self.pressed, .launch),
-        .disabled = busy or game_running or self.username.slice().len == 0 or self.version.slice().len == 0,
-    }, u);
-    self.pushHit(launch_rect, .launch);
-
-    const cancel_rect = Rect{ .x = launch_rect.right() + 8 * u, .y = y, .w = 96 * u, .h = field_h };
-    widgets.button(r, &self.theme, cancel_rect, if (game_running) "结束游戏" else "取消", .standard, .{
-        .hovered = sameHit(self.hot, .cancel),
-        .pressed = sameHit(self.pressed, .cancel),
-        .disabled = !(busy or game_running),
-    }, u);
-    self.pushHit(cancel_rect, .cancel);
-
-    const status = self.statusText();
-    widgets.label(
-        r,
-        &self.theme,
-        .{ .x = cancel_rect.right() + 12 * u, .y = y, .w = inner.right() - cancel_rect.right() - 12 * u, .h = field_h },
-        status,
-        tokens.typography.body,
-        theme_mod.color(self.statusColor()),
-        u,
-        .left,
-    );
-
-    y += field_h + 12 * u;
-    const track = Rect{ .x = inner.x, .y = y, .w = inner.w, .h = tokens.sizes.progress_bar_height * u };
-    widgets.progressBar(r, &self.theme, track, self.progressFraction(), u);
-    if (self.detail_len > 0) {
-        widgets.label(
-            r,
-            &self.theme,
-            .{ .x = inner.x, .y = y + 8 * u, .w = inner.w, .h = 18 * u },
-            self.detail_buf[0..self.detail_len],
-            tokens.typography.caption,
-            theme_mod.color(p.text_tertiary),
-            u,
-            .left,
-        );
+    fn pushHit(self: *App, rect: Rect, hit: Hit) void {
+        self.hits.append(self.allocator, .{ .rect = rect, .hit = hit }) catch {};
     }
 
-    // ---- environment card
-    const env_card = Rect{ .x = body.x, .y = launch_card.bottom() + gap, .w = card_w, .h = 132 * u };
-    widgets.card(r, &self.theme, env_card, u, false);
-    const env = env_card.inset(20 * u);
-    self.cardTitle(r, .{ .x = env.x, .y = env.y, .w = env.w, .h = 22 * u }, "运行环境", u);
-
-    const rows = [_]struct { key: []const u8, value: []const u8 }{
-        .{ .key = "Java 版本", .value = self.java_line },
-        .{ .key = "内存", .value = self.memoryLabel() },
-        .{ .key = "游戏目录", .value = self.dirs.root },
-    };
-    var row_y = env.y + 28 * u;
-    for (rows) |row| {
-        self.formLabel(r, .{ .x = env.x, .y = row_y, .w = 76 * u, .h = 22 * u }, row.key, u);
-        self.labelPathElided(
-            r,
-            .{ .x = env.x + 76 * u, .y = row_y, .w = env.w - 76 * u, .h = 22 * u },
-            row.value,
-            tokens.typography.caption,
-            theme_mod.color(p.text_secondary),
-            u,
-        );
-        row_y += 24 * u;
-    }
-}
-
-// ------------------------------------------------------------- instances page
-
-fn paintVersions(self: *App, u: f32, body: Rect) void {
-    const r = &self.renderer;
-    const p = &self.theme.palette;
-    const gap = 12 * u;
-    const list_w = @min(320 * u, body.w * 0.42);
-    const count = self.version_ids.items.len;
-
-    const list_card = Rect{ .x = body.x, .y = body.y, .w = list_w, .h = body.h };
-    widgets.card(r, &self.theme, list_card, u, false);
-    const list_inner = list_card.inset(12 * u);
-    self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w, .h = 22 * u }, "已安装版本", u);
-
-    const rows_area = Rect{
-        .x = list_inner.x,
-        .y = list_inner.y + 32 * u,
-        .w = list_inner.w,
-        .h = list_inner.h - 32 * u,
-    };
-    const row_h = 44 * u;
-    const visible = @max(@as(usize, @intFromFloat(@floor(rows_area.h / row_h))), 1);
-
-    if (count == 0) {
-        widgets.label(
-            r,
-            &self.theme,
-            rows_area,
-            "在游戏目录下没有找到 26.x 版本",
-            tokens.typography.body,
-            theme_mod.color(p.text_tertiary),
-            u,
-            .left,
-        );
-    } else {
-        if (self.version_index >= count) self.version_index = count - 1;
-        var index: usize = 0;
-        while (index < count and index < visible) : (index += 1) {
-            const id = self.version_ids.items[index];
-            const rect = Rect{
-                .x = rows_area.x,
-                .y = rows_area.y + @as(f32, @floatFromInt(index)) * row_h,
-                .w = rows_area.w,
-                .h = row_h - 4 * u,
-            };
-            widgets.listRow(r, &self.theme, rect, .{
-                .selected = index == self.version_index,
-                .hovered = sameHit(self.hot, .{ .version_row = index }),
-            }, u);
-            widgets.label(
-                r,
-                &self.theme,
-                .{ .x = rect.x + 12 * u, .y = rect.y + 12 * u, .w = rect.w - 24 * u, .h = 20 * u },
-                id,
-                tokens.typography.body_strong,
-                theme_mod.color(if (index == self.version_index) p.text_primary else p.text_secondary),
-                u,
-                .left,
-            );
-            self.pushHit(rect, .{ .version_row = index });
+    fn hitTest(self: *App, x: f32, y: f32) ?Hit {
+        var index = self.hits.items.len;
+        while (index > 0) {
+            index -= 1;
+            const entry = self.hits.items[index];
+            if (entry.rect.contains(x, y)) return entry.hit;
         }
-        widgets.scrollbar(r, &self.theme, rows_area, 0, visible, count, u);
+        return null;
     }
 
-    // ---- detail
-    const detail = Rect{
-        .x = list_card.right() + gap,
-        .y = body.y,
-        .w = body.w - list_w - gap,
-        .h = body.h,
-    };
-    widgets.card(r, &self.theme, detail, u, false);
-    const inner = detail.inset(20 * u);
-
-    if (count == 0) {
-        widgets.label(
-            r,
-            &self.theme,
-            .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 32 * u },
-            "（没有版本）",
-            tokens.typography.subtitle,
-            theme_mod.color(p.text_primary),
-            u,
-            .left,
-        );
-        return;
+    fn sameHit(a: ?Hit, b: ?Hit) bool {
+        const left = a orelse return b == null;
+        const right = b orelse return false;
+        return std.meta.eql(left, right);
     }
 
-    const id = self.version_ids.items[self.version_index];
-    widgets.label(
-        r,
-        &self.theme,
-        .{ .x = inner.x, .y = inner.y - 4 * u, .w = inner.w, .h = 32 * u },
-        id,
-        tokens.typography.subtitle,
-        theme_mod.color(p.text_primary),
-        u,
-        .left,
-    );
+    // ---------------------------------------------------------------------- paint
 
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var jar_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const json_path = std.fmt.bufPrint(&path_buf, "{s}\\{s}\\{s}.json", .{ self.dirs.versions, id, id }) catch "";
-    const jar_path = std.fmt.bufPrint(&jar_buf, "{s}\\{s}\\{s}.jar", .{ self.dirs.versions, id, id }) catch "";
+    fn paint(self: *App) void {
+        // Nothing to draw into while minimized: the target is released and WM_PAINT
+        // would only recreate it.
+        if (self.minimized) return;
+        const size = self.clientSize();
+        self.scale = @as(f32, @floatFromInt(d2d.windowDpi(self.hwnd))) / 96.0;
+        if (self.scale <= 0) self.scale = 1;
+        const u = self.scale;
 
-    var size_buf: [64]u8 = undefined;
-    const jar_size: []const u8 = if (mcl.io_fs.cwd().statFile(jar_path)) |stat| blk: {
-        break :blk std.fmt.bufPrint(&size_buf, "{d:.1} MiB", .{@as(f64, @floatFromInt(stat.size)) / (1024.0 * 1024.0)}) catch "—";
-    } else |_| "未下载";
+        self.layout_width = size.w;
+        self.layout_height = size.h;
+        self.hits.clearRetainingCapacity();
 
-    const rows = [_]struct { label: []const u8, value: []const u8 }{
-        .{ .label = "目录", .value = json_path },
-        .{ .label = "客户端 jar", .value = jar_size },
-        .{ .label = "Java", .value = self.java_line },
-    };
-    var y = inner.y + 40 * u;
-    for (rows) |row| {
-        widgets.label(
-            r,
-            &self.theme,
-            .{ .x = inner.x, .y = y, .w = 82 * u, .h = 20 * u },
-            row.label,
-            tokens.typography.caption,
-            theme_mod.color(p.text_tertiary),
-            u,
-            .left,
-        );
-        self.labelPathElided(
-            r,
-            .{ .x = inner.x + 88 * u, .y = y, .w = inner.w - 88 * u, .h = 20 * u },
-            row.value,
-            tokens.typography.caption,
-            theme_mod.color(p.text_secondary),
-            u,
-        );
-        y += 28 * u;
-    }
+        const r = &self.renderer;
 
-    const busy = self.running and !self.progress.finished;
-    const button_y = inner.bottom() - 36 * u;
-    const version_actions = [_]struct {
-        label: []const u8,
-        hit: Hit,
-        style: widgets.ButtonStyle,
-        disabled: bool,
-    }{
-        .{ .label = "启动游戏", .hit = .version_launch, .style = .accent, .disabled = busy },
-        .{ .label = "校验并修复", .hit = .version_verify, .style = .standard, .disabled = busy },
-        .{ .label = "新建实例", .hit = .version_new_instance, .style = .standard, .disabled = false },
-        .{ .label = "打开目录", .hit = .version_folder, .style = .standard, .disabled = false },
-    };
-    const version_gap = 8 * u;
-    const action_w = (inner.w - version_gap * @as(f32, @floatFromInt(version_actions.len - 1))) / @as(f32, @floatFromInt(version_actions.len));
-    var action_x = inner.x;
-    for (version_actions) |action| {
-        const rect = Rect{ .x = action_x, .y = button_y, .w = action_w, .h = 36 * u };
-        widgets.button(r, &self.theme, rect, action.label, action.style, .{
-            .hovered = sameHit(self.hot, action.hit),
-            .disabled = action.disabled,
-        }, u);
-        self.pushHit(rect, action.hit);
-        action_x = rect.right() + version_gap;
-    }
-}
-
-fn paintInstances(self: *App, u: f32, body: Rect) void {
-    const r = &self.renderer;
-    const p = &self.theme.palette;
-    const gap = 12 * u;
-    const list_w = @min(320 * u, body.w * 0.42);
-    const busy = self.running and !self.progress.finished;
-
-    const list_card = Rect{ .x = body.x, .y = body.y, .w = list_w, .h = body.h };
-    widgets.card(r, &self.theme, list_card, u, false);
-    const list_inner = list_card.inset(12 * u);
-
-    const new_w = 64 * u;
-    const new_rect = Rect{ .x = list_inner.right() - new_w, .y = list_inner.y + 1 * u, .w = new_w, .h = 26 * u };
-    self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w - new_w - 8 * u, .h = 22 * u }, "实例", u);
-    widgets.button(r, &self.theme, new_rect, "新建", .standard, .{
-        .hovered = sameHit(self.hot, .instance_new),
-        .disabled = busy or self.version.slice().len == 0,
-    }, u);
-    self.pushHit(new_rect, .instance_new);
-
-    const rows_area = Rect{
-        .x = list_inner.x,
-        .y = list_inner.y + 32 * u,
-        .w = list_inner.w,
-        .h = list_inner.h - 32 * u,
-    };
-    const row_h = 48 * u;
-    const visible = @max(@as(usize, @intFromFloat(@floor(rows_area.h / row_h))), 1);
-
-    if (self.instances.len == 0) {
-        widgets.label(
-            r,
-            &self.theme,
-            rows_area,
-            "还没有实例：在主页填好版本后点“新建”",
-            tokens.typography.body,
-            theme_mod.color(p.text_tertiary),
-            u,
-            .left,
-        );
-    } else {
-        var index: usize = 0;
-        while (index < self.instances.len and index < visible) : (index += 1) {
-            const inst = &self.instances[index];
-            const rect = Rect{ .x = rows_area.x, .y = rows_area.y + @as(f32, @floatFromInt(index)) * row_h, .w = rows_area.w, .h = row_h - 4 * u };
-            widgets.listRow(r, &self.theme, rect, .{
-                .selected = index == self.selected_instance,
-                .hovered = sameHit(self.hot, .{ .instance = index }),
-            }, u);
-
-            widgets.label(
-                r,
-                &self.theme,
-                .{ .x = rect.x + 12 * u, .y = rect.y + 7 * u, .w = rect.w - 24 * u, .h = 18 * u },
-                inst.name,
-                tokens.typography.body_strong,
-                theme_mod.color(if (index == self.selected_instance) p.text_primary else p.text_secondary),
-                u,
-                .left,
+        // With a composition swapchain the back buffer starts transparent, which is
+        // what lets DWM's Mica show through. On top of it sits only a very
+        // low-opacity scrim — white in light mode, black in dark mode — to nudge
+        // contrast while the wallpaper keeps reading through. Without Mica we fall
+        // back to the old opaque gradient.
+        const overlay = self.theme.micaOverlay();
+        r.begin(if (self.mica) Color{ .r = 0, .g = 0, .b = 0, .a = 0 } else self.theme.backdropTop());
+        if (self.mica) {
+            r.fillVerticalGradient(
+                .{ .x = 0, .y = 0, .w = size.w, .h = size.h },
+                overlay.top,
+                overlay.bottom,
             );
+        } else {
+            r.fillVerticalGradient(
+                .{ .x = 0, .y = 0, .w = size.w, .h = size.h },
+                self.theme.backdropTop(),
+                self.theme.backdropBottom(),
+            );
+        }
 
-            var subtitle_buf: [192]u8 = undefined;
-            const subtitle = std.fmt.bufPrint(&subtitle_buf, "{s} · {s}", .{
-                inst.version_id,
-                if (std.mem.eql(u8, inst.id, self.config.selected_instance)) "默认" else "已隔离",
-            }) catch "";
+        self.paintTopBar(u, size.w);
+        self.paintNav(u, size.h);
+        self.paintContent(u, size);
+        if (r.end()) {
+            // Composition has no implicit present: D2D only fills the back buffer.
+            if (self.has_composition) self.composition.present();
+        } else {
+            // D2D lost the device: drop the target so the next paint rebuilds it.
+            r.beforeResize();
+            r.afterResize();
+        }
+    }
+
+    /// The custom caption: hamburger, app identity (drag region), a centred
+    /// The custom caption: hamburger, app identity (drag region), and the three
+    /// caption buttons. The window's title lives only here — the system caption
+    fn paintTopBar(self: *App, u: f32, width: f32) void {
+        const r = &self.renderer;
+        const p = &self.theme.palette;
+        const h = App.titlebar_height * u;
+
+        // Hairline top border: the removed system frame leaves nothing here, so
+        // the active window gets its own crisp edge (brighter than when inactive).
+        r.fillRect(.{ .x = 0, .y = 0, .w = width, .h = 1 }, theme_mod.color(if (self.active) p.divider else p.divider).withAlpha(if (self.active) 1.0 else 0.4));
+
+        // Hamburger toggles the nav pane between labels and icon-only.
+        // The back button only exists while the page history has an entry to pop,
+        // like WinUI Gallery: at launch it takes no space at all.
+        // Both buttons keep an equal 4u margin on every side of the top bar.
+        const show_back = self.history.items.len > 0;
+        const back = Rect{ .x = 4 * u, .y = (h - 40 * u) / 2, .w = 40 * u, .h = 40 * u };
+        if (show_back) {
+            const back_hover = sameHit(self.hot, .back);
+            const back_pressed = sameHit(self.pressed, .back);
+            if (back_pressed) {
+                r.fillRound(back, 6 * u, theme_mod.color(p.subtle_pressed));
+            } else if (back_hover) {
+                r.fillRound(back, 6 * u, theme_mod.color(p.subtle_hover));
+            }
+            widgets.glyph(r, back, "\u{e72b}", 14 * u, theme_mod.color(p.text_primary));
+            self.pushHit(back, .back);
+        }
+
+        const burger = Rect{ .x = if (show_back) back.right() + 4 * u else 4 * u, .y = (h - 40 * u) / 2, .w = 40 * u, .h = 40 * u };
+        const burger_state = widgets.NavState{
+            .hovered = sameHit(self.hot, .hamburger),
+            .pressed = sameHit(self.pressed, .hamburger),
+        };
+        widgets.buttonIcon(r, &self.theme, burger, "\u{e700}", burger_state, u);
+        self.pushHit(burger, .hamburger);
+
+        // App identity: tile + product name, entirely a drag region (no hit).
+        const tile = Rect{ .x = burger.right() + 8 * u, .y = (h - 24 * u) / 2, .w = 24 * u, .h = 24 * u };
+        r.fillRound(tile, 5 * u, theme_mod.color(p.accent_fill));
+        widgets.label(r, &self.theme, tile, "Ez", tokens.typography.caption, theme_mod.color(p.text_on_accent), u, .center);
+        const title = "EzMinecraftLauncher";
+        const title_w = r.measure(title, tokens.typography.body_strong.size * u, true, .ui);
+        const title_rect = Rect{ .x = tile.right() + 10 * u, .y = 0, .w = title_w + 2, .h = h };
+        widgets.label(
+            r,
+            &self.theme,
+            title_rect,
+            title,
+            tokens.typography.body_strong,
+            theme_mod.color(if (self.active) p.text_primary else p.text_tertiary),
+            u,
+            .left,
+        );
+
+        // Caption buttons: minimize, maximize/restore, close.
+        const button_w = App.caption_button_width * u;
+        const states = [3]widgets.CaptionState{
+            .{ .hovered = sameHit(self.hot, .cap_min), .pressed = sameHit(self.pressed, .cap_min) },
+            .{ .hovered = sameHit(self.hot, .cap_max), .pressed = sameHit(self.pressed, .cap_max) },
+            .{ .hovered = sameHit(self.hot, .cap_close), .pressed = sameHit(self.pressed, .cap_close) },
+        };
+        const cap_rects = [3]Rect{
+            .{ .x = width - button_w * 3, .y = 0, .w = button_w, .h = h },
+            .{ .x = width - button_w * 2, .y = 0, .w = button_w, .h = h },
+            .{ .x = width - button_w, .y = 0, .w = button_w, .h = h },
+        };
+        widgets.captionButton(r, &self.theme, cap_rects[0], "\u{e921}", states[0], false, u);
+        widgets.captionButton(r, &self.theme, cap_rects[1], if (self.maximized) "\u{e923}" else "\u{e922}", states[1], false, u);
+        widgets.captionButton(r, &self.theme, cap_rects[2], "\u{e8bb}", states[2], true, u);
+        self.pushHit(cap_rects[0], .cap_min);
+        self.pushHit(cap_rects[1], .cap_max);
+        self.pushHit(cap_rects[2], .cap_close);
+    }
+
+    fn paintNav(self: *App, u: f32, height: f32) void {
+        const r = &self.renderer;
+        const p = &self.theme.palette;
+        const nav_w = self.navWidth() * u;
+        const top = App.titlebar_height * u;
+
+        // The rail sits on a slightly raised surface, like WinUI's NavigationView.
+        r.fillRect(.{ .x = 0, .y = top, .w = nav_w, .h = height - top }, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.12 else 0.03));
+        r.fillRect(.{ .x = nav_w - u, .y = top, .w = u, .h = height - top }, theme_mod.color(p.divider));
+
+        // Navigation items: labels when expanded, icon-only when collapsed.
+        var y = top + 8 * u;
+        for (nav_pages) |page| {
+            const rect = Rect{ .x = 8 * u, .y = y, .w = nav_w - 16 * u, .h = tokens.sizes.nav_item_height * u };
+            const selected = self.page == page;
+            const state = widgets.NavState{
+                .selected = selected,
+                .hovered = sameHit(self.hot, .{ .nav = page }),
+                .pressed = sameHit(self.pressed, .{ .nav = page }),
+            };
+            widgets.navItem(r, &self.theme, rect, page.icon(), if (self.nav_expanded) page.title() else "", state, u);
+            self.pushHit(rect, .{ .nav = page });
+            y += tokens.sizes.nav_item_height * u + 2 * u;
+        }
+
+        // Settings is pinned to the pane footer, like WinUI NavigationView.
+        const footer_rect = Rect{
+            .x = 8 * u,
+            .y = height - tokens.sizes.nav_item_height * u - 8 * u,
+            .w = nav_w - 16 * u,
+            .h = tokens.sizes.nav_item_height * u,
+        };
+        const footer_state = widgets.NavState{
+            .selected = self.page == footer_page,
+            .hovered = sameHit(self.hot, .{ .nav = footer_page }),
+            .pressed = sameHit(self.pressed, .{ .nav = footer_page }),
+        };
+        widgets.navItem(r, &self.theme, footer_rect, footer_page.icon(), if (self.nav_expanded) footer_page.title() else "", footer_state, u);
+        self.pushHit(footer_rect, .{ .nav = footer_page });
+
+        if (self.nav_expanded) {
+            // Footer: installed version count, above the settings row.
+            var footer_buf: [64]u8 = undefined;
+            const footer = std.fmt.bufPrint(&footer_buf, "已安装 {d} 个 26.x 版本", .{self.version_ids.items.len}) catch "";
             widgets.label(
                 r,
                 &self.theme,
-                .{ .x = rect.x + 12 * u, .y = rect.y + 26 * u, .w = rect.w - 24 * u, .h = 16 * u },
-                subtitle,
+                .{ .x = 16 * u, .y = footer_rect.y - 28 * u, .w = nav_w - 24 * u, .h = 20 * u },
+                footer,
                 tokens.typography.caption,
                 theme_mod.color(p.text_tertiary),
                 u,
                 .left,
             );
-            self.pushHit(rect, .{ .instance = index });
         }
-        widgets.scrollbar(r, &self.theme, rows_area, 0, visible, self.instances.len, u);
     }
 
-    // ---- detail panel
-    const detail = Rect{
-        .x = list_card.right() + gap,
-        .y = body.y,
-        .w = body.w - list_w - gap,
-        .h = body.h,
-    };
-    widgets.card(r, &self.theme, detail, u, false);
-    const inner = detail.inset(20 * u);
+    fn paintContent(self: *App, u: f32, size: Size) void {
+        const r = &self.renderer;
+        const p = &self.theme.palette;
 
-    const inst = self.selectedInstance();
-    if (inst != null) {
-        // The name doubles as the editable title: renaming is the only edit a
-        // user expects to do in place, so it should not cost a dialog.
-        const name_rect = Rect{ .x = inner.x, .y = inner.y - 6 * u, .w = @min(inner.w, 380 * u), .h = 34 * u };
-        const focused = self.focus == .instance_name;
-        widgets.textBox(r, &self.theme, name_rect, self.instance_name.slice(), "实例名称", if (focused) self.instance_name.caret else null, .{
-            .focused = focused,
-            .hovered = sameHit(self.hot, .instance_name),
-        }, u);
-        self.pushHit(name_rect, .instance_name);
-    } else {
+        const left = self.navWidth() * u;
+        const padding = 24 * u;
+        const top = App.titlebar_height * u;
+        const content = Rect{
+            .x = left + padding,
+            .y = top + padding,
+            .w = size.w - left - padding * 2,
+            .h = size.h - top - padding * 2,
+        };
+
+        // Header
+        const title_h = 44 * u;
         widgets.label(
             r,
             &self.theme,
-            .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 32 * u },
-            "（没有实例）",
-            tokens.typography.subtitle,
+            .{ .x = content.x, .y = content.y + 4 * u, .w = content.w * 0.5, .h = title_h },
+            self.page.title(),
+            tokens.typography.title,
             theme_mod.color(p.text_primary),
+            u,
+            .left,
+        );
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = content.x + content.w * 0.5, .y = content.y + 4 * u, .w = content.w * 0.5, .h = title_h },
+            self.page.subtitle(),
+            tokens.typography.body,
+            theme_mod.color(p.text_tertiary),
+            u,
+            .right,
+        );
+
+        const body = Rect{
+            .x = content.x,
+            .y = content.y + title_h + 12 * u,
+            .w = content.w,
+            .h = content.h - title_h - 12 * u,
+        };
+
+        switch (self.page) {
+            .home => self.paintHome(u, body),
+            .versions => self.paintVersions(u, body),
+            .instances => self.paintInstances(u, body),
+            .settings => self.paintSettings(u, body),
+            .logs => self.paintLogs(u, body),
+        }
+    }
+
+    fn cardTitle(self: *App, r: *d2d.Renderer, rect: Rect, text: []const u8, u: f32) void {
+        widgets.label(
+            r,
+            &self.theme,
+            rect,
+            text,
+            tokens.typography.body_strong,
+            theme_mod.color(self.theme.palette.text_primary),
             u,
             .left,
         );
     }
 
-    var dir_buf: [512]u8 = undefined;
-    const version_dir = if (inst) |it| blk: {
-        const root = if (self.store) |*s| s.root else "";
-        break :blk std.fmt.bufPrint(&dir_buf, "{s}\\{s}\\minecraft", .{ root, it.id }) catch "";
-    } else "";
-    self.labelPathElided(
-        r,
-        .{ .x = inner.x, .y = inner.y + 38 * u, .w = inner.w, .h = 20 * u },
-        version_dir,
-        tokens.typography.caption,
-        theme_mod.color(p.text_tertiary),
-        u,
-    );
-
-    widgets.divider(r, &self.theme, .{ .x = inner.x, .y = inner.y + 66 * u, .w = inner.w, .h = u }, u);
-
-    var memory_buf: [32]u8 = undefined;
-    const memory_text = if (inst) |it|
-        (if (it.memory_mb > 0)
-            (std.fmt.bufPrint(&memory_buf, "{d} MB", .{it.memory_mb}) catch "")
-        else
-            self.memoryLabel())
-    else
-        self.memoryLabel();
-    const java_text = if (inst) |it| (if (it.java_path.len > 0) it.java_path else self.java_line) else self.java_line;
-    const check_text = if (inst) |it| (if (it.check_assets) "启动时校验" else "跳过") else "启动时校验";
-
-    var row_y = inner.y + 80 * u;
-    const small_h = 22 * u;
-
-    // 版本 — read-only, the instance is bound to one version id.
-    self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "版本", u);
-    self.labelElided(
-        r,
-        .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = small_h },
-        if (inst) |it| it.version_id else "—",
-        tokens.typography.caption,
-        theme_mod.color(p.text_secondary),
-        u,
-    );
-    row_y += 24 * u;
-
-    // Java — "跟随全局" (empty path) or a pinned runtime.
-    self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "Java", u);
-    const java_w = inner.w - 76 * u - 72 * u;
-    self.labelPathElided(
-        r,
-        .{ .x = inner.x + 76 * u, .y = row_y, .w = java_w, .h = small_h },
-        java_text,
-        tokens.typography.caption,
-        theme_mod.color(if (inst) |it| (if (it.java_path.len > 0) p.text_secondary else p.text_tertiary) else p.text_tertiary),
-        u,
-    );
-    if (inst != null) {
-        const before = Rect{ .x = inner.right() - 68 * u, .y = row_y, .w = 30 * u, .h = small_h };
-        widgets.button(r, &self.theme, before, "‹", .subtle, .{
-            .hovered = sameHit(self.hot, .instance_java_prev),
-            .disabled = self.runtimes.len == 0,
-        }, u);
-        self.pushHit(before, .instance_java_prev);
-
-        const after = Rect{ .x = before.right() + 6 * u, .y = row_y, .w = 30 * u, .h = small_h };
-        widgets.button(r, &self.theme, after, "›", .subtle, .{
-            .hovered = sameHit(self.hot, .instance_java_next),
-            .disabled = self.runtimes.len == 0,
-        }, u);
-        self.pushHit(after, .instance_java_next);
-    }
-    row_y += 24 * u;
-
-    // 内存 — per-instance override of the global value.
-    self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "内存", u);
-    self.labelElided(
-        r,
-        .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u - 72 * u, .h = small_h },
-        memory_text,
-        tokens.typography.caption,
-        theme_mod.color(p.text_secondary),
-        u,
-    );
-    if (inst != null) {
-        const dec = Rect{ .x = inner.right() - 68 * u, .y = row_y, .w = 30 * u, .h = small_h };
-        widgets.button(r, &self.theme, dec, "−", .subtle, .{
-            .hovered = sameHit(self.hot, .instance_memory_dec),
-            .disabled = busy,
-        }, u);
-        self.pushHit(dec, .instance_memory_dec);
-
-        const inc = Rect{ .x = dec.right() + 6 * u, .y = row_y, .w = 30 * u, .h = small_h };
-        widgets.button(r, &self.theme, inc, "+", .subtle, .{
-            .hovered = sameHit(self.hot, .instance_memory_inc),
-            .disabled = busy,
-        }, u);
-        self.pushHit(inc, .instance_memory_inc);
-    }
-    row_y += 24 * u;
-
-    // 资源校验 — toggles per instance.
-    self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "资源校验", u);
-    self.labelElided(
-        r,
-        .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u - 72 * u, .h = small_h },
-        check_text,
-        tokens.typography.caption,
-        theme_mod.color(p.text_secondary),
-        u,
-    );
-    if (inst != null) {
-        const toggle = Rect{ .x = inner.right() - 68 * u, .y = row_y, .w = 66 * u, .h = small_h };
-        widgets.button(r, &self.theme, toggle, "切换", .subtle, .{
-            .hovered = sameHit(self.hot, .instance_check),
-            .disabled = busy,
-        }, u);
-        self.pushHit(toggle, .instance_check);
-    }
-    row_y += 28 * u;
-
-    // JVM 参数 — per-instance extra arguments; empty means "use the global set".
-    self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = 28 * u }, "JVM 参数", u);
-    if (inst != null) {
-        const jvm_rect = Rect{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = 28 * u };
-        const jvm_focused = self.focus == .instance_jvm;
-        widgets.textBox(r, &self.theme, jvm_rect, self.instance_jvm.slice(), "沿用全局（例如 -XX:+UseG1GC）", if (jvm_focused) self.instance_jvm.caret else null, .{
-            .focused = jvm_focused,
-            .hovered = sameHit(self.hot, .instance_jvm),
-        }, u);
-        self.pushHit(jvm_rect, .instance_jvm);
+    /// Single-line text that gets an ellipsis instead of hard clipping — long java
+    /// paths and directories are the common case here.
+    fn labelElided(
+        self: *App,
+        r: *d2d.Renderer,
+        rect: Rect,
+        text: []const u8,
+        style: tokens.TypeStyle,
+        color_value: Color,
+        u: f32,
+    ) void {
+        var buf: [512]u8 = undefined;
+        const clipped = widgets.elide(r, text, rect.w, style.size * u, .ui, &buf);
+        widgets.label(r, &self.theme, rect, clipped, style, color_value, u, .left);
     }
 
-    // Two rows: the primary actions get a full-width pair, the instance
-    // operations share a narrower row underneath. A single row could not hold
-    // five Chinese labels inside the card.
-    const button_h = tokens.sizes.control_height * u;
-    const gap_between = 8 * u;
-    const row2_y = inner.bottom() - button_h;
-    const row1_y = row2_y - button_h - gap_between;
+    /// Same as `labelElided`, but keeps the end of the text, which is what makes a
+    /// path recognisable.
+    fn labelPathElided(
+        self: *App,
+        r: *d2d.Renderer,
+        rect: Rect,
+        text: []const u8,
+        style: tokens.TypeStyle,
+        color_value: Color,
+        u: f32,
+    ) void {
+        var buf: [512]u8 = undefined;
+        const clipped = widgets.elideLeft(r, text, rect.w, style.size * u, .ui, &buf);
+        widgets.label(r, &self.theme, rect, clipped, style, color_value, u, .left);
+    }
 
-    const primary = [_]struct {
-        label: []const u8,
-        hit: Hit,
-        style: widgets.ButtonStyle,
-        disabled: bool,
-    }{
-        .{ .label = "启动此实例", .hit = .instance_launch, .style = .accent, .disabled = busy or inst == null },
-        .{ .label = "校验并修复", .hit = .instance_verify, .style = .standard, .disabled = busy or inst == null },
-    };
-    const half_w = (inner.w - gap_between) / 2;
-    for (primary, 0..) |action, index| {
-        const rect = Rect{
-            .x = inner.x + (half_w + gap_between) * @as(f32, @floatFromInt(index)),
-            .y = row1_y,
-            .w = half_w,
-            .h = button_h,
+    fn formLabel(self: *App, r: *d2d.Renderer, rect: Rect, text: []const u8, u: f32) void {
+        widgets.label(
+            r,
+            &self.theme,
+            rect,
+            text,
+            tokens.typography.body,
+            theme_mod.color(self.theme.palette.text_secondary),
+            u,
+            .left,
+        );
+    }
+
+    // ------------------------------------------------------------------ home page
+
+    fn paintHome(self: *App, u: f32, body: Rect) void {
+        const r = &self.renderer;
+        const p = &self.theme.palette;
+        const gap = 12 * u;
+        const card_w = body.w;
+
+        // ---- launch card
+        const launch_card = Rect{ .x = body.x, .y = body.y, .w = card_w, .h = 232 * u };
+        widgets.card(r, &self.theme, launch_card, u, false);
+        const inner = launch_card.inset(20 * u);
+
+        self.cardTitle(r, .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 22 * u }, "启动游戏", u);
+
+        const label_w = 76 * u;
+        const field_h = tokens.sizes.control_height * u;
+        var y = inner.y + 32 * u;
+
+        self.formLabel(r, .{ .x = inner.x, .y = y, .w = label_w, .h = field_h }, "用户名", u);
+        const user_rect = Rect{ .x = inner.x + label_w, .y = y, .w = inner.w - label_w, .h = field_h };
+        widgets.textBox(r, &self.theme, user_rect, self.username.slice(), "离线用户名", if (self.focus == .username and self.caret_on) self.username.caret else null, .{
+            .focused = self.focus == .username,
+            .hovered = sameHit(self.hot, .username),
+        }, u);
+        self.pushHit(user_rect, .username);
+        y += field_h + gap;
+
+        self.formLabel(r, .{ .x = inner.x, .y = y, .w = label_w, .h = field_h }, "游戏版本", u);
+        const version_rect = Rect{ .x = inner.x + label_w, .y = y, .w = inner.w - label_w, .h = field_h };
+        widgets.textBox(r, &self.theme, version_rect, self.version.slice(), "例如 26.3", if (self.focus == .version and self.caret_on) self.version.caret else null, .{
+            .focused = self.focus == .version,
+            .hovered = sameHit(self.hot, .version),
+        }, u);
+        self.pushHit(version_rect, .version);
+        y += field_h + gap;
+
+        const busy = self.running and !self.progress.finished;
+        const game_running = self.game_pid != 0;
+        const launch_rect = Rect{ .x = inner.x, .y = y, .w = 120 * u, .h = field_h };
+        widgets.button(r, &self.theme, launch_rect, "启动游戏", .accent, .{
+            .hovered = sameHit(self.hot, .launch),
+            .pressed = sameHit(self.pressed, .launch),
+            .disabled = busy or game_running or self.username.slice().len == 0 or self.version.slice().len == 0,
+        }, u);
+        self.pushHit(launch_rect, .launch);
+
+        const cancel_rect = Rect{ .x = launch_rect.right() + 8 * u, .y = y, .w = 96 * u, .h = field_h };
+        widgets.button(r, &self.theme, cancel_rect, if (game_running) "结束游戏" else "取消", .standard, .{
+            .hovered = sameHit(self.hot, .cancel),
+            .pressed = sameHit(self.pressed, .cancel),
+            .disabled = !(busy or game_running),
+        }, u);
+        self.pushHit(cancel_rect, .cancel);
+
+        const status = self.statusText();
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = cancel_rect.right() + 12 * u, .y = y, .w = inner.right() - cancel_rect.right() - 12 * u, .h = field_h },
+            status,
+            tokens.typography.body,
+            theme_mod.color(self.statusColor()),
+            u,
+            .left,
+        );
+
+        y += field_h + 12 * u;
+        const track = Rect{ .x = inner.x, .y = y, .w = inner.w, .h = tokens.sizes.progress_bar_height * u };
+        widgets.progressBar(r, &self.theme, track, self.progressFraction(), u);
+        if (self.detail_len > 0) {
+            widgets.label(
+                r,
+                &self.theme,
+                .{ .x = inner.x, .y = y + 8 * u, .w = inner.w, .h = 18 * u },
+                self.detail_buf[0..self.detail_len],
+                tokens.typography.caption,
+                theme_mod.color(p.text_tertiary),
+                u,
+                .left,
+            );
+        }
+
+        // ---- environment card
+        const env_card = Rect{ .x = body.x, .y = launch_card.bottom() + gap, .w = card_w, .h = 132 * u };
+        widgets.card(r, &self.theme, env_card, u, false);
+        const env = env_card.inset(20 * u);
+        self.cardTitle(r, .{ .x = env.x, .y = env.y, .w = env.w, .h = 22 * u }, "运行环境", u);
+
+        const rows = [_]struct { key: []const u8, value: []const u8 }{
+            .{ .key = "Java 版本", .value = self.java_line },
+            .{ .key = "内存", .value = self.memoryLabel() },
+            .{ .key = "游戏目录", .value = self.dirs.root },
         };
-        widgets.button(r, &self.theme, rect, action.label, action.style, .{
-            .hovered = sameHit(self.hot, action.hit),
-            .disabled = action.disabled,
-        }, u);
-        self.pushHit(rect, action.hit);
+        var row_y = env.y + 28 * u;
+        for (rows) |row| {
+            self.formLabel(r, .{ .x = env.x, .y = row_y, .w = 76 * u, .h = 22 * u }, row.key, u);
+            self.labelPathElided(
+                r,
+                .{ .x = env.x + 76 * u, .y = row_y, .w = env.w - 76 * u, .h = 22 * u },
+                row.value,
+                tokens.typography.caption,
+                theme_mod.color(p.text_secondary),
+                u,
+            );
+            row_y += 24 * u;
+        }
     }
 
-    const secondary = [_]struct {
-        label: []const u8,
-        hit: Hit,
-        disabled: bool,
-    }{
-        .{ .label = "打开目录", .hit = .instance_folder, .disabled = inst == null },
-        .{ .label = "复制", .hit = .instance_duplicate, .disabled = inst == null or busy },
-        .{ .label = "设为默认", .hit = .instance_default, .disabled = inst == null },
-        .{ .label = "删除", .hit = .instance_delete, .disabled = inst == null or busy },
-    };
-    const slot_w = (inner.w - gap_between * @as(f32, @floatFromInt(secondary.len - 1))) / @as(f32, @floatFromInt(secondary.len));
-    var secondary_x = inner.x;
-    for (secondary) |action| {
-        const rect = Rect{ .x = secondary_x, .y = row2_y, .w = slot_w, .h = button_h };
-        widgets.button(r, &self.theme, rect, action.label, .standard, .{
-            .hovered = sameHit(self.hot, action.hit),
-            .disabled = action.disabled,
-        }, u);
-        self.pushHit(rect, action.hit);
-        secondary_x = rect.right() + gap_between;
+    // ------------------------------------------------------------- instances page
+
+    fn paintVersions(self: *App, u: f32, body: Rect) void {
+        const r = &self.renderer;
+        const p = &self.theme.palette;
+        const gap = 12 * u;
+        const list_w = @min(320 * u, body.w * 0.42);
+        const count = self.version_ids.items.len;
+
+        const list_card = Rect{ .x = body.x, .y = body.y, .w = list_w, .h = body.h };
+        widgets.card(r, &self.theme, list_card, u, false);
+        const list_inner = list_card.inset(12 * u);
+        self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w, .h = 22 * u }, "已安装版本", u);
+
+        const rows_area = Rect{
+            .x = list_inner.x,
+            .y = list_inner.y + 32 * u,
+            .w = list_inner.w,
+            .h = list_inner.h - 32 * u,
+        };
+        const row_h = 44 * u;
+        const visible = @max(@as(usize, @intFromFloat(@floor(rows_area.h / row_h))), 1);
+
+        if (count == 0) {
+            widgets.label(
+                r,
+                &self.theme,
+                rows_area,
+                "在游戏目录下没有找到 26.x 版本",
+                tokens.typography.body,
+                theme_mod.color(p.text_tertiary),
+                u,
+                .left,
+            );
+        } else {
+            if (self.version_index >= count) self.version_index = count - 1;
+            var index: usize = 0;
+            while (index < count and index < visible) : (index += 1) {
+                const id = self.version_ids.items[index];
+                const rect = Rect{
+                    .x = rows_area.x,
+                    .y = rows_area.y + @as(f32, @floatFromInt(index)) * row_h,
+                    .w = rows_area.w,
+                    .h = row_h - 4 * u,
+                };
+                widgets.listRow(r, &self.theme, rect, .{
+                    .selected = index == self.version_index,
+                    .hovered = sameHit(self.hot, .{ .version_row = index }),
+                }, u);
+                widgets.label(
+                    r,
+                    &self.theme,
+                    .{ .x = rect.x + 12 * u, .y = rect.y + 12 * u, .w = rect.w - 24 * u, .h = 20 * u },
+                    id,
+                    tokens.typography.body_strong,
+                    theme_mod.color(if (index == self.version_index) p.text_primary else p.text_secondary),
+                    u,
+                    .left,
+                );
+                self.pushHit(rect, .{ .version_row = index });
+            }
+            widgets.scrollbar(r, &self.theme, rows_area, 0, visible, count, u);
+        }
+
+        // ---- detail
+        const detail = Rect{
+            .x = list_card.right() + gap,
+            .y = body.y,
+            .w = body.w - list_w - gap,
+            .h = body.h,
+        };
+        widgets.card(r, &self.theme, detail, u, false);
+        const inner = detail.inset(20 * u);
+
+        if (count == 0) {
+            widgets.label(
+                r,
+                &self.theme,
+                .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 32 * u },
+                "（没有版本）",
+                tokens.typography.subtitle,
+                theme_mod.color(p.text_primary),
+                u,
+                .left,
+            );
+            return;
+        }
+
+        const id = self.version_ids.items[self.version_index];
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = inner.x, .y = inner.y - 4 * u, .w = inner.w, .h = 32 * u },
+            id,
+            tokens.typography.subtitle,
+            theme_mod.color(p.text_primary),
+            u,
+            .left,
+        );
+
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var jar_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const json_path = std.fmt.bufPrint(&path_buf, "{s}\\{s}\\{s}.json", .{ self.dirs.versions, id, id }) catch "";
+        const jar_path = std.fmt.bufPrint(&jar_buf, "{s}\\{s}\\{s}.jar", .{ self.dirs.versions, id, id }) catch "";
+
+        var size_buf: [64]u8 = undefined;
+        const jar_size: []const u8 = if (mcl.io_fs.cwd().statFile(jar_path)) |stat| blk: {
+            break :blk std.fmt.bufPrint(&size_buf, "{d:.1} MiB", .{@as(f64, @floatFromInt(stat.size)) / (1024.0 * 1024.0)}) catch "—";
+        } else |_| "未下载";
+
+        const rows = [_]struct { label: []const u8, value: []const u8 }{
+            .{ .label = "目录", .value = json_path },
+            .{ .label = "客户端 jar", .value = jar_size },
+            .{ .label = "Java", .value = self.java_line },
+        };
+        var y = inner.y + 40 * u;
+        for (rows) |row| {
+            widgets.label(
+                r,
+                &self.theme,
+                .{ .x = inner.x, .y = y, .w = 82 * u, .h = 20 * u },
+                row.label,
+                tokens.typography.caption,
+                theme_mod.color(p.text_tertiary),
+                u,
+                .left,
+            );
+            self.labelPathElided(
+                r,
+                .{ .x = inner.x + 88 * u, .y = y, .w = inner.w - 88 * u, .h = 20 * u },
+                row.value,
+                tokens.typography.caption,
+                theme_mod.color(p.text_secondary),
+                u,
+            );
+            y += 28 * u;
+        }
+
+        const busy = self.running and !self.progress.finished;
+        const button_y = inner.bottom() - 36 * u;
+        const version_actions = [_]struct {
+            label: []const u8,
+            hit: Hit,
+            style: widgets.ButtonStyle,
+            disabled: bool,
+        }{
+            .{ .label = "启动游戏", .hit = .version_launch, .style = .accent, .disabled = busy },
+            .{ .label = "校验并修复", .hit = .version_verify, .style = .standard, .disabled = busy },
+            .{ .label = "新建实例", .hit = .version_new_instance, .style = .standard, .disabled = false },
+            .{ .label = "打开目录", .hit = .version_folder, .style = .standard, .disabled = false },
+        };
+        const version_gap = 8 * u;
+        const action_w = (inner.w - version_gap * @as(f32, @floatFromInt(version_actions.len - 1))) / @as(f32, @floatFromInt(version_actions.len));
+        var action_x = inner.x;
+        for (version_actions) |action| {
+            const rect = Rect{ .x = action_x, .y = button_y, .w = action_w, .h = 36 * u };
+            widgets.button(r, &self.theme, rect, action.label, action.style, .{
+                .hovered = sameHit(self.hot, action.hit),
+                .disabled = action.disabled,
+            }, u);
+            self.pushHit(rect, action.hit);
+            action_x = rect.right() + version_gap;
+        }
     }
-}
 
-// -------------------------------------------------------------- settings page
+    fn paintInstances(self: *App, u: f32, body: Rect) void {
+        const r = &self.renderer;
+        const p = &self.theme.palette;
+        const gap = 12 * u;
+        const list_w = @min(320 * u, body.w * 0.42);
+        const busy = self.running and !self.progress.finished;
 
-fn paintSettings(self: *App, u: f32, body: Rect) void {
-    const r = &self.renderer;
-    const p = &self.theme.palette;
-    const gap = 12 * u;
+        const list_card = Rect{ .x = body.x, .y = body.y, .w = list_w, .h = body.h };
+        widgets.card(r, &self.theme, list_card, u, false);
+        const list_inner = list_card.inset(12 * u);
 
-    const left_w = body.w * 0.5 - gap * 0.5;
-    const right_x = body.x + left_w + gap;
-
-    // ---- appearance
-    const look = Rect{ .x = body.x, .y = body.y, .w = left_w, .h = 156 * u };
-    widgets.card(r, &self.theme, look, u, false);
-    const look_inner = look.inset(20 * u);
-    self.cardTitle(r, .{ .x = look_inner.x, .y = look_inner.y, .w = look_inner.w, .h = 22 * u }, "外观", u);
-
-    self.formLabel(r, .{ .x = look_inner.x, .y = look_inner.y + 32 * u, .w = 76 * u, .h = 32 * u }, "主题", u);
-    const theme_requests = [_]struct { request: theme_mod.Request, label: []const u8 }{
-        .{ .request = .system, .label = "跟随系统" },
-        .{ .request = .light, .label = "浅色" },
-        .{ .request = .dark, .label = "深色" },
-    };
-    var x = look_inner.x + 76 * u;
-    const theme_button_w = @max(@min((look_inner.w - 76 * u - 16 * u) / 3, 110 * u), 64 * u);
-    for (theme_requests) |entry| {
-        const rect = Rect{ .x = x, .y = look_inner.y + 32 * u, .w = theme_button_w, .h = 32 * u };
-        widgets.button(r, &self.theme, rect, entry.label, if (self.theme.request == entry.request) .accent else .standard, .{
-            .hovered = sameHit(self.hot, .{ .theme = entry.request }),
+        const new_w = 64 * u;
+        const new_rect = Rect{ .x = list_inner.right() - new_w, .y = list_inner.y + 1 * u, .w = new_w, .h = 26 * u };
+        self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w - new_w - 8 * u, .h = 22 * u }, "实例", u);
+        widgets.button(r, &self.theme, new_rect, "新建", .standard, .{
+            .hovered = sameHit(self.hot, .instance_new),
+            .disabled = busy or self.version.slice().len == 0,
         }, u);
-        self.pushHit(rect, .{ .theme = entry.request });
-        x += theme_button_w + 8 * u;
-    }
+        self.pushHit(new_rect, .instance_new);
 
-    // accent swatch
-    const swatch = Rect{ .x = look_inner.x, .y = look_inner.y + 76 * u, .w = 24 * u, .h = 24 * u };
-    r.fillRound(swatch, 4 * u, theme_mod.color(p.accent.base));
-    var accent_buf: [32]u8 = undefined;
-    const accent_text = std.fmt.bufPrint(&accent_buf, "强调色 #{X:0>6}", .{@as(u24, @intCast((@as(u32, self.theme.accent.r) << 16) | (@as(u32, self.theme.accent.g) << 8) | self.theme.accent.b))}) catch "";
-    widgets.label(
-        r,
-        &self.theme,
-        .{ .x = swatch.right() + 10 * u, .y = swatch.y, .w = look_inner.w - 40 * u, .h = 24 * u },
-        accent_text,
-        tokens.typography.caption,
-        theme_mod.color(p.text_secondary),
-        u,
-        .left,
-    );
+        const rows_area = Rect{
+            .x = list_inner.x,
+            .y = list_inner.y + 32 * u,
+            .w = list_inner.w,
+            .h = list_inner.h - 32 * u,
+        };
+        const row_h = 48 * u;
+        const visible = @max(@as(usize, @intFromFloat(@floor(rows_area.h / row_h))), 1);
 
-    // ---- account
-    const account = Rect{ .x = body.x, .y = look.bottom() + gap, .w = left_w, .h = 104 * u };
-    widgets.card(r, &self.theme, account, u, false);
-    const acc_inner = account.inset(20 * u);
-    self.cardTitle(r, .{ .x = acc_inner.x, .y = acc_inner.y, .w = acc_inner.w, .h = 22 * u }, "账户", u);
-    self.formLabel(r, .{ .x = acc_inner.x, .y = acc_inner.y + 30 * u, .w = 76 * u, .h = 32 * u }, "用户名", u);
-    const user_rect = Rect{ .x = acc_inner.x + 76 * u, .y = acc_inner.y + 30 * u, .w = acc_inner.w - 76 * u, .h = 32 * u };
-    widgets.textBox(r, &self.theme, user_rect, self.username.slice(), "离线用户名", if (self.focus == .username and self.caret_on) self.username.caret else null, .{
-        .focused = self.focus == .username,
-        .hovered = sameHit(self.hot, .username),
-    }, u);
-    self.pushHit(user_rect, .username);
+        if (self.instances.len == 0) {
+            widgets.label(
+                r,
+                &self.theme,
+                rows_area,
+                "还没有实例：在主页填好版本后点“新建”",
+                tokens.typography.body,
+                theme_mod.color(p.text_tertiary),
+                u,
+                .left,
+            );
+        } else {
+            var index: usize = 0;
+            while (index < self.instances.len and index < visible) : (index += 1) {
+                const inst = &self.instances[index];
+                const rect = Rect{ .x = rows_area.x, .y = rows_area.y + @as(f32, @floatFromInt(index)) * row_h, .w = rows_area.w, .h = row_h - 4 * u };
+                widgets.listRow(r, &self.theme, rect, .{
+                    .selected = index == self.selected_instance,
+                    .hovered = sameHit(self.hot, .{ .instance = index }),
+                }, u);
 
-    // ---- game
-    const game = Rect{ .x = body.x, .y = account.bottom() + gap, .w = left_w, .h = 236 * u };
-    widgets.card(r, &self.theme, game, u, false);
-    const game_inner = game.inset(20 * u);
-    self.cardTitle(r, .{ .x = game_inner.x, .y = game_inner.y, .w = game_inner.w, .h = 22 * u }, "游戏", u);
+                widgets.label(
+                    r,
+                    &self.theme,
+                    .{ .x = rect.x + 12 * u, .y = rect.y + 7 * u, .w = rect.w - 24 * u, .h = 18 * u },
+                    inst.name,
+                    tokens.typography.body_strong,
+                    theme_mod.color(if (index == self.selected_instance) p.text_primary else p.text_secondary),
+                    u,
+                    .left,
+                );
 
-    self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 30 * u, .w = 76 * u, .h = 32 * u }, "游戏目录", u);
-    const root_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 30 * u, .w = game_inner.w - 76 * u, .h = 32 * u };
-    widgets.textBox(r, &self.theme, root_rect, self.game_root.slice(), "…\\.minecraft", if (self.focus == .game_root and self.caret_on) self.game_root.caret else null, .{
-        .focused = self.focus == .game_root,
-        .hovered = sameHit(self.hot, .game_root),
-    }, u);
-    self.pushHit(root_rect, .game_root);
+                var subtitle_buf: [192]u8 = undefined;
+                const subtitle = std.fmt.bufPrint(&subtitle_buf, "{s} · {s}", .{
+                    inst.version_id,
+                    if (std.mem.eql(u8, inst.id, self.config.selected_instance)) "默认" else "已隔离",
+                }) catch "";
+                widgets.label(
+                    r,
+                    &self.theme,
+                    .{ .x = rect.x + 12 * u, .y = rect.y + 26 * u, .w = rect.w - 24 * u, .h = 16 * u },
+                    subtitle,
+                    tokens.typography.caption,
+                    theme_mod.color(p.text_tertiary),
+                    u,
+                    .left,
+                );
+                self.pushHit(rect, .{ .instance = index });
+            }
+            widgets.scrollbar(r, &self.theme, rows_area, 0, visible, self.instances.len, u);
+        }
 
-    self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 74 * u, .w = 76 * u, .h = 32 * u }, "内存 (MB)", u);
-    const mem_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 74 * u, .w = 120 * u, .h = 32 * u };
-    widgets.textBox(r, &self.theme, mem_rect, self.memory.slice(), "2048", if (self.focus == .memory and self.caret_on) self.memory.caret else null, .{
-        .focused = self.focus == .memory,
-        .hovered = sameHit(self.hot, .memory),
-    }, u);
-    self.pushHit(mem_rect, .memory);
+        // ---- detail panel
+        const detail = Rect{
+            .x = list_card.right() + gap,
+            .y = body.y,
+            .w = body.w - list_w - gap,
+            .h = body.h,
+        };
+        widgets.card(r, &self.theme, detail, u, false);
+        const inner = detail.inset(20 * u);
 
-    const dec_rect = Rect{ .x = mem_rect.right() + 8 * u, .y = mem_rect.y, .w = 32 * u, .h = 32 * u };
-    widgets.button(r, &self.theme, dec_rect, "−", .standard, .{ .hovered = sameHit(self.hot, .memory_dec) }, u);
-    self.pushHit(dec_rect, .memory_dec);
+        const inst = self.selectedInstance();
+        if (inst != null) {
+            // The name doubles as the editable title: renaming is the only edit a
+            // user expects to do in place, so it should not cost a dialog.
+            const name_rect = Rect{ .x = inner.x, .y = inner.y - 6 * u, .w = @min(inner.w, 380 * u), .h = 34 * u };
+            const focused = self.focus == .instance_name;
+            widgets.textBox(r, &self.theme, name_rect, self.instance_name.slice(), "实例名称", if (focused) self.instance_name.caret else null, .{
+                .focused = focused,
+                .hovered = sameHit(self.hot, .instance_name),
+            }, u);
+            self.pushHit(name_rect, .instance_name);
+        } else {
+            widgets.label(
+                r,
+                &self.theme,
+                .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 32 * u },
+                "（没有实例）",
+                tokens.typography.subtitle,
+                theme_mod.color(p.text_primary),
+                u,
+                .left,
+            );
+        }
 
-    const inc_rect = Rect{ .x = dec_rect.right() + 8 * u, .y = mem_rect.y, .w = 32 * u, .h = 32 * u };
-    widgets.button(r, &self.theme, inc_rect, "+", .standard, .{ .hovered = sameHit(self.hot, .memory_inc) }, u);
-    self.pushHit(inc_rect, .memory_inc);
+        var dir_buf: [512]u8 = undefined;
+        const version_dir = if (inst) |it| blk: {
+            const root = if (self.store) |*s| s.root else "";
+            break :blk std.fmt.bufPrint(&dir_buf, "{s}\\{s}\\minecraft", .{ root, it.id }) catch "";
+        } else "";
+        self.labelPathElided(
+            r,
+            .{ .x = inner.x, .y = inner.y + 38 * u, .w = inner.w, .h = 20 * u },
+            version_dir,
+            tokens.typography.caption,
+            theme_mod.color(p.text_tertiary),
+            u,
+        );
 
-    const jvm_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 158 * u, .w = game_inner.w - 76 * u, .h = 32 * u };
-    self.formLabel(r, .{ .x = game_inner.x, .y = jvm_rect.y, .w = 76 * u, .h = 32 * u }, "全局 JVM", u);
-    widgets.textBox(r, &self.theme, jvm_rect, self.jvm_args.slice(), "例如 -XX:+UseG1GC", if (self.focus == .jvm_args and self.caret_on) self.jvm_args.caret else null, .{
-        .focused = self.focus == .jvm_args,
-        .hovered = sameHit(self.hot, .jvm_args),
-    }, u);
-    self.pushHit(jvm_rect, .jvm_args);
+        widgets.divider(r, &self.theme, .{ .x = inner.x, .y = inner.y + 66 * u, .w = inner.w, .h = u }, u);
 
-    const check_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 118 * u, .w = 260 * u, .h = 28 * u };
-    widgets.toggleSwitch(r, &self.theme, check_rect, self.config.check_assets, .{
-        .hovered = sameHit(self.hot, .check_assets),
-        .focused = false,
-    }, u);
-    widgets.label(
-        r,
-        &self.theme,
-        .{ .x = check_rect.x + 50 * u, .y = check_rect.y, .w = 200 * u, .h = 28 * u },
-        "启动前校验资源文件",
-        tokens.typography.body,
-        theme_mod.color(p.text_secondary),
-        u,
-        .left,
-    );
-    self.pushHit(check_rect, .check_assets);
-    self.pushHit(.{ .x = check_rect.x + 50 * u, .y = check_rect.y, .w = 220 * u, .h = 28 * u }, .check_assets);
-
-    // ---- java
-    const java_card = Rect{ .x = right_x, .y = body.y, .w = left_w, .h = 132 * u };
-    widgets.card(r, &self.theme, java_card, u, false);
-    const java_inner = java_card.inset(20 * u);
-    self.cardTitle(r, .{ .x = java_inner.x, .y = java_inner.y, .w = java_inner.w, .h = 22 * u }, "Java 运行时", u);
-    var java_caption_buf: [192]u8 = undefined;
-    self.labelPathElided(
-        r,
-        .{ .x = java_inner.x, .y = java_inner.y + 28 * u, .w = java_inner.w, .h = 40 * u },
-        self.javaCaption(&java_caption_buf),
-        tokens.typography.caption,
-        theme_mod.color(p.text_secondary),
-        u,
-    );
-    const refind_rect = Rect{ .x = java_inner.right() - 120 * u, .y = java_inner.bottom() - 32 * u, .w = 120 * u, .h = 32 * u };
-    widgets.button(r, &self.theme, refind_rect, "重新检测", .standard, .{ .hovered = sameHit(self.hot, .refind_java) }, u);
-    self.pushHit(refind_rect, .refind_java);
-
-    // Runtime picker: ‹ n/m › walks the detected runtimes, the choice is persisted
-    // as config.java_path (a full popup list is not worth its own hit-testing).
-    const prev_rect = Rect{ .x = java_inner.x, .y = java_inner.bottom() - 32 * u, .w = 32 * u, .h = 32 * u };
-    widgets.button(r, &self.theme, prev_rect, "‹", .standard, .{
-        .hovered = sameHit(self.hot, .java_prev),
-        .disabled = self.runtimes.len < 2,
-    }, u);
-    self.pushHit(prev_rect, .java_prev);
-
-    const next_rect = Rect{ .x = prev_rect.right() + 4 * u, .y = prev_rect.y, .w = 32 * u, .h = 32 * u };
-    widgets.button(r, &self.theme, next_rect, "›", .standard, .{
-        .hovered = sameHit(self.hot, .java_next),
-        .disabled = self.runtimes.len < 2,
-    }, u);
-    self.pushHit(next_rect, .java_next);
-
-    if (!self.javaSatisfied()) {
-        // No detected runtime can run this version: offer Mojang's own runtime.
-        const busy = self.javaDownloadBusy();
-        var label_buf: [32]u8 = undefined;
-        const text = if (busy)
-            "下载中…"
+        var memory_buf: [32]u8 = undefined;
+        const memory_text = if (inst) |it|
+            (if (it.memory_mb > 0)
+                (std.fmt.bufPrint(&memory_buf, "{d} MB", .{it.memory_mb}) catch "")
+            else
+                self.memoryLabel())
         else
-            std.fmt.bufPrint(&label_buf, "下载 Java {d}", .{self.requiredJavaMajor() orelse 0}) catch "下载 Java";
-        const download_rect = Rect{ .x = next_rect.right() + 8 * u, .y = next_rect.y, .w = 116 * u, .h = 32 * u };
-        widgets.button(r, &self.theme, download_rect, text, .accent, .{
-            .hovered = sameHit(self.hot, .java_download),
-            .disabled = busy,
+            self.memoryLabel();
+        const java_text = if (inst) |it| (if (it.java_path.len > 0) it.java_path else self.java_line) else self.java_line;
+        const check_text = if (inst) |it| (if (it.check_assets) "启动时校验" else "跳过") else "启动时校验";
+
+        var row_y = inner.y + 80 * u;
+        const small_h = 22 * u;
+
+        // 版本 — read-only, the instance is bound to one version id.
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "版本", u);
+        self.labelElided(
+            r,
+            .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = small_h },
+            if (inst) |it| it.version_id else "—",
+            tokens.typography.caption,
+            theme_mod.color(p.text_secondary),
+            u,
+        );
+        row_y += 24 * u;
+
+        // Java — "跟随全局" (empty path) or a pinned runtime.
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "Java", u);
+        const java_w = inner.w - 76 * u - 72 * u;
+        self.labelPathElided(
+            r,
+            .{ .x = inner.x + 76 * u, .y = row_y, .w = java_w, .h = small_h },
+            java_text,
+            tokens.typography.caption,
+            theme_mod.color(if (inst) |it| (if (it.java_path.len > 0) p.text_secondary else p.text_tertiary) else p.text_tertiary),
+            u,
+        );
+        if (inst != null) {
+            const before = Rect{ .x = inner.right() - 68 * u, .y = row_y, .w = 30 * u, .h = small_h };
+            widgets.button(r, &self.theme, before, "‹", .subtle, .{
+                .hovered = sameHit(self.hot, .instance_java_prev),
+                .disabled = self.runtimes.len == 0,
+            }, u);
+            self.pushHit(before, .instance_java_prev);
+
+            const after = Rect{ .x = before.right() + 6 * u, .y = row_y, .w = 30 * u, .h = small_h };
+            widgets.button(r, &self.theme, after, "›", .subtle, .{
+                .hovered = sameHit(self.hot, .instance_java_next),
+                .disabled = self.runtimes.len == 0,
+            }, u);
+            self.pushHit(after, .instance_java_next);
+        }
+        row_y += 24 * u;
+
+        // 内存 — per-instance override of the global value.
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "内存", u);
+        self.labelElided(
+            r,
+            .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u - 72 * u, .h = small_h },
+            memory_text,
+            tokens.typography.caption,
+            theme_mod.color(p.text_secondary),
+            u,
+        );
+        if (inst != null) {
+            const dec = Rect{ .x = inner.right() - 68 * u, .y = row_y, .w = 30 * u, .h = small_h };
+            widgets.button(r, &self.theme, dec, "−", .subtle, .{
+                .hovered = sameHit(self.hot, .instance_memory_dec),
+                .disabled = busy,
+            }, u);
+            self.pushHit(dec, .instance_memory_dec);
+
+            const inc = Rect{ .x = dec.right() + 6 * u, .y = row_y, .w = 30 * u, .h = small_h };
+            widgets.button(r, &self.theme, inc, "+", .subtle, .{
+                .hovered = sameHit(self.hot, .instance_memory_inc),
+                .disabled = busy,
+            }, u);
+            self.pushHit(inc, .instance_memory_inc);
+        }
+        row_y += 24 * u;
+
+        // 资源校验 — toggles per instance.
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "资源校验", u);
+        self.labelElided(
+            r,
+            .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u - 72 * u, .h = small_h },
+            check_text,
+            tokens.typography.caption,
+            theme_mod.color(p.text_secondary),
+            u,
+        );
+        if (inst != null) {
+            const toggle = Rect{ .x = inner.right() - 68 * u, .y = row_y, .w = 66 * u, .h = small_h };
+            widgets.button(r, &self.theme, toggle, "切换", .subtle, .{
+                .hovered = sameHit(self.hot, .instance_check),
+                .disabled = busy,
+            }, u);
+            self.pushHit(toggle, .instance_check);
+        }
+        row_y += 28 * u;
+
+        // JVM 参数 — per-instance extra arguments; empty means "use the global set".
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = 28 * u }, "JVM 参数", u);
+        if (inst != null) {
+            const jvm_rect = Rect{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = 28 * u };
+            const jvm_focused = self.focus == .instance_jvm;
+            widgets.textBox(r, &self.theme, jvm_rect, self.instance_jvm.slice(), "沿用全局（例如 -XX:+UseG1GC）", if (jvm_focused) self.instance_jvm.caret else null, .{
+                .focused = jvm_focused,
+                .hovered = sameHit(self.hot, .instance_jvm),
+            }, u);
+            self.pushHit(jvm_rect, .instance_jvm);
+        }
+
+        // Two rows: the primary actions get a full-width pair, the instance
+        // operations share a narrower row underneath. A single row could not hold
+        // five Chinese labels inside the card.
+        const button_h = tokens.sizes.control_height * u;
+        const gap_between = 8 * u;
+        const row2_y = inner.bottom() - button_h;
+        const row1_y = row2_y - button_h - gap_between;
+
+        const primary = [_]struct {
+            label: []const u8,
+            hit: Hit,
+            style: widgets.ButtonStyle,
+            disabled: bool,
+        }{
+            .{ .label = "启动此实例", .hit = .instance_launch, .style = .accent, .disabled = busy or inst == null },
+            .{ .label = "校验并修复", .hit = .instance_verify, .style = .standard, .disabled = busy or inst == null },
+        };
+        const half_w = (inner.w - gap_between) / 2;
+        for (primary, 0..) |action, index| {
+            const rect = Rect{
+                .x = inner.x + (half_w + gap_between) * @as(f32, @floatFromInt(index)),
+                .y = row1_y,
+                .w = half_w,
+                .h = button_h,
+            };
+            widgets.button(r, &self.theme, rect, action.label, action.style, .{
+                .hovered = sameHit(self.hot, action.hit),
+                .disabled = action.disabled,
+            }, u);
+            self.pushHit(rect, action.hit);
+        }
+
+        const secondary = [_]struct {
+            label: []const u8,
+            hit: Hit,
+            disabled: bool,
+        }{
+            .{ .label = "打开目录", .hit = .instance_folder, .disabled = inst == null },
+            .{ .label = "复制", .hit = .instance_duplicate, .disabled = inst == null or busy },
+            .{ .label = "设为默认", .hit = .instance_default, .disabled = inst == null },
+            .{ .label = "删除", .hit = .instance_delete, .disabled = inst == null or busy },
+        };
+        const slot_w = (inner.w - gap_between * @as(f32, @floatFromInt(secondary.len - 1))) / @as(f32, @floatFromInt(secondary.len));
+        var secondary_x = inner.x;
+        for (secondary) |action| {
+            const rect = Rect{ .x = secondary_x, .y = row2_y, .w = slot_w, .h = button_h };
+            widgets.button(r, &self.theme, rect, action.label, .standard, .{
+                .hovered = sameHit(self.hot, action.hit),
+                .disabled = action.disabled,
+            }, u);
+            self.pushHit(rect, action.hit);
+            secondary_x = rect.right() + gap_between;
+        }
+    }
+
+    // -------------------------------------------------------------- settings page
+
+    fn paintSettings(self: *App, u: f32, body: Rect) void {
+        const r = &self.renderer;
+        const p = &self.theme.palette;
+        const gap = 12 * u;
+
+        const left_w = body.w * 0.5 - gap * 0.5;
+        const right_x = body.x + left_w + gap;
+
+        // ---- appearance
+        const look = Rect{ .x = body.x, .y = body.y, .w = left_w, .h = 156 * u };
+        widgets.card(r, &self.theme, look, u, false);
+        const look_inner = look.inset(20 * u);
+        self.cardTitle(r, .{ .x = look_inner.x, .y = look_inner.y, .w = look_inner.w, .h = 22 * u }, "外观", u);
+
+        self.formLabel(r, .{ .x = look_inner.x, .y = look_inner.y + 32 * u, .w = 76 * u, .h = 32 * u }, "主题", u);
+        const theme_requests = [_]struct { request: theme_mod.Request, label: []const u8 }{
+            .{ .request = .system, .label = "跟随系统" },
+            .{ .request = .light, .label = "浅色" },
+            .{ .request = .dark, .label = "深色" },
+        };
+        var x = look_inner.x + 76 * u;
+        const theme_button_w = @max(@min((look_inner.w - 76 * u - 16 * u) / 3, 110 * u), 64 * u);
+        for (theme_requests) |entry| {
+            const rect = Rect{ .x = x, .y = look_inner.y + 32 * u, .w = theme_button_w, .h = 32 * u };
+            widgets.button(r, &self.theme, rect, entry.label, if (self.theme.request == entry.request) .accent else .standard, .{
+                .hovered = sameHit(self.hot, .{ .theme = entry.request }),
+            }, u);
+            self.pushHit(rect, .{ .theme = entry.request });
+            x += theme_button_w + 8 * u;
+        }
+
+        // accent swatch
+        const swatch = Rect{ .x = look_inner.x, .y = look_inner.y + 76 * u, .w = 24 * u, .h = 24 * u };
+        r.fillRound(swatch, 4 * u, theme_mod.color(p.accent.base));
+        var accent_buf: [32]u8 = undefined;
+        const accent_text = std.fmt.bufPrint(&accent_buf, "强调色 #{X:0>6}", .{@as(u24, @intCast((@as(u32, self.theme.accent.r) << 16) | (@as(u32, self.theme.accent.g) << 8) | self.theme.accent.b))}) catch "";
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = swatch.right() + 10 * u, .y = swatch.y, .w = look_inner.w - 40 * u, .h = 24 * u },
+            accent_text,
+            tokens.typography.caption,
+            theme_mod.color(p.text_secondary),
+            u,
+            .left,
+        );
+
+        // ---- account
+        const account = Rect{ .x = body.x, .y = look.bottom() + gap, .w = left_w, .h = 104 * u };
+        widgets.card(r, &self.theme, account, u, false);
+        const acc_inner = account.inset(20 * u);
+        self.cardTitle(r, .{ .x = acc_inner.x, .y = acc_inner.y, .w = acc_inner.w, .h = 22 * u }, "账户", u);
+        self.formLabel(r, .{ .x = acc_inner.x, .y = acc_inner.y + 30 * u, .w = 76 * u, .h = 32 * u }, "用户名", u);
+        const user_rect = Rect{ .x = acc_inner.x + 76 * u, .y = acc_inner.y + 30 * u, .w = acc_inner.w - 76 * u, .h = 32 * u };
+        widgets.textBox(r, &self.theme, user_rect, self.username.slice(), "离线用户名", if (self.focus == .username and self.caret_on) self.username.caret else null, .{
+            .focused = self.focus == .username,
+            .hovered = sameHit(self.hot, .username),
         }, u);
-        self.pushHit(download_rect, .java_download);
-    } else if (self.runtimes.len > 0) {
-        var counter: [32]u8 = undefined;
-        const text = std.fmt.bufPrint(&counter, "{d} / {d}", .{ self.runtime_index + 1, self.runtimes.len }) catch "";
-        widgets.label(r, &self.theme, .{ .x = next_rect.right() + 8 * u, .y = next_rect.y, .w = 56 * u, .h = 32 * u }, text, tokens.typography.caption, theme_mod.color(p.text_tertiary), u, .left);
-    }
+        self.pushHit(user_rect, .username);
 
-    // ---- diagnostics
-    const diag = Rect{ .x = right_x, .y = java_card.bottom() + gap, .w = left_w, .h = 172 * u };
-    widgets.card(r, &self.theme, diag, u, false);
-    const diag_inner = diag.inset(20 * u);
-    self.cardTitle(r, .{ .x = diag_inner.x, .y = diag_inner.y, .w = diag_inner.w, .h = 22 * u }, "日志与诊断", u);
+        // ---- game
+        const game = Rect{ .x = body.x, .y = account.bottom() + gap, .w = left_w, .h = 236 * u };
+        widgets.card(r, &self.theme, game, u, false);
+        const game_inner = game.inset(20 * u);
+        self.cardTitle(r, .{ .x = game_inner.x, .y = game_inner.y, .w = game_inner.w, .h = 22 * u }, "游戏", u);
 
-    self.formLabel(r, .{ .x = diag_inner.x, .y = diag_inner.y + 32 * u, .w = 76 * u, .h = 32 * u }, "级别", u);
-    const levels = [_]struct { index: u8, label: []const u8 }{
-        .{ .index = 0, .label = "调试" },
-        .{ .index = 1, .label = "信息" },
-        .{ .index = 2, .label = "警告" },
-        .{ .index = 3, .label = "错误" },
-    };
-    var lx = diag_inner.x + 76 * u;
-    const level_w = @max(@min((diag_inner.w - 76 * u - 18 * u) / 4, 64 * u), 44 * u);
-    for (levels) |entry| {
-        const rect = Rect{ .x = lx, .y = diag_inner.y + 32 * u, .w = level_w, .h = 32 * u };
-        widgets.button(r, &self.theme, rect, entry.label, if (self.log_level == entry.index) .accent else .standard, .{
-            .hovered = sameHit(self.hot, .{ .log_level = entry.index }),
+        self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 30 * u, .w = 76 * u, .h = 32 * u }, "游戏目录", u);
+        const root_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 30 * u, .w = game_inner.w - 76 * u, .h = 32 * u };
+        widgets.textBox(r, &self.theme, root_rect, self.game_root.slice(), "…\\.minecraft", if (self.focus == .game_root and self.caret_on) self.game_root.caret else null, .{
+            .focused = self.focus == .game_root,
+            .hovered = sameHit(self.hot, .game_root),
         }, u);
-        self.pushHit(rect, .{ .log_level = entry.index });
-        lx += level_w + 6 * u;
+        self.pushHit(root_rect, .game_root);
+
+        self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 74 * u, .w = 76 * u, .h = 32 * u }, "内存 (MB)", u);
+        const mem_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 74 * u, .w = 120 * u, .h = 32 * u };
+        widgets.textBox(r, &self.theme, mem_rect, self.memory.slice(), "2048", if (self.focus == .memory and self.caret_on) self.memory.caret else null, .{
+            .focused = self.focus == .memory,
+            .hovered = sameHit(self.hot, .memory),
+        }, u);
+        self.pushHit(mem_rect, .memory);
+
+        const dec_rect = Rect{ .x = mem_rect.right() + 8 * u, .y = mem_rect.y, .w = 32 * u, .h = 32 * u };
+        widgets.button(r, &self.theme, dec_rect, "−", .standard, .{ .hovered = sameHit(self.hot, .memory_dec) }, u);
+        self.pushHit(dec_rect, .memory_dec);
+
+        const inc_rect = Rect{ .x = dec_rect.right() + 8 * u, .y = mem_rect.y, .w = 32 * u, .h = 32 * u };
+        widgets.button(r, &self.theme, inc_rect, "+", .standard, .{ .hovered = sameHit(self.hot, .memory_inc) }, u);
+        self.pushHit(inc_rect, .memory_inc);
+
+        const jvm_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 158 * u, .w = game_inner.w - 76 * u, .h = 32 * u };
+        self.formLabel(r, .{ .x = game_inner.x, .y = jvm_rect.y, .w = 76 * u, .h = 32 * u }, "全局 JVM", u);
+        widgets.textBox(r, &self.theme, jvm_rect, self.jvm_args.slice(), "例如 -XX:+UseG1GC", if (self.focus == .jvm_args and self.caret_on) self.jvm_args.caret else null, .{
+            .focused = self.focus == .jvm_args,
+            .hovered = sameHit(self.hot, .jvm_args),
+        }, u);
+        self.pushHit(jvm_rect, .jvm_args);
+
+        const check_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 118 * u, .w = 260 * u, .h = 28 * u };
+        widgets.toggleSwitch(r, &self.theme, check_rect, self.config.check_assets, .{
+            .hovered = sameHit(self.hot, .check_assets),
+            .focused = false,
+        }, u);
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = check_rect.x + 50 * u, .y = check_rect.y, .w = 200 * u, .h = 28 * u },
+            "启动前校验资源文件",
+            tokens.typography.body,
+            theme_mod.color(p.text_secondary),
+            u,
+            .left,
+        );
+        self.pushHit(check_rect, .check_assets);
+        self.pushHit(.{ .x = check_rect.x + 50 * u, .y = check_rect.y, .w = 220 * u, .h = 28 * u }, .check_assets);
+
+        // ---- java
+        const java_card = Rect{ .x = right_x, .y = body.y, .w = left_w, .h = 132 * u };
+        widgets.card(r, &self.theme, java_card, u, false);
+        const java_inner = java_card.inset(20 * u);
+        self.cardTitle(r, .{ .x = java_inner.x, .y = java_inner.y, .w = java_inner.w, .h = 22 * u }, "Java 运行时", u);
+        var java_caption_buf: [192]u8 = undefined;
+        self.labelPathElided(
+            r,
+            .{ .x = java_inner.x, .y = java_inner.y + 28 * u, .w = java_inner.w, .h = 40 * u },
+            self.javaCaption(&java_caption_buf),
+            tokens.typography.caption,
+            theme_mod.color(p.text_secondary),
+            u,
+        );
+        const refind_rect = Rect{ .x = java_inner.right() - 120 * u, .y = java_inner.bottom() - 32 * u, .w = 120 * u, .h = 32 * u };
+        widgets.button(r, &self.theme, refind_rect, "重新检测", .standard, .{ .hovered = sameHit(self.hot, .refind_java) }, u);
+        self.pushHit(refind_rect, .refind_java);
+
+        // Runtime picker: ‹ n/m › walks the detected runtimes, the choice is persisted
+        // as config.java_path (a full popup list is not worth its own hit-testing).
+        const prev_rect = Rect{ .x = java_inner.x, .y = java_inner.bottom() - 32 * u, .w = 32 * u, .h = 32 * u };
+        widgets.button(r, &self.theme, prev_rect, "‹", .standard, .{
+            .hovered = sameHit(self.hot, .java_prev),
+            .disabled = self.runtimes.len < 2,
+        }, u);
+        self.pushHit(prev_rect, .java_prev);
+
+        const next_rect = Rect{ .x = prev_rect.right() + 4 * u, .y = prev_rect.y, .w = 32 * u, .h = 32 * u };
+        widgets.button(r, &self.theme, next_rect, "›", .standard, .{
+            .hovered = sameHit(self.hot, .java_next),
+            .disabled = self.runtimes.len < 2,
+        }, u);
+        self.pushHit(next_rect, .java_next);
+
+        if (!self.javaSatisfied()) {
+            // No detected runtime can run this version: offer Mojang's own runtime.
+            const busy = self.javaDownloadBusy();
+            var label_buf: [32]u8 = undefined;
+            const text = if (busy)
+                "下载中…"
+            else
+                std.fmt.bufPrint(&label_buf, "下载 Java {d}", .{self.requiredJavaMajor() orelse 0}) catch "下载 Java";
+            const download_rect = Rect{ .x = next_rect.right() + 8 * u, .y = next_rect.y, .w = 116 * u, .h = 32 * u };
+            widgets.button(r, &self.theme, download_rect, text, .accent, .{
+                .hovered = sameHit(self.hot, .java_download),
+                .disabled = busy,
+            }, u);
+            self.pushHit(download_rect, .java_download);
+        } else if (self.runtimes.len > 0) {
+            var counter: [32]u8 = undefined;
+            const text = std.fmt.bufPrint(&counter, "{d} / {d}", .{ self.runtime_index + 1, self.runtimes.len }) catch "";
+            widgets.label(r, &self.theme, .{ .x = next_rect.right() + 8 * u, .y = next_rect.y, .w = 56 * u, .h = 32 * u }, text, tokens.typography.caption, theme_mod.color(p.text_tertiary), u, .left);
+        }
+
+        // ---- diagnostics
+        const diag = Rect{ .x = right_x, .y = java_card.bottom() + gap, .w = left_w, .h = 172 * u };
+        widgets.card(r, &self.theme, diag, u, false);
+        const diag_inner = diag.inset(20 * u);
+        self.cardTitle(r, .{ .x = diag_inner.x, .y = diag_inner.y, .w = diag_inner.w, .h = 22 * u }, "日志与诊断", u);
+
+        self.formLabel(r, .{ .x = diag_inner.x, .y = diag_inner.y + 32 * u, .w = 76 * u, .h = 32 * u }, "级别", u);
+        const levels = [_]struct { index: u8, label: []const u8 }{
+            .{ .index = 0, .label = "调试" },
+            .{ .index = 1, .label = "信息" },
+            .{ .index = 2, .label = "警告" },
+            .{ .index = 3, .label = "错误" },
+        };
+        var lx = diag_inner.x + 76 * u;
+        const level_w = @max(@min((diag_inner.w - 76 * u - 18 * u) / 4, 64 * u), 44 * u);
+        for (levels) |entry| {
+            const rect = Rect{ .x = lx, .y = diag_inner.y + 32 * u, .w = level_w, .h = 32 * u };
+            widgets.button(r, &self.theme, rect, entry.label, if (self.log_level == entry.index) .accent else .standard, .{
+                .hovered = sameHit(self.hot, .{ .log_level = entry.index }),
+            }, u);
+            self.pushHit(rect, .{ .log_level = entry.index });
+            lx += level_w + 6 * u;
+        }
+
+        const export_rect = Rect{ .x = diag_inner.x, .y = diag_inner.bottom() - 32 * u, .w = 140 * u, .h = 32 * u };
+        widgets.button(r, &self.theme, export_rect, "导出诊断包", .standard, .{ .hovered = sameHit(self.hot, .export_diag) }, u);
+        self.pushHit(export_rect, .export_diag);
+
+        self.labelPathElided(
+            r,
+            .{ .x = export_rect.right() + 12 * u, .y = export_rect.y, .w = diag_inner.right() - export_rect.right() - 12 * u, .h = 32 * u },
+            self.launcher_dir,
+            tokens.typography.caption,
+            theme_mod.color(p.text_tertiary),
+            u,
+        );
     }
 
-    const export_rect = Rect{ .x = diag_inner.x, .y = diag_inner.bottom() - 32 * u, .w = 140 * u, .h = 32 * u };
-    widgets.button(r, &self.theme, export_rect, "导出诊断包", .standard, .{ .hovered = sameHit(self.hot, .export_diag) }, u);
-    self.pushHit(export_rect, .export_diag);
+    // ------------------------------------------------------------------- logs page
 
-    self.labelPathElided(
-        r,
-        .{ .x = export_rect.right() + 12 * u, .y = export_rect.y, .w = diag_inner.right() - export_rect.right() - 12 * u, .h = 32 * u },
-        self.launcher_dir,
-        tokens.typography.caption,
-        theme_mod.color(p.text_tertiary),
-        u,
-    );
-}
+    fn paintLogs(self: *App, u: f32, body: Rect) void {
+        self.ensureLogRing();
+        const r = &self.renderer;
+        const p = &self.theme.palette;
 
-// ------------------------------------------------------------------- logs page
+        const card_rect = Rect{ .x = body.x, .y = body.y, .w = body.w, .h = body.h };
+        widgets.card(r, &self.theme, card_rect, u, false);
+        const inner = card_rect.inset(16 * u);
 
-fn paintLogs(self: *App, u: f32, body: Rect) void {
-    self.ensureLogRing();
-    const r = &self.renderer;
-    const p = &self.theme.palette;
+        // Toolbar
+        const bar_h = 32 * u;
+        const clear_rect = Rect{ .x = inner.x, .y = inner.y, .w = 88 * u, .h = bar_h };
+        widgets.button(r, &self.theme, clear_rect, "清空", .standard, .{ .hovered = sameHit(self.hot, .log_clear) }, u);
+        self.pushHit(clear_rect, .log_clear);
 
-    const card_rect = Rect{ .x = body.x, .y = body.y, .w = body.w, .h = body.h };
-    widgets.card(r, &self.theme, card_rect, u, false);
-    const inner = card_rect.inset(16 * u);
+        const auto_rect = Rect{ .x = clear_rect.right() + 10 * u, .y = inner.y, .w = 130 * u, .h = bar_h };
+        widgets.toggleSwitch(r, &self.theme, auto_rect, self.log_autoscroll, .{ .hovered = sameHit(self.hot, .log_autoscroll) }, u);
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = auto_rect.x + 50 * u, .y = auto_rect.y, .w = 120 * u, .h = bar_h },
+            "自动滚动",
+            tokens.typography.body,
+            theme_mod.color(p.text_secondary),
+            u,
+            .left,
+        );
+        self.pushHit(auto_rect, .log_autoscroll);
+        self.pushHit(.{ .x = auto_rect.x + 50 * u, .y = auto_rect.y, .w = 120 * u, .h = bar_h }, .log_autoscroll);
 
-    // Toolbar
-    const bar_h = 32 * u;
-    const clear_rect = Rect{ .x = inner.x, .y = inner.y, .w = 88 * u, .h = bar_h };
-    widgets.button(r, &self.theme, clear_rect, "清空", .standard, .{ .hovered = sameHit(self.hot, .log_clear) }, u);
-    self.pushHit(clear_rect, .log_clear);
+        var count_buf: [64]u8 = undefined;
+        const count_text = std.fmt.bufPrint(&count_buf, "{d} 行 · 滚轮查看", .{self.logCount()}) catch "";
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = inner.right() - 220 * u, .y = inner.y, .w = 220 * u, .h = bar_h },
+            count_text,
+            tokens.typography.caption,
+            theme_mod.color(p.text_tertiary),
+            u,
+            .right,
+        );
 
-    const auto_rect = Rect{ .x = clear_rect.right() + 10 * u, .y = inner.y, .w = 130 * u, .h = bar_h };
-    widgets.toggleSwitch(r, &self.theme, auto_rect, self.log_autoscroll, .{ .hovered = sameHit(self.hot, .log_autoscroll) }, u);
-    widgets.label(
-        r,
-        &self.theme,
-        .{ .x = auto_rect.x + 50 * u, .y = auto_rect.y, .w = 120 * u, .h = bar_h },
-        "自动滚动",
-        tokens.typography.body,
-        theme_mod.color(p.text_secondary),
-        u,
-        .left,
-    );
-    self.pushHit(auto_rect, .log_autoscroll);
-    self.pushHit(.{ .x = auto_rect.x + 50 * u, .y = auto_rect.y, .w = 120 * u, .h = bar_h }, .log_autoscroll);
+        // Log body
+        const log_rect = Rect{
+            .x = inner.x,
+            .y = inner.y + bar_h + 10 * u,
+            .w = inner.w,
+            .h = inner.h - bar_h - 10 * u,
+        };
+        r.fillRound(log_rect, 4 * u, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.25 else 0.04));
 
-    var count_buf: [64]u8 = undefined;
-    const count_text = std.fmt.bufPrint(&count_buf, "{d} 行 · 滚轮查看", .{self.logCount()}) catch "";
-    widgets.label(
-        r,
-        &self.theme,
-        .{ .x = inner.right() - 220 * u, .y = inner.y, .w = 220 * u, .h = bar_h },
-        count_text,
-        tokens.typography.caption,
-        theme_mod.color(p.text_tertiary),
-        u,
-        .right,
-    );
+        const line_h = 18 * u;
+        const visible = @max(@as(usize, @intFromFloat(@floor((log_rect.h - 16 * u) / line_h))), 1);
+        const total = self.logCount();
+        const max_scroll = if (total > visible) total - visible else 0;
+        if (self.log_scroll > max_scroll) self.log_scroll = max_scroll;
+        const first = if (total > visible) total - visible - self.log_scroll else 0;
 
-    // Log body
-    const log_rect = Rect{
-        .x = inner.x,
-        .y = inner.y + bar_h + 10 * u,
-        .w = inner.w,
-        .h = inner.h - bar_h - 10 * u,
-    };
-    r.fillRound(log_rect, 4 * u, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.25 else 0.04));
+        r.pushClip(log_rect);
+        defer r.popClip();
 
-    const line_h = 18 * u;
-    const visible = @max(@as(usize, @intFromFloat(@floor((log_rect.h - 16 * u) / line_h))), 1);
-    const total = self.logCount();
-    const max_scroll = if (total > visible) total - visible else 0;
-    if (self.log_scroll > max_scroll) self.log_scroll = max_scroll;
-    const first = if (total > visible) total - visible - self.log_scroll else 0;
+        var row: usize = 0;
+        while (row < visible) : (row += 1) {
+            const index = first + row;
+            if (index >= total) break;
+            const line = self.logLine(index);
 
-    r.pushClip(log_rect);
-    defer r.popClip();
+            var color_value = p.text_secondary;
+            if (std.mem.indexOf(u8, line, "ERROR") != null) color_value = p.critical;
+            if (std.mem.indexOf(u8, line, "WARN") != null) color_value = p.caution;
+            if (std.mem.indexOf(u8, line, "DEBUG") != null) color_value = p.text_tertiary;
 
-    var row: usize = 0;
-    while (row < visible) : (row += 1) {
-        const index = first + row;
-        if (index >= total) break;
-        const line = self.logLine(index);
+            r.text(line, .{
+                .x = log_rect.x + 12 * u,
+                .y = log_rect.y + 8 * u + @as(f32, @floatFromInt(row)) * line_h,
+                .w = log_rect.w - 28 * u,
+                .h = line_h,
+            }, .{
+                .size = 12 * u,
+                .color = theme_mod.color(color_value),
+                .family = .mono,
+                .vcenter = false,
+            });
+        }
 
-        var color_value = p.text_secondary;
-        if (std.mem.indexOf(u8, line, "ERROR") != null) color_value = p.critical;
-        if (std.mem.indexOf(u8, line, "WARN") != null) color_value = p.caution;
-        if (std.mem.indexOf(u8, line, "DEBUG") != null) color_value = p.text_tertiary;
-
-        r.text(line, .{
-            .x = log_rect.x + 12 * u,
-            .y = log_rect.y + 8 * u + @as(f32, @floatFromInt(row)) * line_h,
-            .w = log_rect.w - 28 * u,
-            .h = line_h,
-        }, .{
-            .size = 12 * u,
-            .color = theme_mod.color(color_value),
-            .family = .mono,
-            .vcenter = false,
-        });
+        widgets.scrollbar(r, &self.theme, log_rect.inset(6 * u), first, visible, total, u);
     }
 
-    widgets.scrollbar(r, &self.theme, log_rect.inset(6 * u), first, visible, total, u);
-}
+    // ------------------------------------------------------------------- launching
 
-// ------------------------------------------------------------------- launching
-
-fn statusText(self: *App) []const u8 {
-    if (self.running and !self.progress.finished) return self.progress.stage.label();
-    if (self.progress.finished) {
-        return if (self.progress.ok) "已完成" else "失败";
-    }
-    return "就绪";
-}
-
-fn statusColor(self: *App) tokens.Rgba {
-    const p = &self.theme.palette;
-    if (self.running and !self.progress.finished) return p.accent.light1;
-    if (self.progress.finished) {
-        return if (self.progress.ok) p.success else p.critical;
-    }
-    return p.text_tertiary;
-}
-
-fn progressFraction(self: *App) f32 {
-    if (self.progress.finished) return if (self.progress.ok) 1 else 0;
-    if (self.progress.total == 0) return 0;
-    return @as(f32, @floatFromInt(self.progress.done)) / @as(f32, @floatFromInt(self.progress.total));
-}
-
-fn startLaunch(self: *App) void {
-    self.startLaunchMode(.play);
-}
-
-/// What the Launcher button does: play for real, or run the whole preparation
-/// and stop before java (`校验并修复`).
-const LaunchMode = enum { play, verify };
-
-fn startLaunchMode(self: *App, mode: LaunchMode) void {
-    if (self.running) return;
-    self.ensureInstances();
-
-    const username = self.username.slice();
-    self.detail_len = 0;
-
-    if (username.len == 0) {
-        self.logger.log(.warn, "launch", "用户名为空", .{});
-        return;
+    fn statusText(self: *App) []const u8 {
+        if (self.running and !self.progress.finished) return self.progress.stage.label();
+        if (self.progress.finished) {
+            return if (self.progress.ok) "已完成" else "失败";
+        }
+        return "就绪";
     }
 
-    // An instance carries its own version, memory, JVM arguments and isolated
-    // game directory; the 主页 fields only drive the first launch, before any
-    // instance exists.
-    const instance = self.selectedInstance();
-    const version_id = if (instance) |inst| inst.version_id else self.version.slice();
-    if (version_id.len == 0) {
-        self.logger.log(.warn, "launch", "版本号为空", .{});
-        self.setDetail("请输入版本号，例如 26.3", .{});
-        return;
+    fn statusColor(self: *App) tokens.Rgba {
+        const p = &self.theme.palette;
+        if (self.running and !self.progress.finished) return p.accent.light1;
+        if (self.progress.finished) {
+            return if (self.progress.ok) p.success else p.critical;
+        }
+        return p.text_tertiary;
     }
 
-    // Validate before spawning the worker so the error is immediate.
-    const json_path = self.dirs.versionJson(version_id) catch null;
-    if (json_path) |path| {
-        defer self.dirs.allocator.free(path);
-        var file = mcl.io_fs.cwd().openFile(path, .{}) catch {
-            self.logger.log(.err, "launch", "找不到版本文件: {s}", .{path});
-            self.setDetail("找不到 {s}/{s}.json", .{ self.dirs.versions, version_id });
+    fn progressFraction(self: *App) f32 {
+        if (self.progress.finished) return if (self.progress.ok) 1 else 0;
+        if (self.progress.total == 0) return 0;
+        return @as(f32, @floatFromInt(self.progress.done)) / @as(f32, @floatFromInt(self.progress.total));
+    }
+
+    fn startLaunch(self: *App) void {
+        self.startLaunchMode(.play);
+    }
+
+    /// What the Launcher button does: play for real, or run the whole preparation
+    /// and stop before java (`校验并修复`).
+    const LaunchMode = enum { play, verify };
+
+    fn startLaunchMode(self: *App, mode: LaunchMode) void {
+        if (self.running) return;
+        self.ensureInstances();
+
+        const username = self.username.slice();
+        self.detail_len = 0;
+
+        if (username.len == 0) {
+            self.logger.log(.warn, "launch", "用户名为空", .{});
+            return;
+        }
+
+        // An instance carries its own version, memory, JVM arguments and isolated
+        // game directory; the 主页 fields only drive the first launch, before any
+        // instance exists.
+        const instance = self.selectedInstance();
+        const version_id = if (instance) |inst| inst.version_id else self.version.slice();
+        if (version_id.len == 0) {
+            self.logger.log(.warn, "launch", "版本号为空", .{});
+            self.setDetail("请输入版本号，例如 26.3", .{});
+            return;
+        }
+
+        // Validate before spawning the worker so the error is immediate.
+        const json_path = self.dirs.versionJson(version_id) catch null;
+        if (json_path) |path| {
+            defer self.dirs.allocator.free(path);
+            var file = mcl.io_fs.cwd().openFile(path, .{}) catch {
+                self.logger.log(.err, "launch", "找不到版本文件: {s}", .{path});
+                self.setDetail("找不到 {s}/{s}.json", .{ self.dirs.versions, version_id });
+                return;
+            };
+            file.close();
+        }
+
+        var args = WorkerArgs{
+            .app = self,
+            .username = self.allocator.dupe(u8, username) catch return,
+            .version_id = undefined,
+            .check_assets = if (instance) |inst| inst.check_assets else self.config.check_assets,
+            .dry_run = mode == .verify,
+        };
+        args.version_id = self.allocator.dupe(u8, version_id) catch {
+            self.allocator.free(args.username);
             return;
         };
-        file.close();
-    }
 
-    var args = WorkerArgs{
-        .app = self,
-        .username = self.allocator.dupe(u8, username) catch return,
-        .version_id = undefined,
-        .check_assets = if (instance) |inst| inst.check_assets else self.config.check_assets,
-        .dry_run = mode == .verify,
-    };
-    args.version_id = self.allocator.dupe(u8, version_id) catch {
-        self.allocator.free(args.username);
-        return;
-    };
+        const jvm_source = if (instance) |inst|
+            (if (inst.jvm_args.len > 0) inst.jvm_args else self.config.jvm_args)
+        else
+            self.config.jvm_args;
+        if (jvm_source.len > 0) args.jvm_args = self.allocator.dupe(u8, jvm_source) catch "";
 
-    const jvm_source = if (instance) |inst|
-        (if (inst.jvm_args.len > 0) inst.jvm_args else self.config.jvm_args)
-    else
-        self.config.jvm_args;
-    if (jvm_source.len > 0) args.jvm_args = self.allocator.dupe(u8, jvm_source) catch "";
-
-    if (instance) |inst| {
-        if (self.store) |*store| args.game_dir = inst.minecraftDir(self.allocator, store.root) catch null;
-        if (inst.java_path.len > 0) args.java_path = self.allocator.dupe(u8, inst.java_path) catch null;
-        if (inst.memory_mb > 0) args.memory_mb = inst.memory_mb;
-    }
-    if (args.java_path == null and self.config.java_path.len > 0) {
-        args.java_path = self.allocator.dupe(u8, self.config.java_path) catch null;
-    }
-    if (args.memory_mb == null) args.memory_mb = self.config.memory_mb;
-
-    self.progress.mutex.lock();
-    self.progress.reset();
-    self.progress.mutex.unlock();
-
-    self.logger.log(.info, "launch", "{s} {s}（离线用户 {s}）", .{
-        if (mode == .verify) "校验" else "启动",
-        version_id,
-        username,
-    });
-    self.running = true;
-    self.last_stage = .idle;
-    self.last_message_len = 0;
-
-    const thread = std.Thread.spawn(.{}, workerMain, .{args}) catch |err| {
-        args.deinit(self.allocator);
-        self.running = false;
-        self.logger.log(.err, "launch", "无法创建启动线程: {s}", .{@errorName(err)});
-        return;
-    };
-    thread.detach();
-    self.invalidate();
-}
-
-/// Stop a running game by pid. The worker thread owns the child handle and
-/// reaps it via `child.wait()`, so terminating by pid keeps the termination
-/// path entirely out of the worker and cannot race with it.
-fn terminateGame(self: *App) void {
-    const pid = self.game_pid;
-    if (pid == 0) return;
-
-    // PROCESS_TERMINATE; no inherit.
-    const handle = c.OpenProcess(0x0001, 0, pid);
-    if (handle == null) {
-        self.logger.log(.err, "launch", "无法结束游戏进程 {d}（已退出或权限不足）", .{pid});
-        return;
-    }
-    defer _ = c.CloseHandle(handle);
-
-    if (c.TerminateProcess(handle, 1) == 0) {
-        self.logger.log(.err, "launch", "结束游戏进程 {d} 失败", .{pid});
-        return;
-    }
-    self.logger.log(.warn, "launch", "已结束游戏进程 {d}", .{pid});
-    self.invalidate();
-}
-
-fn pollWorker(self: *App) void {
-    if (!self.running) return;
-
-    self.progress.mutex.lock();
-    const stage = self.progress.stage;
-    const finished = self.progress.finished;
-    const ok = self.progress.ok;
-    const done = self.progress.done;
-    const total = self.progress.total;
-    const message_len = self.progress.message_len;
-    const message_copy = self.progress.message_buf;
-    const game_pid = self.progress.game_pid;
-    const exit_code = self.progress.exit_code;
-    self.progress.mutex.unlock();
-
-    self.game_pid = game_pid;
-
-    if (stage != self.last_stage and stage != .idle) {
-        self.last_stage = stage;
-        self.logger.log(.info, "stage", "{s}", .{stage.label()});
-    }
-
-    if (message_len != self.last_message_len) {
-        self.last_message_len = message_len;
-        // Message text comes from the worker; keep a copy for the status line.
-        self.setDetail("{s}", .{message_copy[0..@min(message_len, message_copy.len)]});
-    } else if (total > 0 and !finished) {
-        const mib = @as(f64, @floatFromInt(done)) / (1024.0 * 1024.0);
-        const total_mib = @as(f64, @floatFromInt(total)) / (1024.0 * 1024.0);
-        const percent = if (total == 0) 0 else done * 100 / total;
-        self.setDetail("{d:.1} / {d:.1} MiB（{d}%）", .{ mib, total_mib, percent });
-    }
-
-    if (finished) {
-        self.running = false;
-        if (ok) {
-            self.logger.log(.info, "launch", "启动流程完成", .{});
-            // A non-zero exit usually means a crash; the game writes its own
-            // report, so point at the folder instead of guessing.
-            if (exit_code > 0) {
-                self.logger.log(.warn, "launch", "游戏以退出码 {d} 结束，请查看 crash-reports 目录", .{exit_code});
-                self.reportCrashFiles();
-            }
-        } else {
-            self.logger.log(.err, "launch", "启动流程失败", .{});
+        if (instance) |inst| {
+            if (self.store) |*store| args.game_dir = inst.minecraftDir(self.allocator, store.root) catch null;
+            if (inst.java_path.len > 0) args.java_path = self.allocator.dupe(u8, inst.java_path) catch null;
+            if (inst.memory_mb > 0) args.memory_mb = inst.memory_mb;
         }
-    }
-    self.invalidate();
-}
-
-/// Lists the newest file in `<game dir>/crash-reports`, if the game left one.
-fn reportCrashFiles(self: *App) void {
-    const game_dir = blk: {
-        if (self.selectedInstance()) |inst| {
-            if (self.store) |*store| {
-                if (inst.minecraftDir(self.allocator, store.root)) |dir| {
-                    break :blk dir;
-                } else |_| {}
-            }
+        if (args.java_path == null and self.config.java_path.len > 0) {
+            args.java_path = self.allocator.dupe(u8, self.config.java_path) catch null;
         }
-        break :blk self.allocator.dupe(u8, self.dirs.root) catch return;
-    };
-    defer self.allocator.free(game_dir);
+        if (args.memory_mb == null) args.memory_mb = self.config.memory_mb;
 
-    const path = std.fs.path.join(self.allocator, &.{ game_dir, "crash-reports" }) catch return;
-    defer self.allocator.free(path);
+        self.progress.mutex.lock();
+        self.progress.reset();
+        self.progress.mutex.unlock();
 
-    var dir = mcl.io_fs.cwd().openDir(path, .{ .iterate = true }) catch {
-        self.logger.log(.info, "launch", "没有找到 crash-reports 目录", .{});
-        return;
-    };
-    defer dir.close();
+        self.logger.log(.info, "launch", "{s} {s}（离线用户 {s}）", .{
+            if (mode == .verify) "校验" else "启动",
+            version_id,
+            username,
+        });
+        self.running = true;
+        self.last_stage = .idle;
+        self.last_message_len = 0;
 
-    var newest: ?[]const u8 = null;
-    // std.Io.File.Stat.mtime is an Io.Timestamp (nanoseconds), not an int.
-    var newest_ns: i96 = 0;
-    defer if (newest) |name| self.allocator.free(name);
-
-    var iterator = dir.iterate();
-    while (iterator.next() catch null) |entry| {
-        if (entry.kind != .file) continue;
-        const stat = dir.statFile(entry.name) catch continue;
-        const stamp = stat.mtime.nanoseconds;
-        if (newest == null or stamp > newest_ns) {
-            if (newest) |old| self.allocator.free(old);
-            newest = self.allocator.dupe(u8, entry.name) catch null;
-            newest_ns = stamp;
-        }
+        const thread = std.Thread.spawn(.{}, workerMain, .{args}) catch |err| {
+            args.deinit(self.allocator);
+            self.running = false;
+            self.logger.log(.err, "launch", "无法创建启动线程: {s}", .{@errorName(err)});
+            return;
+        };
+        thread.detach();
+        self.invalidate();
     }
-    if (newest) |name| self.logger.log(.warn, "launch", "崩溃报告: {s}", .{name});
-}
 
-fn setDetail(self: *App, comptime fmt: []const u8, args: anytype) void {
-    const text = std.fmt.bufPrint(&self.detail_buf, fmt, args) catch "";
-    self.detail_len = text.len;
-}
+    /// Stop a running game by pid. The worker thread owns the child handle and
+    /// reaps it via `child.wait()`, so terminating by pid keeps the termination
+    /// path entirely out of the worker and cannot race with it.
+    fn terminateGame(self: *App) void {
+        const pid = self.game_pid;
+        if (pid == 0) return;
 
-// --------------------------------------------------------------------- input
+        // PROCESS_TERMINATE; no inherit.
+        const handle = c.OpenProcess(0x0001, 0, pid);
+        if (handle == null) {
+            self.logger.log(.err, "launch", "无法结束游戏进程 {d}（已退出或权限不足）", .{pid});
+            return;
+        }
+        defer _ = c.CloseHandle(handle);
 
-fn activate(self: *App, hit: Hit) void {
-    switch (hit) {
-        .back => {
-            const last = self.history.pop() orelse {
-                self.invalidate();
-                return;
-            };
-            self.page = last;
-            self.focus = .none;
-            switch (last) {
-                .settings => self.ensureRuntimes(),
-                .instances => self.ensureInstances(),
-                .logs => self.ensureLogRing(),
-                else => {},
-            }
-            self.invalidate();
-        },
-        .hamburger => {
-            self.nav_expanded = !self.nav_expanded;
-            self.focus = .none;
-            self.invalidate();
-        },
-        .cap_min => {
-            _ = c.ShowWindow(self.hwnd, c.SW_MINIMIZE);
-        },
-        .cap_max => {
-            if (c.IsZoomed(self.hwnd) != 0) {
-                _ = c.ShowWindow(self.hwnd, c.SW_RESTORE);
+        if (c.TerminateProcess(handle, 1) == 0) {
+            self.logger.log(.err, "launch", "结束游戏进程 {d} 失败", .{pid});
+            return;
+        }
+        self.logger.log(.warn, "launch", "已结束游戏进程 {d}", .{pid});
+        self.invalidate();
+    }
+
+    fn pollWorker(self: *App) void {
+        if (!self.running) return;
+
+        self.progress.mutex.lock();
+        const stage = self.progress.stage;
+        const finished = self.progress.finished;
+        const ok = self.progress.ok;
+        const done = self.progress.done;
+        const total = self.progress.total;
+        const message_len = self.progress.message_len;
+        const message_copy = self.progress.message_buf;
+        const game_pid = self.progress.game_pid;
+        const exit_code = self.progress.exit_code;
+        self.progress.mutex.unlock();
+
+        self.game_pid = game_pid;
+
+        if (stage != self.last_stage and stage != .idle) {
+            self.last_stage = stage;
+            self.logger.log(.info, "stage", "{s}", .{stage.label()});
+        }
+
+        if (message_len != self.last_message_len) {
+            self.last_message_len = message_len;
+            // Message text comes from the worker; keep a copy for the status line.
+            self.setDetail("{s}", .{message_copy[0..@min(message_len, message_copy.len)]});
+        } else if (total > 0 and !finished) {
+            const mib = @as(f64, @floatFromInt(done)) / (1024.0 * 1024.0);
+            const total_mib = @as(f64, @floatFromInt(total)) / (1024.0 * 1024.0);
+            const percent = if (total == 0) 0 else done * 100 / total;
+            self.setDetail("{d:.1} / {d:.1} MiB（{d}%）", .{ mib, total_mib, percent });
+        }
+
+        if (finished) {
+            self.running = false;
+            if (ok) {
+                self.logger.log(.info, "launch", "启动流程完成", .{});
+                // A non-zero exit usually means a crash; the game writes its own
+                // report, so point at the folder instead of guessing.
+                if (exit_code > 0) {
+                    self.logger.log(.warn, "launch", "游戏以退出码 {d} 结束，请查看 crash-reports 目录", .{exit_code});
+                    self.reportCrashFiles();
+                }
             } else {
-                _ = c.ShowWindow(self.hwnd, c.SW_MAXIMIZE);
+                self.logger.log(.err, "launch", "启动流程失败", .{});
             }
-        },
-        .cap_close => {
-            c.PostQuitMessage(0);
-        },
-        .nav => |page| {
-            if (self.page != page) {
-                // Back navigation pops instead of pushing, so the stack holds
-                // only real forward transitions. Keep it bounded anyway.
-                if (self.history.items.len >= 64) {
-                    std.mem.copyForwards(Page, self.history.items[0 .. self.history.items.len - 1], self.history.items[1..]);
-                    self.history.items[self.history.items.len - 1] = self.page;
-                } else {
-                    self.history.append(self.allocator, self.page) catch {};
+        }
+        self.invalidate();
+    }
+
+    /// Lists the newest file in `<game dir>/crash-reports`, if the game left one.
+    fn reportCrashFiles(self: *App) void {
+        const game_dir = blk: {
+            if (self.selectedInstance()) |inst| {
+                if (self.store) |*store| {
+                    if (inst.minecraftDir(self.allocator, store.root)) |dir| {
+                        break :blk dir;
+                    } else |_| {}
                 }
             }
-            self.page = page;
+            break :blk self.allocator.dupe(u8, self.dirs.root) catch return;
+        };
+        defer self.allocator.free(game_dir);
+
+        const path = std.fs.path.join(self.allocator, &.{ game_dir, "crash-reports" }) catch return;
+        defer self.allocator.free(path);
+
+        var dir = mcl.io_fs.cwd().openDir(path, .{ .iterate = true }) catch {
+            self.logger.log(.info, "launch", "没有找到 crash-reports 目录", .{});
+            return;
+        };
+        defer dir.close();
+
+        var newest: ?[]const u8 = null;
+        // std.Io.File.Stat.mtime is an Io.Timestamp (nanoseconds), not an int.
+        var newest_ns: i96 = 0;
+        defer if (newest) |name| self.allocator.free(name);
+
+        var iterator = dir.iterate();
+        while (iterator.next() catch null) |entry| {
+            if (entry.kind != .file) continue;
+            const stat = dir.statFile(entry.name) catch continue;
+            const stamp = stat.mtime.nanoseconds;
+            if (newest == null or stamp > newest_ns) {
+                if (newest) |old| self.allocator.free(old);
+                newest = self.allocator.dupe(u8, entry.name) catch null;
+                newest_ns = stamp;
+            }
+        }
+        if (newest) |name| self.logger.log(.warn, "launch", "崩溃报告: {s}", .{name});
+    }
+
+    fn setDetail(self: *App, comptime fmt: []const u8, args: anytype) void {
+        const text = std.fmt.bufPrint(&self.detail_buf, fmt, args) catch "";
+        self.detail_len = text.len;
+    }
+
+    // --------------------------------------------------------------------- input
+
+    fn activate(self: *App, hit: Hit) void {
+        switch (hit) {
+            .back => {
+                const last = self.history.pop() orelse {
+                    self.invalidate();
+                    return;
+                };
+                self.page = last;
+                self.focus = .none;
+                switch (last) {
+                    .settings => self.ensureRuntimes(),
+                    .instances => self.ensureInstances(),
+                    .logs => self.ensureLogRing(),
+                    else => {},
+                }
+                self.invalidate();
+            },
+            .hamburger => {
+                self.nav_expanded = !self.nav_expanded;
+                self.focus = .none;
+                self.invalidate();
+            },
+            .cap_min => {
+                _ = c.ShowWindow(self.hwnd, c.SW_MINIMIZE);
+            },
+            .cap_max => {
+                if (c.IsZoomed(self.hwnd) != 0) {
+                    _ = c.ShowWindow(self.hwnd, c.SW_RESTORE);
+                } else {
+                    _ = c.ShowWindow(self.hwnd, c.SW_MAXIMIZE);
+                }
+            },
+            .cap_close => {
+                c.PostQuitMessage(0);
+            },
+            .nav => |page| {
+                if (self.page != page) {
+                    // Back navigation pops instead of pushing, so the stack holds
+                    // only real forward transitions. Keep it bounded anyway.
+                    if (self.history.items.len >= 64) {
+                        std.mem.copyForwards(Page, self.history.items[0 .. self.history.items.len - 1], self.history.items[1..]);
+                        self.history.items[self.history.items.len - 1] = self.page;
+                    } else {
+                        self.history.append(self.allocator, self.page) catch {};
+                    }
+                }
+                self.page = page;
+                self.focus = .none;
+                switch (page) {
+                    .settings => self.ensureRuntimes(),
+                    .instances => self.ensureInstances(),
+                    .logs => self.ensureLogRing(),
+                    else => {},
+                }
+                self.invalidate();
+            },
+            .launch, .instance_launch => self.startLaunch(),
+            .instance_verify => self.startLaunchMode(.verify),
+            .cancel => if (self.game_pid != 0) self.terminateGame() else self.progress.requestCancel(),
+            .username => {
+                self.focus = .username;
+                self.username.caret = self.username.len;
+                self.invalidate();
+            },
+            .version => {
+                self.focus = .version;
+                self.version.caret = self.version.len;
+                self.invalidate();
+            },
+            .game_root => {
+                self.focus = .game_root;
+                self.game_root.caret = self.game_root.len;
+                self.invalidate();
+            },
+            .memory => {
+                self.focus = .memory;
+                self.memory.caret = self.memory.len;
+                self.invalidate();
+            },
+            .instance_name => {
+                self.focus = .instance_name;
+                self.instance_name.caret = self.instance_name.len;
+                self.invalidate();
+            },
+            .instance_jvm => {
+                self.focus = .instance_jvm;
+                self.instance_jvm.caret = self.instance_jvm.len;
+                self.invalidate();
+            },
+            .jvm_args => {
+                self.focus = .jvm_args;
+                self.jvm_args.caret = self.jvm_args.len;
+                self.invalidate();
+            },
+            .theme => |request| {
+                self.theme.setRequest(request);
+                system.setDarkTitleBar(self.hwnd, self.theme.isDark());
+                self.saveConfig();
+                self.invalidate();
+            },
+            .check_assets => {
+                self.config.check_assets = !self.config.check_assets;
+                self.saveConfig();
+                self.invalidate();
+            },
+            .export_diag => {
+                const out = std.fs.path.join(self.allocator, &.{ self.launcher_dir, "diagnostics.txt" }) catch return;
+                defer self.allocator.free(out);
+                const log_path = std.fs.path.join(self.allocator, &.{ self.launcher_dir, "launcher.log" }) catch return;
+                defer self.allocator.free(log_path);
+                logging.exportDiagnostics(self.allocator, out, self.config_path, log_path) catch |err| {
+                    self.logger.log(.err, "diag", "导出失败: {s}", .{@errorName(err)});
+                    self.invalidate();
+                    return;
+                };
+                self.logger.log(.info, "diag", "诊断包已导出: {s}", .{out});
+                self.invalidate();
+            },
+            .refind_java => {
+                self.refreshJava() catch {};
+                self.invalidate();
+            },
+            .java_download => self.startJavaDownload(),
+            .java_prev => self.cycleRuntime(-1),
+            .java_next => self.cycleRuntime(1),
+            .log_level => |level| {
+                self.log_level = level;
+                self.logger.setMinLevel(@fromBackingInt(@intCast(@min(level, 3))));
+                self.saveConfig();
+                self.invalidate();
+            },
+            .version_row => |index| {
+                if (index < self.version_ids.items.len) {
+                    self.version_index = index;
+                    self.version.set(self.version_ids.items[index]);
+                    self.invalidate();
+                }
+            },
+            .version_launch => {
+                if (self.version_index < self.version_ids.items.len) {
+                    self.version.set(self.version_ids.items[self.version_index]);
+                    self.startLaunchMode(.play);
+                }
+            },
+            .version_verify => {
+                if (self.version_index < self.version_ids.items.len) {
+                    self.version.set(self.version_ids.items[self.version_index]);
+                    self.startLaunchMode(.verify);
+                }
+            },
+            .version_new_instance => {
+                if (self.version_index < self.version_ids.items.len) {
+                    self.version.set(self.version_ids.items[self.version_index]);
+                    self.createInstance();
+                    self.page = .instances;
+                    self.invalidate();
+                }
+            },
+            .instance => |index| {
+                if (index < self.instances.len) {
+                    self.selected_instance = index;
+                    const inst = &self.instances[index];
+                    self.version.set(inst.version_id);
+                    self.instance_name.set(inst.name);
+                    self.instance_jvm.set(inst.jvm_args);
+                    self.setConfigString(&self.config.selected_instance, inst.id);
+                    self.saveConfig();
+                    self.invalidate();
+                }
+            },
+            .instance_default => {
+                if (self.selectedInstance()) |inst| {
+                    self.setConfigString(&self.config.selected_instance, inst.id);
+                    self.saveConfig();
+                    self.logger.log(.info, "instances", "默认实例: {s}", .{inst.name});
+                    self.invalidate();
+                }
+            },
+            .instance_new => self.createInstance(),
+            .instance_duplicate => self.duplicateSelectedInstance(),
+            .instance_folder => self.openInstanceFolder(),
+            .version_folder => self.openVersionFolder(),
+            .instance_delete => self.deleteSelectedInstance(),
+            .instance_memory_dec => self.instanceMemoryStep(-1),
+            .instance_memory_inc => self.instanceMemoryStep(1),
+            .instance_java_prev => self.instanceJavaStep(-1),
+            .instance_java_next => self.instanceJavaStep(1),
+            .instance_check => self.instanceToggleCheck(),
+            .log_clear => {
+                if (self.log_ring) |ring| {
+                    ring.mutex.lock();
+                    ring.head = 0;
+                    ring.count = 0;
+                    ring.mutex.unlock();
+                }
+                self.invalidate();
+            },
+            .log_autoscroll => {
+                self.log_autoscroll = !self.log_autoscroll;
+                self.invalidate();
+            },
+            .memory_dec => self.adjustMemory(-512),
+            .memory_inc => self.adjustMemory(512),
+        }
+    }
+
+    fn adjustMemory(self: *App, delta: i32) void {
+        const current: i32 = @intCast(self.memory.toInt() orelse self.config.memory_mb);
+        var next = current + delta;
+        next = @max(next, @as(i32, @intCast(config_mod.min_memory_mb)));
+        next = @min(next, @as(i32, @intCast(config_mod.max_memory_mb)));
+
+        var buf: [16]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{d}", .{@as(u32, @intCast(next))}) catch return;
+        self.memory.set(text);
+        self.config.memory_mb = @intCast(next);
+        self.saveConfig();
+        self.invalidate();
+    }
+
+    fn commitField(self: *App, focus: Focus) void {
+        switch (focus) {
+            .game_root => {
+                // Re-point the directories when the user finishes editing the path.
+                const new_root = self.game_root.slice();
+                if (new_root.len == 0 or std.mem.eql(u8, new_root, self.dirs.root)) return;
+                const dirs = paths.GameDirs.init(self.allocator, new_root) catch return;
+                self.dirs.deinit();
+                self.dirs = dirs;
+                self.setConfigString(&self.config.game_root, self.dirs.root);
+                self.saveConfig();
+                self.logger.log(.info, "config", "游戏目录改为 {s}", .{self.dirs.root});
+            },
+            .memory => {
+                if (self.memory.toInt()) |value| {
+                    self.config.memory_mb = std.math.clamp(value, config_mod.min_memory_mb, config_mod.max_memory_mb);
+                }
+                self.resetMemoryField() catch {};
+                self.saveConfig();
+            },
+            .username, .version => {
+                self.setConfigString(&self.config.username, self.username.slice());
+                self.saveConfig();
+            },
+            .instance_name => self.renameSelectedInstance(),
+            .instance_jvm => self.saveSelectedJvmArgs(),
+            .jvm_args => {
+                self.setConfigString(&self.config.jvm_args, self.jvm_args.slice());
+                self.saveConfig();
+            },
+            .none => {},
+        }
+    }
+
+    fn focusedField(self: *App) ?*TextField {
+        return switch (self.focus) {
+            .username => &self.username,
+            .version => &self.version,
+            .game_root => &self.game_root,
+            .memory => &self.memory,
+            .instance_name => &self.instance_name,
+            .instance_jvm => &self.instance_jvm,
+            .jvm_args => &self.jvm_args,
+            .none => null,
+        };
+    }
+
+    fn cycleFocus(self: *App) void {
+        self.focus = switch (self.focus) {
+            .none => .username,
+            .username => .version,
+            .version => .game_root,
+            .game_root => .memory,
+            .memory => .instance_name,
+            .instance_name => .instance_jvm,
+            .instance_jvm => .jvm_args,
+            .jvm_args => .none,
+        };
+        if (self.focusedField()) |field| field.caret = field.len;
+        self.invalidate();
+    }
+
+    fn onKeyDown(self: *App, vk: usize) void {
+        const ctrl = (@as(u16, @bitCast(c.GetKeyState(c.VK_CONTROL))) & 0x8000) != 0;
+
+        if (vk == c.VK_TAB) {
+            self.cycleFocus();
+            return;
+        }
+        if (vk == c.VK_RETURN) {
+            if (self.focus != .none) self.commitField(self.focus);
+            self.startLaunch();
+            return;
+        }
+        if (vk == c.VK_ESCAPE) {
             self.focus = .none;
-            switch (page) {
-                .settings => self.ensureRuntimes(),
-                .instances => self.ensureInstances(),
-                .logs => self.ensureLogRing(),
-                else => {},
-            }
             self.invalidate();
-        },
-        .launch, .instance_launch => self.startLaunch(),
-        .instance_verify => self.startLaunchMode(.verify),
-        .cancel => if (self.game_pid != 0) self.terminateGame() else self.progress.requestCancel(),
-        .username => {
-            self.focus = .username;
-            self.username.caret = self.username.len;
+            return;
+        }
+        if (vk == 0x56 and ctrl) {
+            if (self.focusedField()) |field| pasteInto(field) catch {};
             self.invalidate();
-        },
-        .version => {
-            self.focus = .version;
-            self.version.caret = self.version.len;
-            self.invalidate();
-        },
-        .game_root => {
-            self.focus = .game_root;
-            self.game_root.caret = self.game_root.len;
-            self.invalidate();
-        },
-        .memory => {
-            self.focus = .memory;
-            self.memory.caret = self.memory.len;
-            self.invalidate();
-        },
-        .instance_name => {
-            self.focus = .instance_name;
-            self.instance_name.caret = self.instance_name.len;
-            self.invalidate();
-        },
-        .instance_jvm => {
-            self.focus = .instance_jvm;
-            self.instance_jvm.caret = self.instance_jvm.len;
-            self.invalidate();
-        },
-        .jvm_args => {
-            self.focus = .jvm_args;
-            self.jvm_args.caret = self.jvm_args.len;
-            self.invalidate();
-        },
-        .theme => |request| {
-            self.theme.setRequest(request);
-            system.setDarkTitleBar(self.hwnd, self.theme.isDark());
-            self.saveConfig();
-            self.invalidate();
-        },
-        .check_assets => {
-            self.config.check_assets = !self.config.check_assets;
-            self.saveConfig();
-            self.invalidate();
-        },
-        .export_diag => {
-            const out = std.fs.path.join(self.allocator, &.{ self.launcher_dir, "diagnostics.txt" }) catch return;
-            defer self.allocator.free(out);
-            const log_path = std.fs.path.join(self.allocator, &.{ self.launcher_dir, "launcher.log" }) catch return;
-            defer self.allocator.free(log_path);
-            logging.exportDiagnostics(self.allocator, out, self.config_path, log_path) catch |err| {
-                self.logger.log(.err, "diag", "导出失败: {s}", .{@errorName(err)});
-                self.invalidate();
-                return;
-            };
-            self.logger.log(.info, "diag", "诊断包已导出: {s}", .{out});
-            self.invalidate();
-        },
-        .refind_java => {
-            self.refreshJava() catch {};
-            self.invalidate();
-        },
-        .java_download => self.startJavaDownload(),
-        .java_prev => self.cycleRuntime(-1),
-        .java_next => self.cycleRuntime(1),
-        .log_level => |level| {
-            self.log_level = level;
-            self.logger.setMinLevel(@enumFromInt(@min(level, 3)));
-            self.saveConfig();
-            self.invalidate();
-        },
-        .version_row => |index| {
-            if (index < self.version_ids.items.len) {
-                self.version_index = index;
-                self.version.set(self.version_ids.items[index]);
-                self.invalidate();
-            }
-        },
-        .version_launch => {
-            if (self.version_index < self.version_ids.items.len) {
-                self.version.set(self.version_ids.items[self.version_index]);
-                self.startLaunchMode(.play);
-            }
-        },
-        .version_verify => {
-            if (self.version_index < self.version_ids.items.len) {
-                self.version.set(self.version_ids.items[self.version_index]);
-                self.startLaunchMode(.verify);
-            }
-        },
-        .version_new_instance => {
-            if (self.version_index < self.version_ids.items.len) {
-                self.version.set(self.version_ids.items[self.version_index]);
-                self.createInstance();
-                self.page = .instances;
-                self.invalidate();
-            }
-        },
-        .instance => |index| {
-            if (index < self.instances.len) {
-                self.selected_instance = index;
-                const inst = &self.instances[index];
-                self.version.set(inst.version_id);
-                self.instance_name.set(inst.name);
-                self.instance_jvm.set(inst.jvm_args);
-                self.setConfigString(&self.config.selected_instance, inst.id);
-                self.saveConfig();
-                self.invalidate();
-            }
-        },
-        .instance_default => {
-            if (self.selectedInstance()) |inst| {
-                self.setConfigString(&self.config.selected_instance, inst.id);
-                self.saveConfig();
-                self.logger.log(.info, "instances", "默认实例: {s}", .{inst.name});
-                self.invalidate();
-            }
-        },
-        .instance_new => self.createInstance(),
-        .instance_duplicate => self.duplicateSelectedInstance(),
-        .instance_folder => self.openInstanceFolder(),
-        .version_folder => self.openVersionFolder(),
-        .instance_delete => self.deleteSelectedInstance(),
-        .instance_memory_dec => self.instanceMemoryStep(-1),
-        .instance_memory_inc => self.instanceMemoryStep(1),
-        .instance_java_prev => self.instanceJavaStep(-1),
-        .instance_java_next => self.instanceJavaStep(1),
-        .instance_check => self.instanceToggleCheck(),
-        .log_clear => {
-            if (self.log_ring) |ring| {
-                ring.mutex.lock();
-                ring.head = 0;
-                ring.count = 0;
-                ring.mutex.unlock();
-            }
-            self.invalidate();
-        },
-        .log_autoscroll => {
-            self.log_autoscroll = !self.log_autoscroll;
-            self.invalidate();
-        },
-        .memory_dec => self.adjustMemory(-512),
-        .memory_inc => self.adjustMemory(512),
-    }
-}
+            return;
+        }
 
-fn adjustMemory(self: *App, delta: i32) void {
-    const current: i32 = @intCast(self.memory.toInt() orelse self.config.memory_mb);
-    var next = current + delta;
-    next = @max(next, @as(i32, @intCast(config_mod.min_memory_mb)));
-    next = @min(next, @as(i32, @intCast(config_mod.max_memory_mb)));
-
-    var buf: [16]u8 = undefined;
-    const text = std.fmt.bufPrint(&buf, "{d}", .{@as(u32, @intCast(next))}) catch return;
-    self.memory.set(text);
-    self.config.memory_mb = @intCast(next);
-    self.saveConfig();
-    self.invalidate();
-}
-
-fn commitField(self: *App, focus: Focus) void {
-    switch (focus) {
-        .game_root => {
-            // Re-point the directories when the user finishes editing the path.
-            const new_root = self.game_root.slice();
-            if (new_root.len == 0 or std.mem.eql(u8, new_root, self.dirs.root)) return;
-            const dirs = paths.GameDirs.init(self.allocator, new_root) catch return;
-            self.dirs.deinit();
-            self.dirs = dirs;
-            self.setConfigString(&self.config.game_root, self.dirs.root);
-            self.saveConfig();
-            self.logger.log(.info, "config", "游戏目录改为 {s}", .{self.dirs.root});
-        },
-        .memory => {
-            if (self.memory.toInt()) |value| {
-                self.config.memory_mb = std.math.clamp(value, config_mod.min_memory_mb, config_mod.max_memory_mb);
-            }
-            self.resetMemoryField() catch {};
-            self.saveConfig();
-        },
-        .username, .version => {
-            self.setConfigString(&self.config.username, self.username.slice());
-            self.saveConfig();
-        },
-        .instance_name => self.renameSelectedInstance(),
-        .instance_jvm => self.saveSelectedJvmArgs(),
-        .jvm_args => {
-            self.setConfigString(&self.config.jvm_args, self.jvm_args.slice());
-            self.saveConfig();
-        },
-        .none => {},
-    }
-}
-
-fn focusedField(self: *App) ?*TextField {
-    return switch (self.focus) {
-        .username => &self.username,
-        .version => &self.version,
-        .game_root => &self.game_root,
-        .memory => &self.memory,
-        .instance_name => &self.instance_name,
-        .instance_jvm => &self.instance_jvm,
-        .jvm_args => &self.jvm_args,
-        .none => null,
-    };
-}
-
-fn cycleFocus(self: *App) void {
-    self.focus = switch (self.focus) {
-        .none => .username,
-        .username => .version,
-        .version => .game_root,
-        .game_root => .memory,
-        .memory => .instance_name,
-        .instance_name => .instance_jvm,
-        .instance_jvm => .jvm_args,
-        .jvm_args => .none,
-    };
-    if (self.focusedField()) |field| field.caret = field.len;
-    self.invalidate();
-}
-
-fn onKeyDown(self: *App, vk: usize) void {
-    const ctrl = (@as(u16, @bitCast(c.GetKeyState(c.VK_CONTROL))) & 0x8000) != 0;
-
-    if (vk == c.VK_TAB) {
-        self.cycleFocus();
-        return;
-    }
-    if (vk == c.VK_RETURN) {
-        if (self.focus != .none) self.commitField(self.focus);
-        self.startLaunch();
-        return;
-    }
-    if (vk == c.VK_ESCAPE) {
-        self.focus = .none;
+        const field = self.focusedField() orelse return;
+        switch (vk) {
+            c.VK_BACK => field.backspace(),
+            c.VK_DELETE => field.deleteForward(),
+            c.VK_LEFT => {
+                field.caret = field.prevBoundary();
+            },
+            c.VK_RIGHT => {
+                field.caret = field.nextBoundary();
+            },
+            c.VK_HOME => field.caret = 0,
+            c.VK_END => field.caret = field.len,
+            else => return,
+        }
         self.invalidate();
-        return;
     }
-    if (vk == 0x56 and ctrl) {
-        if (self.focusedField()) |field| pasteInto(field) catch {};
+
+    fn pasteInto(field: *TextField) !void {
+        const text = readClipboardText() orelse return;
+        defer std.heap.page_allocator.free(text);
+        for (text) |ch| {
+            if (ch >= 32 and ch < 127) field.insert(ch);
+        }
+    }
+
+    fn readClipboardText() ?[]u8 {
+        if (c.OpenClipboard(null) == 0) return null;
+        defer _ = c.CloseClipboard();
+
+        const data = c.GetClipboardData(c.CF_UNICODETEXT);
+        if (data == null) return null;
+        const ptr = c.GlobalLock(data) orelse return null;
+        defer _ = c.GlobalUnlock(data);
+
+        const wide: [*:0]const u16 = @ptrCast(@alignCast(ptr));
+        return std.unicode.utf16LeToUtf8Alloc(std.heap.page_allocator, std.mem.span(wide)) catch null;
+    }
+
+    /// `unit` is one UTF-16 code unit from WM_CHAR, so CJK input (and anything
+    /// outside Latin-1, which is most of the world) reaches the buffer as UTF-8.
+    /// Surrogate pairs are held until their low half arrives.
+    fn onChar(self: *App, unit: u16) void {
+        const field = self.focusedField() orelse return;
+        // Version ids are ASCII: a CJK character there can only be a mistake.
+        if (self.focus == .version and unit > 126) return;
+        field.insertCodeUnit(unit, &self.pending_high_surrogate);
         self.invalidate();
-        return;
     }
 
-    const field = self.focusedField() orelse return;
-    switch (vk) {
-        c.VK_BACK => field.backspace(),
-        c.VK_DELETE => field.deleteForward(),
-        c.VK_LEFT => {
-            field.caret = field.prevBoundary();
-        },
-        c.VK_RIGHT => {
-            field.caret = field.nextBoundary();
-        },
-        c.VK_HOME => field.caret = 0,
-        c.VK_END => field.caret = field.len,
-        else => return,
+    fn onMouseWheel(self: *App, delta: i16) void {
+        if (self.page != .logs) return;
+        const lines: usize = 3;
+        if (delta > 0) {
+            self.log_scroll = @min(self.log_scroll + lines, self.logCount());
+            self.log_autoscroll = false;
+        } else {
+            self.log_scroll = if (self.log_scroll > lines) self.log_scroll - lines else 0;
+            if (self.log_scroll == 0) self.log_autoscroll = true;
+        }
+        self.invalidate();
     }
-    self.invalidate();
-}
 
-fn pasteInto(field: *TextField) !void {
-    const text = readClipboardText() orelse return;
-    defer std.heap.page_allocator.free(text);
-    for (text) |ch| {
-        if (ch >= 32 and ch < 127) field.insert(ch);
-    }
-}
-
-fn readClipboardText() ?[]u8 {
-    if (c.OpenClipboard(null) == 0) return null;
-    defer _ = c.CloseClipboard();
-
-    const data = c.GetClipboardData(c.CF_UNICODETEXT);
-    if (data == null) return null;
-    const ptr = c.GlobalLock(data) orelse return null;
-    defer _ = c.GlobalUnlock(data);
-
-    const wide: [*:0]const u16 = @ptrCast(@alignCast(ptr));
-    return std.unicode.utf16LeToUtf8Alloc(std.heap.page_allocator, std.mem.span(wide)) catch null;
-}
-
-/// `unit` is one UTF-16 code unit from WM_CHAR, so CJK input (and anything
-/// outside Latin-1, which is most of the world) reaches the buffer as UTF-8.
-/// Surrogate pairs are held until their low half arrives.
-fn onChar(self: *App, unit: u16) void {
-    const field = self.focusedField() orelse return;
-    // Version ids are ASCII: a CJK character there can only be a mistake.
-    if (self.focus == .version and unit > 126) return;
-    field.insertCodeUnit(unit, &self.pending_high_surrogate);
-    self.invalidate();
-}
-
-fn onMouseWheel(self: *App, delta: i16) void {
-    if (self.page != .logs) return;
-    const lines: usize = 3;
-    if (delta > 0) {
-        self.log_scroll = @min(self.log_scroll + lines, self.logCount());
-        self.log_autoscroll = false;
-    } else {
-        self.log_scroll = if (self.log_scroll > lines) self.log_scroll - lines else 0;
-        if (self.log_scroll == 0) self.log_autoscroll = true;
-    }
-    self.invalidate();
-}
-
-// ------------------------------------------------------------------- window
+    // ------------------------------------------------------------------- window
 
 };
 pub fn run(allocator: std.mem.Allocator, options: Options) !void {
@@ -3030,7 +3029,7 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
             .light => .light,
             .dark => .dark,
         }),
-        .log_level = @intFromEnum(loaded.log_level),
+        .log_level = @backingInt(loaded.log_level),
         .username = TextField.init(if (options.username.len > 0) options.username else loaded.username),
         .version = TextField.init(options.version),
         .game_root = TextField.init(dirs.root),
@@ -3117,7 +3116,6 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
         self.tick();
         std.Io.sleep(mcl.io.get(), .fromMilliseconds(4), .awake) catch {};
     }
-
 
     if (self.running) {
         self.progress.requestCancel();

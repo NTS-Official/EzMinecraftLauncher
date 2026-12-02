@@ -100,21 +100,24 @@ pub fn button(
 
     switch (style) {
         .accent => {
-            const base = p.accent.base;
+            // AccentFillColorDefault: the shell's Light2 (dark theme) or Dark1
+            // (light theme) shade; Secondary/Tertiary are the same colour at
+            // 0.9/0.8 opacity.
+            const base = p.accent_fill;
             const value = if (state.disabled)
-                base
+                p.accent_fill_disabled
             else if (state.pressed)
-                p.accent.dark2
+                base.withAlpha(0xCC)
             else if (state.hovered)
-                p.accent.light1
+                base.withAlpha(0xE6)
             else
-                p.accent.base;
+                base;
 
-            fill = theme_mod.color(if (state.disabled) value.withAlpha(0x5D) else value);
+            fill = theme_mod.color(value);
             text_color = theme_mod.color(if (state.disabled)
                 p.text_disabled
             else
-                p.accent.text_on_accent);
+                p.text_on_accent);
             // Pure accent fill + a gradient rim: bright accent-light at the
             // top, darker accent-dark at the bottom, like backlit glass.
             gradient_stroke = .{ .top = theme_mod.color(p.accent_stroke_top), .bottom = theme_mod.color(p.accent_stroke_bottom) };
@@ -226,7 +229,7 @@ pub fn textBox(
             .w = rect.w - px(2, u),
             .h = px(1.5, u),
         };
-        r.fillRound(underline, px(1, u), theme_mod.color(p.accent.base));
+        r.fillRound(underline, px(1, u), theme_mod.color(p.accent_fill));
     }
 
     const text_rect = Rect{
@@ -314,7 +317,7 @@ pub fn navItem(
             .w = px(3, u),
             .h = px(16, u),
         };
-        r.fillRound(bar, px(1.5, u), theme_mod.color(p.accent.base));
+        r.fillRound(bar, px(1.5, u), theme_mod.color(p.accent_fill));
     }
 
     const icon_rect = Rect{
@@ -404,7 +407,7 @@ pub fn progressBar(r: *d2d.Renderer, th: *const Theme, rect: Rect, fraction: f32
         r.fillRound(
             .{ .x = rect.x, .y = rect.y, .w = @max(rect.w * ratio, px(2, u)), .h = rect.h },
             radius,
-            theme_mod.color(p.accent.base),
+            theme_mod.color(p.accent_fill),
         );
     }
 }
@@ -425,7 +428,7 @@ pub fn toggleSwitch(r: *d2d.Renderer, th: *const Theme, rect: Rect, on: bool, st
     const track_color = if (state.disabled)
         p.control_fill_disabled
     else if (on)
-        (if (state.hovered) p.accent.light1 else p.accent.base)
+        (if (state.hovered) p.accent_fill.withAlpha(0xE6) else p.accent_fill)
     else if (state.pressed)
         p.control_fill_pressed
     else if (state.hovered)

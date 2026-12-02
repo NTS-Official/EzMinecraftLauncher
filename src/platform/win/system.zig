@@ -68,6 +68,7 @@ const MARGINS = extern struct {
 
 const RRF_RT_REG_DWORD: DWORD = 0x00000010;
 const RRF_RT_REG_SZ: DWORD = 0x00000002;
+const RRF_RT_REG_BINARY: DWORD = 0x00000008;
 
 extern "advapi32" fn RegGetValueW(
     hkey: ?*anyopaque,
@@ -138,6 +139,36 @@ pub fn accentRgb() ?u32 {
         return colorization & 0xFFFFFF;
     }
     return null;
+}
+
+/// The shell-computed seven-step accent luminance ramp as
+/// `{ light3, light2, light1, base, dark1, dark2, dark3 }` (`0xRRGGBB`), or
+/// null when the palette is unavailable.
+///
+/// Explorer writes `AccentPalette` (REG_BINARY, 32 bytes = eight R,G,B,0
+/// quads) whenever the user picks or changes an accent colour. Indices 0-6
+/// match the shades the XAML framework exposes as SystemAccentColorLight3..
+/// SystemAccentColorDark3 — verified against UISettings.GetColorValue on a
+/// live system (index 7 is the separate Start-menu "start color").
+pub fn accentRamp() ?[7]u32 {
+    var data: [32]u8 = undefined;
+    var size: DWORD = @intCast(data.len);
+    const status = RegGetValueW(
+        @ptrFromInt(@as(usize, 0x80000001)), // HKEY_CURRENT_USER
+        std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent").ptr,
+        std.unicode.utf8ToUtf16LeStringLiteral("AccentPalette").ptr,
+        RRF_RT_REG_BINARY,
+        null,
+        &data,
+        &size,
+    );
+    if (status != ERROR_SUCCESS or size < 28) return null;
+    var ramp: [7]u32 = undefined;
+    for (&ramp, 0..) |*shade, i| {
+        const o = i * 4;
+        shade.* = (@as(u32, data[o]) << 16) | (@as(u32, data[o + 1]) << 8) | @as(u32, data[o + 2]);
+    }
+    return ramp;
 }
 
 /// Set the dark/light title bar. Tries the modern attribute first because
@@ -244,5 +275,5 @@ test "openPath rejects a path with invalid UTF-8" {
 
 test "backdrop enum values are distinct" {
     try std.testing.expect(Backdrop.mica != Backdrop.none);
-    try std.testing.expect(@intFromEnum(Backdrop.mica_alt) != @intFromEnum(Backdrop.mica));
+    try std.testing.expect(@backingInt(Backdrop.mica_alt) != @backingInt(Backdrop.mica));
 }
