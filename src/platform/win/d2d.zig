@@ -223,10 +223,8 @@ pub const Renderer = struct {
 
         if (self.target_bitmap) |bitmap| {
             if (self.width == @as(f32, @floatFromInt(w)) and self.height == @as(f32, @floatFromInt(h))) return;
-            _ = bitmap.lpVtbl[0].Base.Base.Base.Base.Release.?(@ptrCast(bitmap));
-            self.target_bitmap = null;
-            self.width = 0;
-            self.height = 0;
+            _ = bitmap;
+            self.beforeResize();
         }
 
         const bitmap = try self.composition.backBufferBitmap(self.context);
@@ -239,10 +237,17 @@ pub const Renderer = struct {
         self.height = @floatFromInt(self.composition.height);
     }
 
-    /// Must be called before the swapchain resizes: the bitmap keeps a
-    /// reference to the buffer being released.
+    /// Must be called before the swapchain resizes.
+    ///
+    /// Two references have to go away first, not one: the bitmap wraps the back
+    /// buffer, and the device context still holds the bitmap as its target, so
+    /// dropping only our own reference leaves the buffer counted and
+    /// `ResizeBuffers` fails with `DXGI_ERROR_INVALID_CALL`. `Flush` is what
+    /// actually makes D2D hand its batched reference back.
     pub fn beforeResize(self: *Renderer) void {
         if (self.target_bitmap) |bitmap| {
+            self.context.lpVtbl[0].SetTarget.?(@ptrCast(self.context), null);
+            _ = self.context.lpVtbl[0].Base.Flush.?(@ptrCast(self.context), null, null);
             _ = bitmap.lpVtbl[0].Base.Base.Base.Base.Release.?(@ptrCast(bitmap));
             self.target_bitmap = null;
         }
