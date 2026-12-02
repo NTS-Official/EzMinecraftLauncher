@@ -12,7 +12,7 @@ Java 运行时枚举与手动选择、设置持久化、结构化日志与诊断
 ```powershell
 zig build                 # 生成 zig-out\bin\EzMinecraftLauncher.exe
 zig build run             # 直接运行
-zig build test            # 核心 65 个 + UI 22 个单元测试，无需窗口
+zig build test            # 核心 65 个 + UI 23 个单元测试，无需窗口
 ```
 
 要求 Zig 0.14.1、Windows 10/11。依赖（capy）由 `build.zig.zon` 固定到指定 commit。
@@ -26,7 +26,6 @@ zig build test            # 核心 65 个 + UI 22 个单元测试，无需窗口
 | `--verify <版本> [用户名]` | 校验并修复版本文件（缺失的库、客户端 jar、资源对象），不启动 |
 | `--install-java <版本\|组件>` | 下载对应版本要求的 Mojang Java 运行时 |
 | `--diagnostics` | 导出诊断信息（系统、配置、日志尾部）到 `diagnostics.txt` |
-| `Store.duplicate` | 复制实例：连同 `minecraft/` 目录与 JVM/内存覆盖一起克隆 |
 | `--no-assets` | 跳过资源文件校验/下载 |
 | `--root <目录>` | 指定游戏目录（默认 `%APPDATA%\.minecraft`） |
 | `<版本> [用户名]` | 图形界面启动时预填版本与用户名 |
@@ -59,16 +58,16 @@ src/
   platform/win/       win32 平台层
     win32.zig         全项目唯一的 @cImport（windows.h / d2d1 / dwrite / d3d11 / dxgi1_2）
     d2d.zig           Direct2D + DirectWrite 渲染器（矩形、圆角、描边、渐变、裁剪、文本、测量）
-    system.zig        亮暗主题、系统强调色、Mica/圆角/深色标题栏（best-effort）
+    system.zig        亮暗主题、系统强调色、Mica/圆角/深色标题栏、用 ShellExecuteW 打开目录（best-effort）
     app.manifest      Common Controls 6 + PerMonitorV2 DPI + UTF-8
     resource.rc       以数字类型 24 (RT_MANIFEST) 嵌入上面的 manifest
   ui/                 界面层
     tokens.zig        WinUI 3 设计令牌：颜色、字体、字号、圆角、间距、动效
     theme.zig         运行时主题（跟随系统 / 浅色 / 深色 + 系统强调色）
-    widgets.zig       控件视觉：按钮、文本框、导航项、开关、进度条、卡片、滚动条、省略号
+    widgets.zig       控件视觉：按钮、文本框、导航项、开关、进度条、卡片、滚动条、左右省略号
     shell.zig         NavigationView 外壳与五个页面（主页 / 版本 / 实例 / 设置 / 日志）
     text_field.zig   单行文本编辑缓冲区（UTF-8 边界、代理对、容量钳制），纯 std 可直接单测
-logfmt.zig       日志时间戳解析（UTC → 本地时钟），纯 std 可直接单测
+    logfmt.zig       日志时间戳解析（UTC → 本地时钟），纯 std 可直接单测
 ```
 
 依赖方向是单向的：`app → ui → platform`，`ui → core`，`platform → core`，`core` 不依赖任何上层。
@@ -82,10 +81,10 @@ logfmt.zig       日志时间戳解析（UTC → 本地时钟），纯 std 可�
 | 页面 | 作用 |
 | --- | --- |
 | 主页 | 选实例、填用户名、启动 / 取消，显示阶段、进度与环境摘要 |
-| 版本 | 列出 `versions\` 下的 26.x；选中后可直接启动、校验并修复、或用它开一个新实例 |
-| 实例 | 左侧实例列表，右侧编辑名称、内存、Java、资源校验，启动 / 校验 / 设为默认 / 删除 |
+| 版本 | 列出 `versions\` 下的 26.x；选中后可直接启动、校验并修复、开新实例或打开版本目录 |
+| 实例 | 左侧实例列表，右侧编辑名称、内存、Java、资源校验与 JVM 参数；启动 / 校验 / 打开目录 / 复制 / 设为默认 / 删除 |
 | 设置 | 外观（主题 + 强调色）、账户、游戏（目录 / 内存 / 资源校验）、Java 运行时、日志与诊断 |
-| 日志 | 启动过程与运行日志，可清空、自动滚动 |
+| 日志 | 启动过程与运行日志，可清空、自动滚动；文件以 UTC 记录，页面按本地时区显示 |
 
 ### 懒加载与空载开销
 

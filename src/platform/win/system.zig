@@ -207,6 +207,31 @@ pub fn prefersReducedMotion() bool {
     return false;
 }
 
+extern "shell32" fn ShellExecuteW(
+    hwnd: ?*anyopaque,
+    operation: [*:0]const u16,
+    file: [*:0]const u16,
+    parameters: ?[*:0]const u16,
+    directory: ?[*:0]const u16,
+    show_cmd: c_int,
+) callconv(.winapi) ?*anyopaque;
+
+/// Opens a folder in Explorer (or whatever handles `file://`). Returns false
+/// when the path does not fit a UTF-16 buffer or the shell refuses.
+pub fn openPath(path: []const u8) bool {
+    var wide: [std.fs.max_path_bytes + 1]u16 = undefined;
+    const len = std.unicode.utf8ToUtf16Le(wide[0 .. wide.len - 1], path) catch return false;
+    wide[len] = 0;
+    const verb = std.unicode.utf8ToUtf16LeStringLiteral("open");
+    // SW_SHOWNORMAL = 1. The returned HINSTANCE is > 32 on success.
+    const result = ShellExecuteW(null, verb, wide[0..len :0], null, null, 1);
+    return @intFromPtr(result) > 32;
+}
+
+test "openPath rejects a path with invalid UTF-8" {
+    try std.testing.expect(!openPath(&[_]u8{ 0xFF, 0xFE }));
+}
+
 test "backdrop enum values are distinct" {
     try std.testing.expect(Backdrop.mica != Backdrop.none);
     try std.testing.expect(@intFromEnum(Backdrop.mica_alt) != @intFromEnum(Backdrop.mica));

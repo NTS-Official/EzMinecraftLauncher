@@ -457,6 +457,32 @@ pub fn scrollbar(
 
 // ------------------------------------------------------------------- eliding
 
+/// Counts UTF-8 code points without allocating. This treats malformed bytes as
+/// standalone units so truncation still never splits a continuation sequence.
+fn codePointCount(text: []const u8) usize {
+    var count: usize = 0;
+    for (text) |byte| {
+        if ((byte & 0xC0) != 0x80) count += 1;
+    }
+    return count;
+}
+
+/// Returns the byte offset after `count` UTF-8 code points (0 => start).
+fn byteOffsetAtCodePoint(text: []const u8, count: usize) usize {
+    if (count == 0) return 0;
+    var seen: usize = 0;
+    for (text, 0..) |byte, index| {
+        if ((byte & 0xC0) == 0x80) continue;
+        seen += 1;
+        if (seen == count) {
+            var end = index + 1;
+            while (end < text.len and (text[end] & 0xC0) == 0x80) end += 1;
+            return end;
+        }
+    }
+    return text.len;
+}
+
 /// Truncate `text` with a trailing ellipsis so it fits `max_width`. Returns a
 /// slice of `buf` (or `text` itself when it already fits). D2D has no ellipsis
 /// mode in this header, so the measurement is done by hand.
@@ -475,32 +501,29 @@ pub fn elideLeft(
     if (r.measure(text, size, false, family) <= max_width) return text;
 
     const ellipsis = "\u{2026}";
+    if (buf.len < ellipsis.len) return buf[0..0];
     const ellipsis_width = r.measure(ellipsis, size, false, family);
+    const points = codePointCount(text);
 
     var low: usize = 0;
-    var high: usize = text.len;
+    var high: usize = points;
     while (low < high) {
         const mid = (low + high + 1) / 2;
-        const suffix = text[text.len - mid ..];
-        if (r.measure(suffix, size, false, family) + ellipsis_width <= max_width) {
+        const start = byteOffsetAtCodePoint(text, points - mid);
+        if (r.measure(text[start..], size, false, family) + ellipsis_width <= max_width) {
             low = mid;
         } else {
             high = mid - 1;
         }
     }
 
-    var len = @min(low, buf.len - ellipsis.len);
-    var start = text.len - len;
-    // Do not start in the middle of a UTF-8 sequence.
-    while (start < text.len and (text[start] & 0xC0) == 0x80) start += 1;
-    len = text.len - start;
-    if (len > buf.len - ellipsis.len) {
-        len = buf.len - ellipsis.len;
-        start = text.len - len;
-        while (start < text.len and (text[start] & 0xC0) == 0x80) start += 1;
-        len = text.len - start;
+    var start = byteOffsetAtCodePoint(text, points - low);
+    const max_suffix_bytes = buf.len - ellipsis.len;
+    while (text.len - start > max_suffix_bytes and start < text.len) {
+        const remaining_points = codePointCount(text[start..]);
+        start = byteOffsetAtCodePoint(text, points - remaining_points + 1);
     }
-
+    const len = text.len - start;
     @memcpy(buf[0..ellipsis.len], ellipsis);
     @memcpy(buf[ellipsis.len..][0..len], text[start..]);
     return buf[0 .. ellipsis.len + len];
@@ -518,24 +541,28 @@ pub fn elide(
     if (r.measure(text, size, false, family) <= max_width) return text;
 
     const ellipsis = "\u{2026}";
+    if (buf.len < ellipsis.len) return buf[0..0];
     const ellipsis_width = r.measure(ellipsis, size, false, family);
+    const points = codePointCount(text);
 
     var low: usize = 0;
-    var high: usize = text.len;
+    var high: usize = points;
     while (low < high) {
         const mid = (low + high + 1) / 2;
-        if (r.measure(text[0..mid], size, false, family) + ellipsis_width <= max_width) {
+        const end = byteOffsetAtCodePoint(text, mid);
+        if (r.measure(text[0..end], size, false, family) + ellipsis_width <= max_width) {
             low = mid;
         } else {
             high = mid - 1;
         }
     }
 
-    var len = @min(low, buf.len - ellipsis.len);
-    // Do not split a UTF-8 sequence.
-    while (len > 0 and (text[len] & 0xC0) == 0x80) len -= 1;
-    if (len > buf.len - ellipsis.len) len = buf.len - ellipsis.len;
-
+    var prefix_points = low;
+    const max_prefix_bytes = buf.len - ellipsis.len;
+    while (byteOffsetAtCodePoint(text, prefix_points) > max_prefix_bytes and prefix_points > 0) {
+        prefix_points -= 1;
+    }
+    const len = byteOffsetAtCodePoint(text, prefix_points);
     @memcpy(buf[0..len], text[0..len]);
     @memcpy(buf[len..][0..ellipsis.len], ellipsis);
     return buf[0 .. len + ellipsis.len];
@@ -554,4 +581,14 @@ test "progress bar clamps its ratio" {
     // Not drawing, just the maths the widget relies on.
     try testing.expectEqual(@as(f32, 0), std.math.clamp(-1.0, 0.0, 1.0));
     try testing.expectEqual(@as(f32, 1), std.math.clamp(2.0, 0.0, 1.0));
+}
+
+test "elision boundaries never split UTF-8 code points" {
+    const text = "a中😀b";
+    try testing.expectEqual(@as(usize, 4), codePointCount(text));
+    try testing.expectEqual(@as(usize, 0), byteOffsetAtCodePoint(text, 0));
+    try testing.expectEqual(@as(usize, 1), byteOffsetAtCodePoint(text, 1));
+    try testing.expectEqual(@as(usize, 4), byteOffsetAtCodePoint(text, 2));
+    try testing.expectEqual(@as(usize, 8), byteOffsetAtCodePoint(text, 3));
+    try testing.expectEqual(@as(usize, 9), byteOffsetAtCodePoint(text, 4));
 }

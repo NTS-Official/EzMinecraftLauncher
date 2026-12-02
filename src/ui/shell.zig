@@ -98,12 +98,14 @@ const Hit = union(enum) {
     instance_check,
     instance_name,
     instance_jvm,
+    instance_folder,
     jvm_args,
     log_clear,
     log_autoscroll,
     memory_dec,
     memory_inc,
     version_row: usize,
+    version_folder,
     version_verify,
     version_launch,
     version_new_instance,
@@ -520,6 +522,32 @@ fn preferredVersionId(self: *App) []const u8 {
 fn selectedInstance(self: *App) ?*mcl.instances.Instance {
     if (self.instances.len == 0) return null;
     return &self.instances[@min(self.selected_instance, self.instances.len - 1)];
+}
+
+/// Opens the selected instance's isolated game directory in Explorer.
+fn openInstanceFolder(self: *App) void {
+    self.ensureInstances();
+    const inst = self.selectedInstance() orelse return;
+    const dir = inst.minecraftDir(self.allocator, self.store.?.root) catch return;
+    defer self.allocator.free(dir);
+    if (system.openPath(dir)) {
+        self.logger.log(.info, "instances", "打开实例目录 {s}", .{dir});
+    } else {
+        self.logger.log(.warn, "instances", "无法打开实例目录 {s}", .{dir});
+    }
+}
+
+/// Opens the selected version directory in Explorer.
+fn openVersionFolder(self: *App) void {
+    if (self.version_ids.items.len == 0) return;
+    const id = self.version_ids.items[@min(self.version_index, self.version_ids.items.len - 1)];
+    const dir = self.dirs.versionDir(id) catch return;
+    defer self.dirs.allocator.free(dir);
+    if (system.openPath(dir)) {
+        self.logger.log(.info, "versions", "打开版本目录 {s}", .{dir});
+    } else {
+        self.logger.log(.warn, "versions", "无法打开版本目录 {s}", .{dir});
+    }
 }
 
 /// Re-reads `instances/` and keeps the selection on the configured instance.
@@ -1583,26 +1611,29 @@ fn paintVersions(self: *App, u: f32, body: Rect) void {
 
     const busy = self.running and !self.progress.finished;
     const button_y = inner.bottom() - 36 * u;
-    const launch_rect = Rect{ .x = inner.x, .y = button_y, .w = 104 * u, .h = 36 * u };
-    widgets.button(r, &self.theme, launch_rect, "启动游戏", .accent, .{
-        .hovered = sameHit(self.hot, .version_launch),
-        .disabled = busy,
-    }, u);
-    self.pushHit(launch_rect, .version_launch);
-
-    const verify_rect = Rect{ .x = launch_rect.right() + 10 * u, .y = button_y, .w = 110 * u, .h = 36 * u };
-    widgets.button(r, &self.theme, verify_rect, "校验并修复", .standard, .{
-        .hovered = sameHit(self.hot, .version_verify),
-        .disabled = busy,
-    }, u);
-    self.pushHit(verify_rect, .version_verify);
-
-    const new_rect = Rect{ .x = verify_rect.right() + 10 * u, .y = button_y, .w = 110 * u, .h = 36 * u };
-    widgets.button(r, &self.theme, new_rect, "新建实例", .standard, .{
-        .hovered = sameHit(self.hot, .version_new_instance),
-        .disabled = busy,
-    }, u);
-    self.pushHit(new_rect, .version_new_instance);
+    const version_actions = [_]struct {
+        label: []const u8,
+        hit: Hit,
+        style: widgets.ButtonStyle,
+        disabled: bool,
+    }{
+        .{ .label = "启动游戏", .hit = .version_launch, .style = .accent, .disabled = busy },
+        .{ .label = "校验并修复", .hit = .version_verify, .style = .standard, .disabled = busy },
+        .{ .label = "新建实例", .hit = .version_new_instance, .style = .standard, .disabled = false },
+        .{ .label = "打开目录", .hit = .version_folder, .style = .standard, .disabled = false },
+    };
+    const version_gap = 8 * u;
+    const action_w = (inner.w - version_gap * @as(f32, @floatFromInt(version_actions.len - 1))) / @as(f32, @floatFromInt(version_actions.len));
+    var action_x = inner.x;
+    for (version_actions) |action| {
+        const rect = Rect{ .x = action_x, .y = button_y, .w = action_w, .h = 36 * u };
+        widgets.button(r, &self.theme, rect, action.label, action.style, .{
+            .hovered = sameHit(self.hot, action.hit),
+            .disabled = action.disabled,
+        }, u);
+        self.pushHit(rect, action.hit);
+        action_x = rect.right() + version_gap;
+    }
 }
 
 fn paintInstances(self: *App, u: f32, body: Rect) void {
@@ -1886,22 +1917,15 @@ fn paintInstances(self: *App, u: f32, body: Rect) void {
         hit: Hit,
         disabled: bool,
     }{
+        .{ .label = "打开目录", .hit = .instance_folder, .disabled = inst == null },
         .{ .label = "复制", .hit = .instance_duplicate, .disabled = inst == null or busy },
         .{ .label = "设为默认", .hit = .instance_default, .disabled = inst == null },
         .{ .label = "删除", .hit = .instance_delete, .disabled = inst == null or busy },
     };
-    const third_w = (inner.w - gap_between * 3) / 4;
+    const slot_w = (inner.w - gap_between * @as(f32, @floatFromInt(secondary.len - 1))) / @as(f32, @floatFromInt(secondary.len));
     var secondary_x = inner.x;
-    for (secondary, 0..) |action, index| {
-        // 删除 is the destructive one, so it keeps the same width but is pushed
-        // to the right edge with the leftover space as its own gap.
-        const is_last = index == secondary.len - 1;
-        const rect = Rect{
-            .x = if (is_last) inner.right() - third_w else secondary_x,
-            .y = row2_y,
-            .w = third_w,
-            .h = button_h,
-        };
+    for (secondary) |action| {
+        const rect = Rect{ .x = secondary_x, .y = row2_y, .w = slot_w, .h = button_h };
         widgets.button(r, &self.theme, rect, action.label, .standard, .{
             .hovered = sameHit(self.hot, action.hit),
             .disabled = action.disabled,
@@ -2589,6 +2613,8 @@ fn activate(self: *App, hit: Hit) void {
         },
         .instance_new => self.createInstance(),
         .instance_duplicate => self.duplicateSelectedInstance(),
+        .instance_folder => self.openInstanceFolder(),
+        .version_folder => self.openVersionFolder(),
         .instance_delete => self.deleteSelectedInstance(),
         .instance_memory_dec => self.instanceMemoryStep(-1),
         .instance_memory_inc => self.instanceMemoryStep(1),
