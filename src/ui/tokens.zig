@@ -152,6 +152,12 @@ pub const Palette = struct {
     text_tertiary: Rgba,
     text_disabled: Rgba,
     text_on_accent: Rgba,
+    /// `TextOnAccentFillColorSecondary`: the check glyph while pressing an
+    /// accent-filled box (half-transparent black over light shades, tinted
+    /// white over dark shades).
+    text_on_accent_secondary: Rgba,
+    /// `TextOnAccentFillColorDisabled`.
+    text_on_accent_disabled: Rgba,
 
     // Surfaces
     /// Fallback opaque window colour (used when Mica is unavailable).
@@ -184,6 +190,21 @@ pub const Palette = struct {
     control_fill_disabled: Rgba,
     control_stroke: Rgba,
     control_stroke_focus: Rgba,
+    /// `ControlStrongStrokeColorDefault`: the crisp border of unchecked
+    /// CheckBox/RadioButton boxes (hover keeps it, pressed dims to `disabled`).
+    control_strong_stroke: Rgba,
+    control_strong_stroke_disabled: Rgba,
+    /// `ControlAltFillColor*`: the near-transparent unchecked fill of
+    /// CheckBox/RadioButton (rest / hover / pressed / disabled).
+    control_alt_fill_secondary: Rgba,
+    control_alt_fill_tertiary: Rgba,
+    control_alt_fill_quarternary: Rgba,
+    control_alt_fill_disabled: Rgba,
+    /// `ControlStrongFillColorDefault`: the Slider track fill.
+    control_strong_fill: Rgba,
+    control_strong_fill_disabled: Rgba,
+    /// `SurfaceStrokeColorFlyout`: the rim of flyouts and popup menus.
+    flyout_stroke: Rgba,
     /// `AccentFillColorDefault`: the shell shade WinUI uses as the primary
     /// button fill — Light2 in dark mode, Dark1 in light mode.
     accent_fill: Rgba,
@@ -199,6 +220,10 @@ pub const Palette = struct {
     subtle_hover: Rgba,
     subtle_pressed: Rgba,
     subtle_selected: Rgba,
+
+    /// LayerFillColorDefault: the content region of a NavigationView sits on
+    /// this translucent layer above the backdrop, under its own rounded corner.
+    layer_fill: Rgba,
 
     divider: Rgba,
     shadow: Rgba,
@@ -227,6 +252,8 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             // dark theme fills accent buttons with a *light* shade, so the
             // glyph on them is black.
             .text_on_accent = Rgba{ .r = 0, .g = 0, .b = 0, .a = 255 },
+            .text_on_accent_secondary = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x80 },
+            .text_on_accent_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x87 },
 
             .window_background = Rgba.fromHex(0x202020),
             .card_background = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0D },
@@ -248,6 +275,15 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             .control_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0B },
             .control_stroke = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x18 },
             .control_stroke_focus = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xFF },
+            .control_strong_stroke = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x8B },
+            .control_strong_stroke_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x28 },
+            .control_alt_fill_secondary = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x19 },
+            .control_alt_fill_tertiary = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0B },
+            .control_alt_fill_quarternary = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x12 },
+            .control_alt_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x00 },
+            .control_strong_fill = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x8B },
+            .control_strong_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x3F },
+            .flyout_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x33 },
             .accent_fill = accent.light2,
             .accent_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x28 },
             .accent_stroke_top = accent.light3,
@@ -256,6 +292,8 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             .subtle_hover = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0F },
             .subtle_pressed = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x08 },
             .subtle_selected = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x12 },
+
+            .layer_fill = Rgba{ .r = 0x3A, .g = 0x3A, .b = 0x3A, .a = 0x4C },
 
             .divider = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x15 },
             .shadow = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x40 },
@@ -277,6 +315,8 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             .text_tertiary = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x72 },
             .text_disabled = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x5D },
             .text_on_accent = Rgba{ .r = 255, .g = 255, .b = 255, .a = 255 },
+            .text_on_accent_secondary = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xB3 },
+            .text_on_accent_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xFF },
 
             .window_background = Rgba.fromHex(0xF3F3F3),
             .card_background = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xB3 },
@@ -297,6 +337,15 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             .control_fill_disabled = Rgba{ .r = 249, .g = 249, .b = 249, .a = 0x4D },
             .control_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x10 },
             .control_stroke_focus = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0xFF },
+            .control_strong_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x72 },
+            .control_strong_stroke_disabled = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x37 },
+            .control_alt_fill_secondary = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x06 },
+            .control_alt_fill_tertiary = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x0F },
+            .control_alt_fill_quarternary = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x18 },
+            .control_alt_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x00 },
+            .control_strong_fill = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x72 },
+            .control_strong_fill_disabled = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x51 },
+            .flyout_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x0F },
             .accent_fill = accent.dark1,
             .accent_fill_disabled = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x37 },
             .accent_stroke_top = accent.light3,
@@ -305,6 +354,8 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             .subtle_hover = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x09 },
             .subtle_pressed = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x06 },
             .subtle_selected = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x0D },
+
+            .layer_fill = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x80 },
 
             .divider = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x14 },
             .shadow = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x1A },
@@ -492,4 +543,23 @@ test "type ramp matches the Windows 11 sizes" {
     try testing.expectEqual(@as(f32, 20), typography.subtitle.size);
     try testing.expectEqual(@as(f32, 28), typography.title.size);
     try testing.expectEqual(Weight.semibold, typography.title.weight);
+}
+
+test "check box brushes match the WinUI dictionary" {
+    const dark = palette(.dark, Accent.fromBase(default_accent));
+    const light = palette(.light, Accent.fromBase(default_accent));
+
+    // ControlAltFillColorSecondary: black 9.8% dark, black 2.4% light.
+    try testing.expectEqual(@as(u8, 0x19), dark.control_alt_fill_secondary.a);
+    try testing.expectEqual(@as(u8, 0x00), dark.control_alt_fill_secondary.r);
+    try testing.expectEqual(@as(u8, 0x06), light.control_alt_fill_secondary.a);
+    // ControlStrongStrokeColorDefault: white 55% dark, black 45% light.
+    try testing.expectEqual(@as(u8, 0x8B), dark.control_strong_stroke.a);
+    try testing.expectEqual(@as(u8, 0x72), light.control_strong_stroke.a);
+    // TextOnAccentFillColorSecondary: black 50% dark, white 70% light.
+    try testing.expectEqual(@as(u8, 0x80), dark.text_on_accent_secondary.a);
+    try testing.expectEqual(@as(u8, 0xB3), light.text_on_accent_secondary.a);
+    // SurfaceStrokeColorFlyout: black 20% dark, black 6% light.
+    try testing.expectEqual(@as(u8, 0x33), dark.flyout_stroke.a);
+    try testing.expectEqual(@as(u8, 0x0F), light.flyout_stroke.a);
 }

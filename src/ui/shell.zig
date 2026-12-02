@@ -356,6 +356,9 @@ pub const App = struct {
     worker: ?std.Thread = null,
     running: bool = false,
     game_pid: u32 = 0,
+    /// Index of the instance the current launch came from (maxInt when the
+    /// first launch ran without an instance).
+    running_instance: usize = std.math.maxInt(usize),
     last_stage: pipeline.Stage = .idle,
     last_message_len: usize = 0,
     detail_buf: [512]u8 = undefined,
@@ -1353,7 +1356,6 @@ pub const App = struct {
 
         // The rail sits on a slightly raised surface, like WinUI's NavigationView.
         r.fillRect(.{ .x = 0, .y = top, .w = nav_w, .h = height - top }, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.12 else 0.03));
-        r.fillRect(.{ .x = nav_w - u, .y = top, .w = u, .h = height - top }, theme_mod.color(p.divider));
 
         // Navigation items: labels when expanded, icon-only when collapsed.
         var y = top + 8 * u;
@@ -1415,6 +1417,16 @@ pub const App = struct {
             .w = size.w - left - padding * 2,
             .h = size.h - top - padding * 2,
         };
+
+        // The content region sits on its own translucent layer above the
+        // backdrop (WinUI's NavigationView content), with a rounded top-left
+        // corner and a hairline rim along that edge — this is what separates
+        // the pane from the page instead of a bare divider line.
+        const layer = Rect{ .x = left, .y = top, .w = size.w - left, .h = size.h - top };
+        r.fillRoundTopLeft(layer, 8 * u, theme_mod.color(p.layer_fill));
+        // Rim: only the top and left edges of the layer, inside the hairline.
+        r.line(layer.x, layer.y + 8 * u, layer.x, layer.bottom() - 1, theme_mod.color(p.card_stroke_bottom), 1);
+        r.line(layer.x + 8 * u, layer.y, layer.right() - 1, layer.y, theme_mod.color(p.card_stroke_bottom), 1);
 
         // Header
         const title_h = 44 * u;
@@ -1863,6 +1875,17 @@ pub const App = struct {
                     u,
                     .left,
                 );
+                // The running game gets a status badge on its row.
+                if (self.game_pid != 0 and index == self.running_instance) {
+                    widgets.badge(
+                        r,
+                        &self.theme,
+                        .{ .x = rect.right() - 64 * u, .y = rect.y + 7 * u, .w = 52 * u, .h = 18 * u },
+                        "运行中",
+                        .attention,
+                        u,
+                    );
+                }
                 self.pushHit(rect, .{ .instance = index });
             }
             widgets.scrollbar(r, &self.theme, rows_area, 0, visible, self.instances.len, u);
@@ -2109,14 +2132,25 @@ pub const App = struct {
             .{ .request = .dark, .label = "深色" },
         };
         var x = look_inner.x + 76 * u;
-        const theme_button_w = @max(@min((look_inner.w - 76 * u - 16 * u) / 3, 110 * u), 64 * u);
+        const theme_row_w = @max(@min((look_inner.w - 76 * u - 16 * u) / 3, 110 * u), 64 * u);
         for (theme_requests) |entry| {
-            const rect = Rect{ .x = x, .y = look_inner.y + 32 * u, .w = theme_button_w, .h = 32 * u };
-            widgets.button(r, &self.theme, rect, entry.label, if (self.theme.request == entry.request) .accent else .standard, .{
+            const rect = Rect{ .x = x, .y = look_inner.y + 32 * u, .w = theme_row_w, .h = 32 * u };
+            widgets.radio(r, &self.theme, rect, self.theme.request == entry.request, .{
                 .hovered = sameHit(self.hot, .{ .theme = entry.request }),
+                .pressed = sameHit(self.pressed, .{ .theme = entry.request }),
             }, u);
+            widgets.label(
+                r,
+                &self.theme,
+                .{ .x = rect.x + 28 * u, .y = rect.y, .w = rect.w - 28 * u, .h = rect.h },
+                entry.label,
+                tokens.typography.body,
+                theme_mod.color(if (self.theme.request == entry.request) p.text_primary else p.text_secondary),
+                u,
+                .left,
+            );
             self.pushHit(rect, .{ .theme = entry.request });
-            x += theme_button_w + 8 * u;
+            x += theme_row_w + 8 * u;
         }
 
         // accent swatch
@@ -2163,19 +2197,37 @@ pub const App = struct {
         self.pushHit(root_rect, .game_root);
 
         self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 74 * u, .w = 76 * u, .h = 32 * u }, "内存 (MB)", u);
-        const mem_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 74 * u, .w = 120 * u, .h = 32 * u };
+        // NumberBox pattern: the text field carries two attached spin buttons.
+        const mem_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 74 * u, .w = 160 * u, .h = 32 * u };
         widgets.textBox(r, &self.theme, mem_rect, self.memory.slice(), "2048", if (self.focus == .memory and self.caret_on) self.memory.caret else null, .{
             .focused = self.focus == .memory,
             .hovered = sameHit(self.hot, .memory),
+            .text_right = 56 * u,
         }, u);
         self.pushHit(mem_rect, .memory);
 
-        const dec_rect = Rect{ .x = mem_rect.right() + 8 * u, .y = mem_rect.y, .w = 32 * u, .h = 32 * u };
-        widgets.button(r, &self.theme, dec_rect, "−", .standard, .{ .hovered = sameHit(self.hot, .memory_dec) }, u);
+        const dec_rect = Rect{
+            .x = mem_rect.right() - 56 * u,
+            .y = mem_rect.y + 1 * u,
+            .w = 28 * u,
+            .h = mem_rect.h - 2 * u,
+        };
+        widgets.spinButton(r, &self.theme, dec_rect, "\u{e70d}", .{
+            .hovered = sameHit(self.hot, .memory_dec),
+            .pressed = sameHit(self.pressed, .memory_dec),
+        }, u);
         self.pushHit(dec_rect, .memory_dec);
 
-        const inc_rect = Rect{ .x = dec_rect.right() + 8 * u, .y = mem_rect.y, .w = 32 * u, .h = 32 * u };
-        widgets.button(r, &self.theme, inc_rect, "+", .standard, .{ .hovered = sameHit(self.hot, .memory_inc) }, u);
+        const inc_rect = Rect{
+            .x = dec_rect.right(),
+            .y = dec_rect.y,
+            .w = dec_rect.w,
+            .h = dec_rect.h,
+        };
+        widgets.spinButton(r, &self.theme, inc_rect, "\u{e70e}", .{
+            .hovered = sameHit(self.hot, .memory_inc),
+            .pressed = sameHit(self.pressed, .memory_inc),
+        }, u);
         self.pushHit(inc_rect, .memory_inc);
 
         const jvm_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 158 * u, .w = game_inner.w - 76 * u, .h = 32 * u };
@@ -2187,14 +2239,14 @@ pub const App = struct {
         self.pushHit(jvm_rect, .jvm_args);
 
         const check_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 118 * u, .w = 260 * u, .h = 28 * u };
-        widgets.toggleSwitch(r, &self.theme, check_rect, self.config.check_assets, .{
+        widgets.checkbox(r, &self.theme, check_rect, self.config.check_assets, .{
             .hovered = sameHit(self.hot, .check_assets),
-            .focused = false,
+            .pressed = sameHit(self.pressed, .check_assets),
         }, u);
         widgets.label(
             r,
             &self.theme,
-            .{ .x = check_rect.x + 50 * u, .y = check_rect.y, .w = 200 * u, .h = 28 * u },
+            .{ .x = check_rect.x + 28 * u, .y = check_rect.y, .w = 200 * u, .h = 28 * u },
             "启动前校验资源文件",
             tokens.typography.body,
             theme_mod.color(p.text_secondary),
@@ -2202,13 +2254,29 @@ pub const App = struct {
             .left,
         );
         self.pushHit(check_rect, .check_assets);
-        self.pushHit(.{ .x = check_rect.x + 50 * u, .y = check_rect.y, .w = 220 * u, .h = 28 * u }, .check_assets);
+        self.pushHit(.{ .x = check_rect.x + 28 * u, .y = check_rect.y, .w = 220 * u, .h = 28 * u }, .check_assets);
 
         // ---- java
         const java_card = Rect{ .x = right_x, .y = body.y, .w = left_w, .h = 132 * u };
         widgets.card(r, &self.theme, java_card, u, false);
         const java_inner = java_card.inset(20 * u);
-        self.cardTitle(r, .{ .x = java_inner.x, .y = java_inner.y, .w = java_inner.w, .h = 22 * u }, "Java 运行时", u);
+        self.cardTitle(r, .{ .x = java_inner.x, .y = java_inner.y, .w = java_inner.w - 28 * u, .h = 22 * u }, "Java 运行时", u);
+        // A determinate ring while the Mojang runtime downloads.
+        const ring_busy = self.javaDownloadBusy();
+        if (ring_busy) {
+            const fraction = blk: {
+                self.java_download.mutex.lock();
+                defer self.java_download.mutex.unlock();
+                break :blk self.java_download.fraction() orelse 0.0;
+            };
+            widgets.progressRing(
+                r,
+                &self.theme,
+                .{ .x = java_inner.right() - 22 * u, .y = java_inner.y, .w = 22 * u, .h = 22 * u },
+                fraction,
+                u,
+            );
+        }
         var java_caption_buf: [192]u8 = undefined;
         self.labelPathElided(
             r,
@@ -2272,14 +2340,25 @@ pub const App = struct {
             .{ .index = 3, .label = "错误" },
         };
         var lx = diag_inner.x + 76 * u;
-        const level_w = @max(@min((diag_inner.w - 76 * u - 18 * u) / 4, 64 * u), 44 * u);
+        const level_row_w = @max(@min((diag_inner.w - 76 * u - 18 * u) / 4, 80 * u), 56 * u);
         for (levels) |entry| {
-            const rect = Rect{ .x = lx, .y = diag_inner.y + 32 * u, .w = level_w, .h = 32 * u };
-            widgets.button(r, &self.theme, rect, entry.label, if (self.log_level == entry.index) .accent else .standard, .{
+            const rect = Rect{ .x = lx, .y = diag_inner.y + 32 * u, .w = level_row_w, .h = 32 * u };
+            widgets.radio(r, &self.theme, rect, self.log_level == entry.index, .{
                 .hovered = sameHit(self.hot, .{ .log_level = entry.index }),
+                .pressed = sameHit(self.pressed, .{ .log_level = entry.index }),
             }, u);
+            widgets.label(
+                r,
+                &self.theme,
+                .{ .x = rect.x + 28 * u, .y = rect.y, .w = rect.w - 28 * u, .h = rect.h },
+                entry.label,
+                tokens.typography.body,
+                theme_mod.color(if (self.log_level == entry.index) p.text_primary else p.text_secondary),
+                u,
+                .left,
+            );
             self.pushHit(rect, .{ .log_level = entry.index });
-            lx += level_w + 6 * u;
+            lx += level_row_w + 6 * u;
         }
 
         const export_rect = Rect{ .x = diag_inner.x, .y = diag_inner.bottom() - 32 * u, .w = 140 * u, .h = 32 * u };
@@ -2436,6 +2515,7 @@ pub const App = struct {
         // game directory; the 主页 fields only drive the first launch, before any
         // instance exists.
         const instance = self.selectedInstance();
+        self.running_instance = if (instance != null) self.selected_instance else std.math.maxInt(usize);
         const version_id = if (instance) |inst| inst.version_id else self.version.slice();
         if (version_id.len == 0) {
             self.logger.log(.warn, "launch", "版本号为空", .{});

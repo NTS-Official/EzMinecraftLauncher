@@ -315,6 +315,48 @@ pub const Renderer = struct {
         self.context.lpVtbl[0].Base.FillRoundedRectangle.?(self.target(), &shape, @ptrCast(b));
     }
 
+    /// Fill a rectangle whose top-left corner alone is rounded — the shape of
+    /// WinUI's NavigationView content layer. The stock rounded-rect primitive
+    /// rounds all four corners, so the layer is traced as a small path instead;
+    /// one geometry per frame is negligible.
+    pub fn fillRoundTopLeft(self: *Renderer, rect: Rect, radius: f32, color: Color) void {
+        const b = self.brush orelse return;
+        var geo: ?*c.struct_ID2D1PathGeometry = null;
+        // The plain factory (not Factory1) is what declares path-geometry
+        // creation over a non-opaque interface type.
+        const base_factory: *c.struct_ID2D1Factory = @ptrCast(self.factory);
+        const hr = base_factory.lpVtbl[0].CreatePathGeometry.?(base_factory, @ptrCast(&geo));
+        if (hr < 0 or geo == null) return;
+        defer _ = geo.?.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(geo.?));
+
+        var sink: ?*c.struct_ID2D1GeometrySink = null;
+        if (geo.?.lpVtbl[0].Open.?(geo.?, @ptrCast(&sink)) < 0 or sink == null) return;
+        defer _ = sink.?.lpVtbl[0].Base.Base.Release.?(@ptrCast(sink.?));
+
+        const x0 = rect.x;
+        const y0 = rect.y;
+        const x1 = rect.right();
+        const y1 = rect.bottom();
+        sink.?.lpVtbl[0].Base.BeginFigure.?(@ptrCast(sink.?), .{ .x = x0 + radius, .y = y0 }, c.D2D1_FIGURE_BEGIN_FILLED);
+        sink.?.lpVtbl[0].AddLine.?(sink.?, .{ .x = x1, .y = y0 });
+        sink.?.lpVtbl[0].AddLine.?(sink.?, .{ .x = x1, .y = y1 });
+        sink.?.lpVtbl[0].AddLine.?(sink.?, .{ .x = x0, .y = y1 });
+        sink.?.lpVtbl[0].AddLine.?(sink.?, .{ .x = x0, .y = y0 + radius });
+        const arc = c.D2D1_ARC_SEGMENT{
+            .point = .{ .x = x0 + radius, .y = y0 },
+            .size = .{ .width = radius, .height = radius },
+            .rotationAngle = 0,
+            .sweepDirection = c.D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            .arcSize = c.D2D1_ARC_SIZE_SMALL,
+        };
+        sink.?.lpVtbl[0].AddArc.?(sink.?, &arc);
+        sink.?.lpVtbl[0].Base.EndFigure.?(@ptrCast(sink.?), c.D2D1_FIGURE_END_CLOSED);
+        _ = sink.?.lpVtbl[0].Base.Close.?(@ptrCast(sink.?));
+
+        self.setColor(color);
+        self.context.lpVtbl[0].Base.FillGeometry.?(@ptrCast(self.context), @ptrCast(geo.?), @ptrCast(b), null);
+    }
+
     /// A hairline stroke must land on whole device pixels: our renderer runs
     /// in physical-pixel units, but layout still produces fractional 1.5-step
     /// coordinates at 150% DPI, and D2D antialiases a misaligned 1.5px stroke
