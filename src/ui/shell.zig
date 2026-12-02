@@ -65,10 +65,17 @@ pub const Page = enum {
     }
 };
 
-const nav_pages = [_]Page{ .home, .versions, .instances, .settings, .logs };
+const nav_pages = [_]Page{ .home, .versions, .instances, .logs };
+/// WinUI NavigationView pins settings to the pane footer, outside the scrollable list.
+const footer_page: Page = .settings;
 
 /// Every interactive element of the current frame. Rebuilt by each paint.
 const Hit = union(enum) {
+    back,
+    hamburger,
+    cap_min,
+    cap_max,
+    cap_close,
     nav: Page,
     launch,
     cancel,
@@ -283,6 +290,15 @@ pub const App = struct {
     page: Page = .home,
     hwnd: c.HWND = null,
 
+    // Window chrome (WinUI Gallery style): a custom top bar replaces the
+    // system caption, and the hamburger collapses the nav pane to icons.
+    nav_expanded: bool = true,
+    /// Window is the foreground window: the top border and title follow.
+    active: bool = true,
+    maximized: bool = false,
+    /// Page history for the back button: every non-back navigation pushes.
+    history: std.ArrayListUnmanaged(Page) = .empty,
+
     // interaction
     hits: std.ArrayListUnmanaged(HitRect) = .empty,
     hot: ?Hit = null,
@@ -361,6 +377,12 @@ pub const App = struct {
     const design_width: f32 = 1000;
     const design_height: f32 = 680;
     const nav_width: f32 = 220;
+    /// WinUI NavigationView compact pane: icons only, no labels.
+    const compact_nav_width: f32 = 56;
+    /// The custom top bar replaces the system caption entirely.
+    const titlebar_height: f32 = 48;
+    /// WinUI caption buttons are 46 DIP wide and span the top bar's height.
+    const caption_button_width: f32 = 46;
 
 // ------------------------------------------------------------------- lifecycle
 
@@ -390,22 +412,25 @@ fn syncSurfaceSize(self: *App) void {
     if (self.has_renderer) self.renderer.afterResize();
 }
 
+fn navWidth(self: *const App) f32 {
+    return if (self.nav_expanded) App.nav_width else App.compact_nav_width;
+}
+
+/// Frameless since the custom top bar: the whole window rect is client area,
+/// so the outer size is the design size directly.
 fn resizeToDesignSize(hwnd: c.HWND) void {
     const dpi = d2d.windowDpi(hwnd);
     const scale: f32 = @as(f32, @floatFromInt(dpi)) / 96.0;
 
+    var width: c_int = @intFromFloat(App.design_width * scale);
+    var height: c_int = @intFromFloat(App.design_height * scale);
+
     var window_rect: c.RECT = undefined;
-    var client_rect: c.RECT = undefined;
-    if (c.GetWindowRect(hwnd, &window_rect) == 0) return;
-    if (c.GetClientRect(hwnd, &client_rect) == 0) return;
-
-    const frame_w: f32 = @floatFromInt((window_rect.right - window_rect.left) - (client_rect.right - client_rect.left));
-    const frame_h: f32 = @floatFromInt((window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top));
-
-    var width: c_int = @intFromFloat(App.design_width * scale + frame_w);
-    var height: c_int = @intFromFloat(App.design_height * scale + frame_h);
-
-    var work: c.RECT = .{ .left = 0, .top = 0, .right = window_rect.right, .bottom = window_rect.bottom };
+    var work: c.RECT = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+    if (c.GetWindowRect(hwnd, &window_rect) != 0) {
+        work.right = window_rect.right;
+        work.bottom = window_rect.bottom;
+    }
     if (c.SystemParametersInfoW(c.SPI_GETWORKAREA, 0, &work, 0) != 0) {
         width = @min(width, work.right - work.left);
         height = @min(height, work.bottom - work.top);
@@ -428,6 +453,7 @@ fn resizeToDesignSize(hwnd: c.HWND) void {
 fn shutdown(self: *App) void {
     self.saveConfig();
     logging.global = null;
+    self.history.deinit(self.allocator);
     self.logger.deinit();
     if (self.has_renderer) self.renderer.deinit();
     if (self.has_composition) {
@@ -1231,6 +1257,7 @@ fn paint(self: *App) void {
         );
     }
 
+    self.paintTopBar(u, size.w);
     self.paintNav(u, size.h);
     self.paintContent(u, size);
     if (r.end()) {
@@ -1243,32 +1270,94 @@ fn paint(self: *App) void {
     }
 }
 
-fn paintNav(self: *App, u: f32, height: f32) void {
+/// The custom caption: hamburger, app identity (drag region), a centred
+/// The custom caption: hamburger, app identity (drag region), and the three
+/// caption buttons. The window's title lives only here — the system caption
+fn paintTopBar(self: *App, u: f32, width: f32) void {
     const r = &self.renderer;
     const p = &self.theme.palette;
-    const nav_w = App.nav_width * u;
+    const h = App.titlebar_height * u;
 
-    // The rail sits on a slightly raised surface, like WinUI's NavigationView.
-    r.fillRect(.{ .x = 0, .y = 0, .w = nav_w, .h = height }, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.12 else 0.03));
-    r.fillRect(.{ .x = nav_w - u, .y = 0, .w = u, .h = height }, theme_mod.color(p.divider));
+    // Hairline top border: the removed system frame leaves nothing here, so
+    // the active window gets its own crisp edge (brighter than when inactive).
+    r.fillRect(.{ .x = 0, .y = 0, .w = width, .h = 1 }, theme_mod.color(if (self.active) p.divider else p.divider).withAlpha(if (self.active) 1.0 else 0.4));
 
-    // Brand row: accent square + product name.
-    const badge = Rect{ .x = 16 * u, .y = 20 * u, .w = 28 * u, .h = 28 * u };
-    r.fillRound(badge, 6 * u, theme_mod.color(p.accent.base));
-    widgets.label(r, &self.theme, badge, "Ez", tokens.typography.body_strong, theme_mod.color(p.accent.text_on_accent), u, .center);
+    // Hamburger toggles the nav pane between labels and icon-only.
+    // The back button only exists while the page history has an entry to pop,
+    // like WinUI Gallery: at launch it takes no space at all.
+    // Both buttons keep an equal 4u margin on every side of the top bar.
+    const show_back = self.history.items.len > 0;
+    const back = Rect{ .x = 4 * u, .y = (h - 40 * u) / 2, .w = 40 * u, .h = 40 * u };
+    if (show_back) {
+        const back_hover = sameHit(self.hot, .back);
+        const back_pressed = sameHit(self.pressed, .back);
+        if (back_pressed) {
+            r.fillRound(back, 6 * u, theme_mod.color(p.subtle_pressed));
+        } else if (back_hover) {
+            r.fillRound(back, 6 * u, theme_mod.color(p.subtle_hover));
+        }
+        widgets.glyph(r, back, "\u{e72b}", 14 * u, theme_mod.color(p.text_primary));
+        self.pushHit(back, .back);
+    }
+
+    const burger = Rect{ .x = if (show_back) back.right() + 4 * u else 4 * u, .y = (h - 40 * u) / 2, .w = 40 * u, .h = 40 * u };
+    const burger_state = widgets.NavState{
+        .hovered = sameHit(self.hot, .hamburger),
+        .pressed = sameHit(self.pressed, .hamburger),
+    };
+    widgets.buttonIcon(r, &self.theme, burger, "\u{e700}", burger_state, u);
+    self.pushHit(burger, .hamburger);
+
+    // App identity: tile + product name, entirely a drag region (no hit).
+    const tile = Rect{ .x = burger.right() + 8 * u, .y = (h - 24 * u) / 2, .w = 24 * u, .h = 24 * u };
+    r.fillRound(tile, 5 * u, theme_mod.color(p.accent.base));
+    widgets.label(r, &self.theme, tile, "Ez", tokens.typography.caption, theme_mod.color(p.accent.text_on_accent), u, .center);
+    const title = "EzMinecraftLauncher";
+    const title_w = r.measure(title, tokens.typography.body_strong.size * u, true, .ui);
+    const title_rect = Rect{ .x = tile.right() + 10 * u, .y = 0, .w = title_w + 2, .h = h };
     widgets.label(
         r,
         &self.theme,
-        .{ .x = badge.right() + 10 * u, .y = badge.y, .w = nav_w - badge.right() - 20 * u, .h = badge.h },
-        "EzMinecraft",
+        title_rect,
+        title,
         tokens.typography.body_strong,
-        theme_mod.color(p.text_primary),
+        theme_mod.color(if (self.active) p.text_primary else p.text_tertiary),
         u,
         .left,
     );
 
-    // Navigation items.
-    var y = 78 * u;
+    // Caption buttons: minimize, maximize/restore, close.
+    const button_w = App.caption_button_width * u;
+    const states = [3]widgets.CaptionState{
+        .{ .hovered = sameHit(self.hot, .cap_min), .pressed = sameHit(self.pressed, .cap_min) },
+        .{ .hovered = sameHit(self.hot, .cap_max), .pressed = sameHit(self.pressed, .cap_max) },
+        .{ .hovered = sameHit(self.hot, .cap_close), .pressed = sameHit(self.pressed, .cap_close) },
+    };
+    const cap_rects = [3]Rect{
+        .{ .x = width - button_w * 3, .y = 0, .w = button_w, .h = h },
+        .{ .x = width - button_w * 2, .y = 0, .w = button_w, .h = h },
+        .{ .x = width - button_w, .y = 0, .w = button_w, .h = h },
+    };
+    widgets.captionButton(r, &self.theme, cap_rects[0], "\u{e921}", states[0], false, u);
+    widgets.captionButton(r, &self.theme, cap_rects[1], if (self.maximized) "\u{e923}" else "\u{e922}", states[1], false, u);
+    widgets.captionButton(r, &self.theme, cap_rects[2], "\u{e8bb}", states[2], true, u);
+    self.pushHit(cap_rects[0], .cap_min);
+    self.pushHit(cap_rects[1], .cap_max);
+    self.pushHit(cap_rects[2], .cap_close);
+}
+
+fn paintNav(self: *App, u: f32, height: f32) void {
+    const r = &self.renderer;
+    const p = &self.theme.palette;
+    const nav_w = self.navWidth() * u;
+    const top = App.titlebar_height * u;
+
+    // The rail sits on a slightly raised surface, like WinUI's NavigationView.
+    r.fillRect(.{ .x = 0, .y = top, .w = nav_w, .h = height - top }, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.12 else 0.03));
+    r.fillRect(.{ .x = nav_w - u, .y = top, .w = u, .h = height - top }, theme_mod.color(p.divider));
+
+    // Navigation items: labels when expanded, icon-only when collapsed.
+    var y = top + 8 * u;
     for (nav_pages) |page| {
         const rect = Rect{ .x = 8 * u, .y = y, .w = nav_w - 16 * u, .h = tokens.sizes.nav_item_height * u };
         const selected = self.page == page;
@@ -1277,37 +1366,55 @@ fn paintNav(self: *App, u: f32, height: f32) void {
             .hovered = sameHit(self.hot, .{ .nav = page }),
             .pressed = sameHit(self.pressed, .{ .nav = page }),
         };
-        widgets.navItem(r, &self.theme, rect, page.icon(), page.title(), state, u);
+        widgets.navItem(r, &self.theme, rect, page.icon(), if (self.nav_expanded) page.title() else "", state, u);
         self.pushHit(rect, .{ .nav = page });
         y += tokens.sizes.nav_item_height * u + 2 * u;
     }
 
-    // Footer: installed version count.
-    var footer_buf: [64]u8 = undefined;
-    const footer = std.fmt.bufPrint(&footer_buf, "已安装 {d} 个 26.x 版本", .{self.version_ids.items.len}) catch "";
-    widgets.label(
-        r,
-        &self.theme,
-        .{ .x = 16 * u, .y = height - 34 * u, .w = nav_w - 24 * u, .h = 20 * u },
-        footer,
-        tokens.typography.caption,
-        theme_mod.color(p.text_tertiary),
-        u,
-        .left,
-    );
+    // Settings is pinned to the pane footer, like WinUI NavigationView.
+    const footer_rect = Rect{
+        .x = 8 * u,
+        .y = height - tokens.sizes.nav_item_height * u - 8 * u,
+        .w = nav_w - 16 * u,
+        .h = tokens.sizes.nav_item_height * u,
+    };
+    const footer_state = widgets.NavState{
+        .selected = self.page == footer_page,
+        .hovered = sameHit(self.hot, .{ .nav = footer_page }),
+        .pressed = sameHit(self.pressed, .{ .nav = footer_page }),
+    };
+    widgets.navItem(r, &self.theme, footer_rect, footer_page.icon(), if (self.nav_expanded) footer_page.title() else "", footer_state, u);
+    self.pushHit(footer_rect, .{ .nav = footer_page });
+
+    if (self.nav_expanded) {
+        // Footer: installed version count, above the settings row.
+        var footer_buf: [64]u8 = undefined;
+        const footer = std.fmt.bufPrint(&footer_buf, "已安装 {d} 个 26.x 版本", .{self.version_ids.items.len}) catch "";
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = 16 * u, .y = footer_rect.y - 28 * u, .w = nav_w - 24 * u, .h = 20 * u },
+            footer,
+            tokens.typography.caption,
+            theme_mod.color(p.text_tertiary),
+            u,
+            .left,
+        );
+    }
 }
 
 fn paintContent(self: *App, u: f32, size: Size) void {
     const r = &self.renderer;
     const p = &self.theme.palette;
 
-    const left = App.nav_width * u;
+    const left = self.navWidth() * u;
     const padding = 24 * u;
+    const top = App.titlebar_height * u;
     const content = Rect{
         .x = left + padding,
-        .y = padding,
+        .y = top + padding,
         .w = size.w - left - padding * 2,
-        .h = size.h - padding * 2,
+        .h = size.h - top - padding * 2,
     };
 
     // Header
@@ -2524,7 +2631,50 @@ fn setDetail(self: *App, comptime fmt: []const u8, args: anytype) void {
 
 fn activate(self: *App, hit: Hit) void {
     switch (hit) {
+        .back => {
+            const last = self.history.pop() orelse {
+                self.invalidate();
+                return;
+            };
+            self.page = last;
+            self.focus = .none;
+            switch (last) {
+                .settings => self.ensureRuntimes(),
+                .instances => self.ensureInstances(),
+                .logs => self.ensureLogRing(),
+                else => {},
+            }
+            self.invalidate();
+        },
+        .hamburger => {
+            self.nav_expanded = !self.nav_expanded;
+            self.focus = .none;
+            self.invalidate();
+        },
+        .cap_min => {
+            _ = c.ShowWindow(self.hwnd, c.SW_MINIMIZE);
+        },
+        .cap_max => {
+            if (c.IsZoomed(self.hwnd) != 0) {
+                _ = c.ShowWindow(self.hwnd, c.SW_RESTORE);
+            } else {
+                _ = c.ShowWindow(self.hwnd, c.SW_MAXIMIZE);
+            }
+        },
+        .cap_close => {
+            c.PostQuitMessage(0);
+        },
         .nav => |page| {
+            if (self.page != page) {
+                // Back navigation pops instead of pushing, so the stack holds
+                // only real forward transitions. Keep it bounded anyway.
+                if (self.history.items.len >= 64) {
+                    std.mem.copyForwards(Page, self.history.items[0 .. self.history.items.len - 1], self.history.items[1..]);
+                    self.history.items[self.history.items.len - 1] = self.page;
+                } else {
+                    self.history.append(self.allocator, self.page) catch {};
+                }
+            }
             self.page = page;
             self.focus = .none;
             switch (page) {
@@ -2925,6 +3075,13 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
     defer window.destroy();
     self.hwnd = window.hwnd;
 
+    // Install the app window proc BEFORE the first WM_NCCALCSIZE: the custom
+    // top bar claims the whole window rect as client area, and that decision
+    // is only consulted when a frame change (or resize) re-sends the message.
+    // Doing it after `resizeToDesignSize` would leave the system caption up.
+    host.installWindowProc(&windowProc);
+    g_app = self;
+
     // The composition target must exist before any paint: it builds the D3D11
     // device, the swapchain and the DComp visual tree.
     const composition = host.Composition.init(self.hwnd, @intFromFloat(App.design_width), @intFromFloat(App.design_height)) catch |err| {
@@ -2952,8 +3109,6 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
     self.renderer = try d2d.Renderer.init(&self.composition);
     self.has_renderer = true;
 
-    host.installWindowProc(&windowProc);
-    g_app = self;
     self.logger.log(.info, "app", "界面已启动，配置目录 {s}", .{self.launcher_dir});
     _ = c.SetFocus(self.hwnd);
     window.requestRedraw();
@@ -3044,6 +3199,80 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
     const self = g_app orelse return c.DefWindowProcW(hwnd, msg, wparam, lparam);
 
     switch (msg) {
+        // The custom top bar replaces the system caption: WM_NCCALCSIZE keeps
+        // the whole window rect as client area (inset when maximized so the
+        // off-screen resize frame does not clip content), and WM_NCHITTEST
+        // re-adds the resize borders and the drag region by hand.
+        c.WM_NCCALCSIZE => {
+            if (wparam != 0) {
+                if (c.IsZoomed(hwnd) != 0) {
+                    const dpi = d2d.windowDpi(hwnd);
+                    const frame = system.frameExtent(dpi);
+                    const rect: *c.RECT = @ptrFromInt(@as(usize, @bitCast(lparam)));
+                    rect.left += frame;
+                    rect.top += frame;
+                    rect.right -= frame;
+                    rect.bottom -= frame;
+                }
+                return 0;
+            }
+            return c.DefWindowProcW(hwnd, msg, wparam, lparam);
+        },
+        c.WM_NCHITTEST => {
+            if (c.IsIconic(hwnd) != 0) return c.HTCLIENT;
+            const x = lowordSigned(lparam);
+            const y = hiwordSigned(lparam);
+            var window_rect: c.RECT = undefined;
+            if (c.GetWindowRect(hwnd, &window_rect) == 0) return c.HTCLIENT;
+            const maximized = c.IsZoomed(hwnd) != 0;
+            if (!maximized) {
+                const dpi = d2d.windowDpi(hwnd);
+                const border: c_int = system.frameExtent(dpi);
+                const on_left = x < window_rect.left + border;
+                const on_right = x >= window_rect.right - border;
+                const on_top = y < window_rect.top + border;
+                const on_bottom = y >= window_rect.bottom - border;
+                if (on_top and on_left) return c.HTTOPLEFT;
+                if (on_top and on_right) return c.HTTOPRIGHT;
+                if (on_bottom and on_left) return c.HTBOTTOMLEFT;
+                if (on_bottom and on_right) return c.HTBOTTOMRIGHT;
+                if (on_left) return c.HTLEFT;
+                if (on_right) return c.HTRIGHT;
+                if (on_top) return c.HTTOP;
+                if (on_bottom) return c.HTBOTTOM;
+            }
+
+            var pt: c.POINT = .{ .x = x, .y = y };
+            _ = c.ScreenToClient(hwnd, &pt);
+            const top_h: i32 = @intFromFloat(App.titlebar_height * self.scale);
+            if (pt.y < top_h) {
+                // Interactive chrome keeps clicks; everything else drags.
+                const hit = self.hitTest(@floatFromInt(pt.x), @floatFromInt(pt.y));
+                if (hit == null) return c.HTCAPTION;
+            }
+            return c.HTCLIENT;
+        },
+        c.WM_NCLBUTTONDBLCLK => {
+            // Double-click the drag region toggles maximize, like a real
+            // caption. `HTCAPTION` arrives in wparam.
+            if (wparam == c.HTCAPTION) {
+                if (c.IsZoomed(hwnd) != 0) {
+                    _ = c.ShowWindow(hwnd, c.SW_RESTORE);
+                } else {
+                    _ = c.ShowWindow(hwnd, c.SW_MAXIMIZE);
+                }
+                return 0;
+            }
+            return c.DefWindowProcW(hwnd, msg, wparam, lparam);
+        },
+        c.WM_ACTIVATE => {
+            const active = loword(@bitCast(wparam)) != 0;
+            if (self.active != active) {
+                self.active = active;
+                self.invalidate();
+            }
+            return c.DefWindowProcW(hwnd, msg, wparam, lparam);
+        },
         c.WM_PAINT => {
             var ps: c.PAINTSTRUCT = undefined;
             _ = c.BeginPaint(hwnd, &ps);
@@ -3058,6 +3287,7 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
         },
         c.WM_ERASEBKGND => return 1,
         c.WM_SIZE => {
+            self.maximized = c.IsZoomed(hwnd) != 0;
             if (wparam == c.SIZE_MINIMIZED) {
                 self.minimized = true;
             } else {
@@ -3120,6 +3350,14 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
             self.onKeyDown(wparam);
             return 0;
         },
+        c.WM_SYSKEYDOWN => {
+            // The window has no WS_SYSMENU, so Windows no longer translates
+            // Alt+F4 into a close; do it here instead.
+            if (wparam == c.VK_F4 and (@as(u16, @bitCast(c.GetAsyncKeyState(c.VK_MENU))) & 0x8000) != 0) {
+                _ = c.DestroyWindow(hwnd);
+                return 0;
+            }
+        },
         c.WM_CHAR => {
             self.onChar(@truncate(wparam));
             return 0;
@@ -3181,4 +3419,14 @@ fn loword(value: c.LPARAM) u16 {
 
 fn hiword(value: c.LPARAM) u16 {
     return @truncate(@as(usize, @bitCast(value)) >> 16);
+}
+
+/// Screen coordinates in `WM_NCHITTEST` are signed and can be negative on a
+/// monitor left of / above the primary one, so they must be sign-extended.
+fn lowordSigned(value: c.LPARAM) i32 {
+    return @as(i16, @bitCast(@as(u16, @truncate(@as(usize, @bitCast(value))))));
+}
+
+fn hiwordSigned(value: c.LPARAM) i32 {
+    return @as(i16, @bitCast(@as(u16, @truncate(@as(usize, @bitCast(value)) >> 16))));
 }

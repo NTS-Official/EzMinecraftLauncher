@@ -318,7 +318,7 @@ pub fn navItem(
     }
 
     const icon_rect = Rect{
-        .x = rect.x + px(12, u),
+        .x = if (text.len == 0) rect.x + (rect.w - px(18, u)) / 2 else rect.x + px(12, u),
         .y = rect.y,
         .w = px(18, u),
         .h = rect.h,
@@ -340,6 +340,56 @@ pub fn navItem(
         u,
         .left,
     );
+}
+
+/// The hamburger (and any other icon-only flat button in the top bar): a
+/// 40x40 square whose fill lights up on hover, like WinUI's pane toggle.
+pub fn buttonIcon(r: *d2d.Renderer, th: *const Theme, rect: Rect, codepoint: []const u8, state: NavState, u: f32) void {
+    const p = &th.palette;
+    const radius = px(tokens.radii.control, u);
+    if (state.pressed) {
+        r.fillRound(rect, radius, theme_mod.color(p.subtle_pressed));
+    } else if (state.hovered and !state.selected) {
+        r.fillRound(rect, radius, theme_mod.color(p.subtle_hover));
+    }
+    glyph(r, rect, codepoint, 14 * u, theme_mod.color(p.text_primary));
+}
+
+// ------------------------------------------------------- title bar / captions
+
+pub const CaptionState = struct {
+    hovered: bool = false,
+    pressed: bool = false,
+};
+
+/// A WinUI caption button (minimize / maximize / close): glyph on a
+/// transparent fill that lights up on hover. The close button is the only
+/// dangerous one — its hover/pressed fills are the standard red.
+pub fn captionButton(
+    r: *d2d.Renderer,
+    th: *const Theme,
+    rect: Rect,
+    codepoint: []const u8,
+    state: CaptionState,
+    danger: bool,
+    u: f32,
+) void {
+    const p = &th.palette;
+    if (danger and state.hovered) {
+        r.fillRect(rect, Color.hex(0xC42B1C));
+    } else if (danger and state.pressed) {
+        r.fillRect(rect, Color.hex(0xC42B1C).withAlpha(0.7));
+    } else if (state.pressed) {
+        r.fillRect(rect, theme_mod.color(p.subtle_pressed));
+    } else if (state.hovered) {
+        r.fillRect(rect, theme_mod.color(p.subtle_hover));
+    }
+
+    const glyph_color = if (danger and (state.hovered or state.pressed))
+        Color.hex(0xFFFFFF)
+    else
+        theme_mod.color(p.text_primary);
+    glyph(r, rect, codepoint, 10 * u, glyph_color);
 }
 
 // --------------------------------------------------------------- progress bar

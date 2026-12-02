@@ -59,11 +59,17 @@ pub const Window = struct {
             if (c.GetLastError() != 1410) return error.RegisterClassFailed;
         }
 
+        // WS_OVERLAPPEDWINDOW without WS_CAPTION and WS_SYSMENU: the top bar is
+        // painted by the app. DWM ties the system caption buttons to WS_SYSMENU
+        // (not just WS_CAPTION), so both must go or they draw over ours.
+        // Alt+F4 is restored manually in the app window proc (WM_SYSKEYDOWN).
+        const style: c_uint = @as(c_uint, @intCast(c.WS_OVERLAPPEDWINDOW)) &
+            ~@as(c_uint, @intCast(c.WS_CAPTION | c.WS_SYSMENU));
         const hwnd = c.CreateWindowExW(
             @intCast(c.WS_EX_NOREDIRECTIONBITMAP),
             &class_buf,
             &title_buf,
-            @intCast(c.WS_OVERLAPPEDWINDOW),
+            @intCast(style),
             c.CW_USEDEFAULT,
             c.CW_USEDEFAULT,
             width,

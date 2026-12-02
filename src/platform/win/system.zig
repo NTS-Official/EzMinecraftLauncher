@@ -207,6 +207,16 @@ pub fn prefersReducedMotion() bool {
     return false;
 }
 
+/// The resize-border thickness in physical pixels at `dpi`: the hidden window
+/// frame (SM_CXFRAME) plus the padded border. The frameless window uses it for
+/// both WM_NCHITTEST resize zones and the maximized WM_NCCALCSIZE inset.
+pub fn frameExtent(dpi: u32) i32 {
+    const frame = c.GetSystemMetricsForDpi(c.SM_CXFRAME, dpi);
+    const padding = c.GetSystemMetricsForDpi(c.SM_CXPADDEDBORDER, dpi);
+    if (frame <= 0) return 8;
+    return frame + @max(padding, 0);
+}
+
 extern "shell32" fn ShellExecuteW(
     hwnd: ?*anyopaque,
     operation: [*:0]const u16,
