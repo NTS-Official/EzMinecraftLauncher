@@ -10,10 +10,12 @@ const std = @import("std");
 const d2d = @import("win32").d2d;
 const host = @import("win32").host;
 const system = @import("win32").system;
+const mft = @import("win32").mft;
 const c = d2d.c;
 const tokens = @import("tokens.zig");
 const theme_mod = @import("theme.zig");
 const widgets = @import("widgets.zig");
+const anim = @import("anim.zig");
 const mcl = @import("emcl");
 
 const config_mod = mcl.config;
@@ -87,9 +89,9 @@ const Hit = union(enum) {
     check_assets,
     export_diag,
     refind_java,
+    java_mft_search,
     java_download,
-    java_prev,
-    java_next,
+    java_pick,
     log_level: u8,
     instance: usize,
     instance_launch,
@@ -100,8 +102,7 @@ const Hit = union(enum) {
     instance_delete,
     instance_memory_dec,
     instance_memory_inc,
-    instance_java_prev,
-    instance_java_next,
+    instance_java_pick,
     instance_check,
     instance_name,
     instance_jvm,
@@ -116,6 +117,10 @@ const Hit = union(enum) {
     version_verify,
     version_launch,
     version_new_instance,
+    /// A row inside the open ComboBox flyout (index into its option list).
+    flyout_option: usize,
+    /// Anywhere outside the flyout: light dismiss, as in WinUI.
+    dismiss,
 };
 
 const HitRect = struct {
@@ -126,12 +131,22 @@ const HitRect = struct {
 const Focus = union(enum) {
     none,
     username,
-    version,
     game_root,
     memory,
     instance_name,
     instance_jvm,
     jvm_args,
+};
+
+/// Which ComboBox flyout (if any) is open.
+const Flyout = union(enum) {
+    none,
+    /// Home: 游戏版本 picker.
+    version,
+    /// Settings: 全局 Java runtime picker.
+    java,
+    /// Instance: 本实例 Java runtime picker.
+    instance_java,
 };
 
 // ------------------------------------------------------------------ text field
@@ -277,6 +292,228 @@ pub const JavaDownload = struct {
     }
 };
 
+/// Separate status/result channel so an opt-in MFT scan never replaces the
+/// routine Java-discovery line used on the Home and Instances pages.
+pub const MftSearch = struct {
+    mutex: mcl.io.Mutex = .{},
+    active: bool = false,
+    finished: bool = false,
+    consumed: bool = false,
+    ok: bool = false,
+    has_result: bool = false,
+    result: mft.ScanResult = .{},
+    message: [192]u8 = undefined,
+    message_len: usize = 0,
+
+    pub fn setMessage(self: *MftSearch, comptime fmt: []const u8, args: anytype) void {
+        const formatted = std.fmt.bufPrint(&self.message, fmt, args) catch return;
+        self.message_len = formatted.len;
+    }
+
+    pub fn text(self: *const MftSearch) []const u8 {
+        return self.message[0..self.message_len];
+    }
+};
+
+const MftMergeStats = struct {
+    discovered: usize = 0,
+    added: usize = 0,
+};
+
+fn appendUniqueRuntime(
+    allocator: std.mem.Allocator,
+    runtimes: *std.ArrayListUnmanaged(java_mod.Runtime),
+    candidate: java_mod.Runtime,
+) !bool {
+    const candidate_dir = std.fs.path.dirname(candidate.path) orelse candidate.path;
+    for (runtimes.items) |existing| {
+        const existing_dir = std.fs.path.dirname(existing.path) orelse existing.path;
+        if (std.ascii.eqlIgnoreCase(existing_dir, candidate_dir)) return false;
+    }
+
+    const owned_path = try allocator.dupe(u8, candidate.path);
+    errdefer allocator.free(owned_path);
+    try runtimes.append(allocator, .{ .path = owned_path, .major = candidate.major });
+    return true;
+}
+
+fn mergeMftRuntimes(app: *App, result: *const mft.ScanResult) !MftMergeStats {
+    var merged: std.ArrayListUnmanaged(java_mod.Runtime) = .empty;
+    errdefer {
+        for (merged.items) |runtime| app.allocator.free(runtime.path);
+        merged.deinit(app.allocator);
+    }
+
+    for (app.runtimes) |runtime| {
+        _ = try appendUniqueRuntime(app.allocator, &merged, runtime);
+    }
+
+    var stats: MftMergeStats = .{};
+    for (result.candidates[0..result.candidate_count]) |candidate| {
+        const detected = try java_mod.fromPath(app.allocator, candidate.path);
+        defer detected.deinit(app.allocator);
+        if (detected.major == 0) continue;
+        stats.discovered += 1;
+        const runtime: java_mod.Runtime = .{ .path = detected.path, .major = detected.major };
+        if (try appendUniqueRuntime(app.allocator, &merged, runtime)) stats.added += 1;
+    }
+
+    std.mem.sort(java_mod.Runtime, merged.items, {}, struct {
+        fn lessThan(_: void, a: java_mod.Runtime, b: java_mod.Runtime) bool {
+            if (a.major != b.major) return a.major > b.major;
+            return std.mem.lessThan(u8, a.path, b.path);
+        }
+    }.lessThan);
+
+    const owned = try merged.toOwnedSlice(app.allocator);
+    if (app.runtimes.len > 0) java_mod.freeRuntimes(app.allocator, app.runtimes);
+    app.runtimes = owned;
+    app.runtimes_loaded = true;
+    app.runtime_index = if (owned.len == 0) 0 else @min(app.runtime_index, owned.len - 1);
+    return stats;
+}
+
+fn mftSearchBusy(app: *App) bool {
+    app.mft_search.mutex.lock();
+    defer app.mft_search.mutex.unlock();
+    return app.mft_search.active;
+}
+
+fn mftCaption(app: *App, buf: []u8) []const u8 {
+    app.mft_search.mutex.lock();
+    defer app.mft_search.mutex.unlock();
+    if (app.mft_search.active) return "正在扫描 NTFS MFT…";
+    if (app.mft_search.message_len == 0) return "可手动扫描本机 NTFS 卷；不会在启动时运行";
+    return std.fmt.bufPrint(buf, "深度搜索：{s}", .{app.mft_search.text()}) catch app.mft_search.text();
+}
+
+fn startMftSearch(app: *App) void {
+    app.mft_search.mutex.lock();
+    if (app.mft_search.active or app.mft_worker != null) {
+        app.mft_search.mutex.unlock();
+        return;
+    }
+    app.mft_search.active = true;
+    app.mft_search.finished = false;
+    app.mft_search.consumed = false;
+    app.mft_search.ok = false;
+    app.mft_search.setMessage("正在枚举 NTFS 卷…", .{});
+    app.mft_search.mutex.unlock();
+
+    app.logger.log(.info, "java-mft", "用户启动 NTFS MFT Java 搜索", .{});
+    const thread = std.Thread.spawn(.{}, mftSearchWorkerMain, .{app}) catch |err| {
+        app.mft_search.mutex.lock();
+        app.mft_search.active = false;
+        app.mft_search.finished = true;
+        app.mft_search.ok = false;
+        app.mft_search.setMessage("无法启动搜索线程：{s}", .{@errorName(err)});
+        app.mft_search.mutex.unlock();
+        app.invalidate();
+        return;
+    };
+    app.mft_worker = thread;
+    app.invalidate();
+}
+
+fn mftSearchWorkerMain(app: *App) void {
+    const result = mft.scan(app.allocator) catch |err| {
+        app.mft_search.mutex.lock();
+        defer app.mft_search.mutex.unlock();
+        app.mft_search.active = false;
+        app.mft_search.finished = true;
+        app.mft_search.ok = false;
+        app.mft_search.setMessage("MFT 搜索失败：{s}", .{@errorName(err)});
+        return;
+    };
+
+    app.mft_search.mutex.lock();
+    defer app.mft_search.mutex.unlock();
+    app.mft_search.result = result;
+    app.mft_search.has_result = true;
+    app.mft_search.active = false;
+    app.mft_search.finished = true;
+    app.mft_search.ok = true;
+    app.mft_search.setMessage("扫描完成，正在读取 release 元数据…", .{});
+}
+
+fn logMftVolumeOutcomes(app: *App, result: *const mft.ScanResult) void {
+    if (result.drive_query_error != 0) {
+        app.logger.log(.err, "java-mft", "获取逻辑磁盘列表失败：Win32 {d}", .{result.drive_query_error});
+    }
+    for (result.volumes[0..result.volume_count]) |outcome| {
+        switch (outcome.status) {
+            .complete => app.logger.log(.info, "java-mft", "卷 {c}: 扫描完成；未解析候选 {d}", .{ outcome.drive_letter, outcome.unresolved_candidates }),
+            .partial, .candidate_limit_reached => app.logger.log(.warn, "java-mft", "卷 {c}: 部分扫描（{s}），未解析候选 {d}", .{ outcome.drive_letter, @tagName(outcome.status), outcome.unresolved_candidates }),
+            .access_denied, .io_error, .malformed_data, .unsupported_record_version, .unavailable => app.logger.log(.warn, "java-mft", "卷 {c}: {s}，Win32 {d}", .{ outcome.drive_letter, @tagName(outcome.status), outcome.win32_error }),
+            .unsupported_volume, .journal_unavailable => app.logger.log(.info, "java-mft", "卷 {c}: {s}", .{ outcome.drive_letter, @tagName(outcome.status) }),
+            .not_scanned => {},
+        }
+    }
+}
+
+fn pollMftSearch(app: *App) void {
+    var result: mft.ScanResult = .{};
+    var ok = false;
+    var has_result = false;
+    var message: [192]u8 = undefined;
+    var message_len: usize = 0;
+
+    app.mft_search.mutex.lock();
+    if (!app.mft_search.finished or app.mft_search.consumed) {
+        app.mft_search.mutex.unlock();
+        return;
+    }
+    app.mft_search.consumed = true;
+    ok = app.mft_search.ok;
+    has_result = app.mft_search.has_result;
+    if (has_result) {
+        result = app.mft_search.result;
+        app.mft_search.result = .{};
+        app.mft_search.has_result = false;
+    }
+    message_len = app.mft_search.message_len;
+    @memcpy(message[0..message_len], app.mft_search.message[0..message_len]);
+    app.mft_search.mutex.unlock();
+
+    if (app.mft_worker) |thread| {
+        thread.join();
+        app.mft_worker = null;
+    }
+    defer mft.deinitResult(app.allocator, &result);
+
+    if (!ok) {
+        app.logger.log(.err, "java-mft", "{s}", .{message[0..message_len]});
+        app.invalidate();
+        return;
+    }
+
+    logMftVolumeOutcomes(app, &result);
+    const stats = mergeMftRuntimes(app, &result) catch |err| {
+        app.mft_search.mutex.lock();
+        app.mft_search.setMessage("解析候选 Java 失败：{s}", .{@errorName(err)});
+        app.mft_search.mutex.unlock();
+        app.logger.log(.err, "java-mft", "整理搜索结果失败：{s}", .{@errorName(err)});
+        app.invalidate();
+        return;
+    };
+
+    app.mft_search.mutex.lock();
+    app.mft_search.setMessage("完成：新增 {d} 个 Java（识别 {d}），候选 {d} 个，扫描 {d} 个卷{s}", .{
+        stats.added,
+        stats.discovered,
+        result.candidate_count,
+        result.volume_count,
+        if (result.candidate_limit_reached) "；已达候选上限" else "",
+    });
+    app.mft_search.mutex.unlock();
+    app.logger.log(.info, "java-mft", "MFT 搜索完成：新增 {d} 个 Java，识别 {d}，扫描 {d} 个卷", .{
+        stats.added,
+        stats.discovered,
+        result.volume_count,
+    });
+    app.invalidate();
+}
+
 var g_app: ?*App = null;
 
 pub const App = struct {
@@ -309,6 +546,27 @@ pub const App = struct {
     /// High half of a surrogate pair seen in WM_CHAR, waiting for its low half.
     pending_high_surrogate: ?u16 = null,
 
+    // motion: each animated value rides its own tween; a settled tween costs
+    // nothing, so only active ones keep the frame loop invalidating.
+    /// Nav pane width, 0 = compact (icons) .. 1 = expanded (labels).
+    nav_tween: anim.Tween = .{ .from = 1, .to = 1 },
+    /// Selection pill position; seeded on the first paint, then slides.
+    pill_tween: anim.Tween = .{ .from = 0, .to = 0 },
+    pill_seeded: bool = false,
+    /// Distance of the current pill slide; drives the stretch-curve blend.
+    pill_travel: f32 = 0,
+    motion_was_running: bool = false,
+    /// The settings gear follows the WinUI Gallery's settings animation: a
+    /// short counter-clockwise wind-up first, then a forward spin that
+    /// settles gently — not a single linear turn.
+    gear_tween: anim.Tween = .{ .from = 0, .to = 0 },
+    /// Content entrance on page switches: 0 = slid down/transparent .. 1 = rest.
+    page_tween: anim.Tween = .{ .from = 1, .to = 1 },
+    /// Focus underline growth on the focused field.
+    focus_tween: anim.Tween = .{ .from = 1, .to = 1 },
+    /// 自动滚动 toggle knob.
+    autoscroll_tween: anim.Tween = .{ .from = 1, .to = 1 },
+
     // fields
     username: TextField,
     version: TextField,
@@ -334,6 +592,9 @@ pub const App = struct {
     /// Mojang runtime download; written by a worker thread, read by the UI.
     java_download: JavaDownload = .{},
     java_worker: ?std.Thread = null,
+    /// User-triggered, read-only MFT enumeration; separate from auto-discovery.
+    mft_search: MftSearch = .{},
+    mft_worker: ?std.Thread = null,
 
     // logging
     /// Allocated on the first visit to the 日志 page: the ring is 100 KiB of
@@ -376,6 +637,16 @@ pub const App = struct {
     layout_width: f32 = 0,
     layout_height: f32 = 0,
     memory_label_buf: [24]u8 = undefined,
+    java_line_buf: [96]u8 = undefined,
+
+    // ComboBox flyout: which dropdown is open, its animation, and the anchor
+    // rects recorded by the last paint (the flyout hangs off them).
+    flyout: Flyout = .none,
+    flyout_tween: anim.Tween = .{ .from = 0, .to = 0 },
+    flyout_anchor: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    version_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    java_pick_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    instance_java_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
 
     const design_width: f32 = 1000;
     const design_height: f32 = 680;
@@ -390,11 +661,7 @@ pub const App = struct {
     // ------------------------------------------------------------------- lifecycle
 
     fn launcherDir(allocator: std.mem.Allocator) ![]u8 {
-        const appdata = mcl.io.getEnvVarOwned(allocator, "APPDATA") catch {
-            return allocator.dupe(u8, ".");
-        };
-        defer allocator.free(appdata);
-        return std.fs.path.join(allocator, &.{ appdata, "EzMinecraftLauncher" });
+        return mcl.paths.launcherDataDirForSelf(allocator);
     }
 
     /// Keeps the swapchain buffers in step with the client area. The render target
@@ -416,7 +683,223 @@ pub const App = struct {
     }
 
     fn navWidth(self: *const App) f32 {
-        return if (self.nav_expanded) App.nav_width else App.compact_nav_width;
+        // Eased like WinUI's NavigationView pane motion: decelerate opening,
+        // accelerate closing.
+        const p = self.nav_tween.value(nowMs());
+        return App.compact_nav_width + (App.nav_width - App.compact_nav_width) * p;
+    }
+
+    // ------------------------------------------------------------------ motion
+
+    /// Sets keyboard focus, restarting the focus-underline tween from its
+    /// current position (WinUI's focus underline grows in / shrinks out).
+    fn setFocus(self: *App, focus: Focus) void {
+        const now_ms = nowMs();
+        const from = self.focus_tween.value(now_ms);
+        const same = std.meta.eql(self.focus, focus);
+        self.focus = focus;
+        if (same) return;
+        if (focus == .none) {
+            self.focus_tween.begin(now_ms, from, 0, anim.fast_ms, .fast_out_slow_in);
+        } else {
+            self.focus_tween.begin(now_ms, from, 1, anim.fast_ms, .fast_out_slow_in);
+        }
+    }
+
+    /// The flyout slides 8px toward the anchor while fading in, like the
+    /// WinUI Overlay/Split open animations.
+    fn openFlyout(self: *App, flyout: Flyout, anchor: Rect) void {
+        const now_ms = nowMs();
+        self.closeFlyout();
+        self.flyout = flyout;
+        self.flyout_anchor = anchor;
+        self.flyout_tween.begin(now_ms, 0, 1, anim.normal_ms, .fast_out_slow_in);
+    }
+
+    fn closeFlyout(self: *App) void {
+        if (self.flyout == .none) return;
+        self.flyout_tween.begin(nowMs(), self.flyout_tween.value(nowMs()), 0, anim.fast_ms, .fast_out_slow_in);
+    }
+
+    fn flyoutOpen(self: *const App) bool {
+        return self.flyout != .none;
+    }
+
+    fn flyoutAnimating(self: *const App, now_ms: i64) bool {
+        if (self.flyout == .none) return false;
+        return !self.flyout_tween.settled(now_ms);
+    }
+
+    /// How many options the open flyout shows.
+    fn flyoutCount(self: *const App) usize {
+        return switch (self.flyout) {
+            .version => self.version_ids.items.len,
+            .java => @as(usize, 1) + self.runtimes.len,
+            .instance_java => @as(usize, 1) + self.runtimes.len,
+            .none => 0,
+        };
+    }
+
+    /// Index of the currently-selected option, or none when nothing matches.
+    fn flyoutSelectedIndex(self: *App) ?usize {
+        return switch (self.flyout) {
+            .version => blk: {
+                const text = self.version.slice();
+                for (self.version_ids.items, 0..) |id, i| {
+                    if (std.mem.eql(u8, id, text)) break :blk i;
+                }
+                break :blk null;
+            },
+            .java => self.runtime_index,
+            .instance_java => self.instanceJavaListIndex(),
+            .none => null,
+        };
+    }
+
+    /// Which instance-java picker index matches the instance's custom path,
+    /// or null when it follows the global selection.
+    fn instanceJavaListIndex(self: *App) ?usize {
+        const inst = self.selectedInstance() orelse return null;
+        if (inst.java_path.len == 0) return 0;
+        for (self.runtimes, 0..) |rt, i| {
+            if (std.mem.eql(u8, rt.path, inst.java_path)) return i + 1;
+        }
+        return null;
+    }
+
+    /// Text for one flyout row, bound to a stable static buffer per call site.
+    fn flyoutOptionText(self: *App, index: usize) []const u8 {
+        switch (self.flyout) {
+            .version => {
+                if (index < self.version_ids.items.len) return self.version_ids.items[index];
+            },
+            .java, .instance_java => {
+                if (index == 0) return "跟随全局";
+                const i = index - 1;
+                if (i < self.runtimes.len) return self.runtimeShortLabel(i);
+            },
+            .none => {},
+        }
+        return "";
+    }
+
+    /// Short runtime label: display version + drive tail of the path.
+    fn runtimeShortLabel(self: *App, index: usize) []const u8 {
+        if (index >= self.runtimes.len) return "";
+        const rt = self.runtimes[index];
+        const tail_len: usize = 40;
+        const path = rt.path;
+        const start = if (path.len > tail_len) path.len - tail_len else 0;
+        const line = std.fmt.bufPrint(&self.java_line_buf, "Java {d} · …{s}", .{ rt.major, path[start..] }) catch return "";
+        return line;
+    }
+
+    /// Kick the content entrance for a page switch.
+    fn beginPageEntrance(self: *App) void {
+        self.page_tween.begin(nowMs(), 0, 1, anim.normal_ms, .fast_out_slow_in);
+    }
+
+    /// Start the pill slide toward the row the given page will select.
+    ///
+    /// This is WinUI's NavigationView selection-indicator motion, taken from
+    /// NavigationView.cpp's PlayIndicatorAnimations: 600ms, the indicator
+    /// stays opaque, its leading edge stretches toward the destination over
+    /// the first third, then the trailing edge contracts to the destination
+    /// over the rest. Interrupting a flight completes it first (upstream
+    /// contract), so the new tween always starts from the last target.
+    fn beginPillSlide(self: *App, page: Page) void {
+        const target = self.navPillTargetY(page) orelse return;
+        self.pill_tween.begin(nowMs(), self.pill_tween.to, target, pill_duration_ms, .linear);
+        self.pill_travel = @abs(target - self.pill_tween.from);
+        self.pill_seeded = true;
+    }
+
+    /// Duration of the selection-indicator transition, from WinUI's
+    /// PlayIndicatorAnimations keyframes (600ms, pivot keyed at 1/3).
+    const pill_duration_ms: i64 = 600;
+
+    /// The indicator's stretch curve, blended toward the distant-selection
+    /// curve as the travel distance grows (WinUI keeps (0.9,0.1),(1,0.2) up
+    /// to 80px and reaches (0.4,0),(0.6,1) at 240px).
+    fn pillStretchCurve(travel: f32) anim.Curve {
+        const t = std.math.clamp((travel - 80.0) / 160.0, 0.0, 1.0);
+        return blendCurve(
+            .{ .x1 = 0.9, .y1 = 0.1, .x2 = 1.0, .y2 = 0.2 },
+            .{ .x1 = 0.4, .y1 = 0.0, .x2 = 0.6, .y2 = 1.0 },
+            t,
+        );
+    }
+
+    /// The contraction curve (the trailing edge catching up), mirrored from
+    /// the stretch one.
+    fn pillContractCurve(travel: f32) anim.Curve {
+        const t = std.math.clamp((travel - 80.0) / 160.0, 0.0, 1.0);
+        return blendCurve(
+            .{ .x1 = 0.1, .y1 = 0.9, .x2 = 0.2, .y2 = 1.0 },
+            .{ .x1 = 0.4, .y1 = 0.0, .x2 = 0.6, .y2 = 1.0 },
+            t,
+        );
+    }
+
+    fn blendCurve(a: anim.Curve, b: anim.Curve, t: f32) anim.Curve {
+        return .{
+            .x1 = a.x1 + (b.x1 - a.x1) * t,
+            .y1 = a.y1 + (b.y1 - a.y1) * t,
+            .x2 = a.x2 + (b.x2 - a.x2) * t,
+            .y2 = a.y2 + (b.y2 - a.y2) * t,
+        };
+    }
+
+    /// Y of the nav pill for the page's row: rows start 8px below the top
+    /// bar with a 2px pitch, and the pill rides the row's vertical center.
+    /// The footer row (设置) is pinned to the pane bottom, so its row is
+    /// measured from the current window height.
+    /// Duration of the settings-gear wind-up + spin (WinUI Gallery pace:
+    /// short, fast in the middle, and a long gentle glide at the end).
+    const gear_duration_ms: i64 = 600;
+
+    /// Gear angle as a fraction of a full turn at `now` — signed: negative
+    /// during the counter-clockwise wind-up. Three beats, like the WinUI
+    /// Gallery gear: a short wind-up, a fast forward swing, then a long
+    /// glide that spends most of the run on the last quarter turn.
+    fn gearSpinFraction(self: *const App, now: i64) f32 {
+        const p = std.math.clamp(
+            @as(f32, @floatFromInt(now - self.gear_tween.start_ms)) / @as(f32, @floatFromInt(gear_duration_ms)),
+            0.0,
+            1.0,
+        );
+        const windup: f32 = 30.0 / 360.0;
+
+        // Beat 1 (0..0.16): wind up 30° counter-clockwise.
+        if (p <= 0.16) {
+            const windup_curve = anim.Curve{ .x1 = 0.4, .y1 = 0.0, .x2 = 0.6, .y2 = 1.0 };
+            return -windup * windup_curve.at(p / 0.16);
+        }
+        // Beat 2 (0.16..0.33): fast forward swing to 70% of a turn.
+        if (p <= 0.33) {
+            const swing = anim.Curve{ .x1 = 0.25, .y1 = 0.0, .x2 = 0.55, .y2 = 1.0 };
+            return -windup + (0.7 + windup) * swing.at((p - 0.16) / 0.17);
+        }
+        // Beat 3 (0.33..1.0, 67% of the run): the long glide, 70% → 100%.
+        const glide = anim.Curve{ .x1 = 0.15, .y1 = 0.0, .x2 = 0.0, .y2 = 1.0 };
+        return 0.7 + 0.3 * glide.at((p - 0.33) / 0.67);
+    }
+
+    fn navPillTargetY(self: *const App, page: Page) ?f32 {
+        const u = self.scale;
+        if (u <= 0) return null;
+        const top: f32 = App.titlebar_height * u;
+        if (page == footer_page) {
+            if (self.layout_height <= 0) return null;
+            return self.layout_height - (tokens.sizes.nav_item_height + 8) * u + tokens.sizes.nav_item_height * u * 0.5;
+        }
+        for (nav_pages, 0..) |nav_page, i| {
+            if (nav_page != page) continue;
+            return top + 8 * u +
+                @as(f32, @floatFromInt(i)) * (tokens.sizes.nav_item_height + 2) * u +
+                tokens.sizes.nav_item_height * u * 0.5;
+        }
+        return null;
     }
 
     /// Frameless since the custom top bar: the whole window rect is client area,
@@ -454,6 +937,14 @@ pub const App = struct {
     }
 
     fn shutdown(self: *App) void {
+        if (self.mft_worker) |thread| {
+            thread.join();
+            self.mft_worker = null;
+        }
+        if (self.mft_search.has_result) {
+            mft.deinitResult(self.allocator, &self.mft_search.result);
+            self.mft_search.has_result = false;
+        }
         self.saveConfig();
         logging.global = null;
         self.history.deinit(self.allocator);
@@ -807,38 +1298,6 @@ pub const App = struct {
         self.saveSelectedInstance();
     }
 
-    /// Java: empty path follows the global pick; otherwise a pinned runtime.
-    fn instanceJavaStep(self: *App, delta: i32) void {
-        const inst = self.selectedInstance() orelse return;
-        if (self.runtimes.len == 0) return;
-
-        var index: i32 = -1;
-        if (inst.java_path.len > 0) {
-            for (self.runtimes, 0..) |runtime, i| {
-                if (std.ascii.eqlIgnoreCase(runtime.path, inst.java_path)) {
-                    index = @intCast(i);
-                    break;
-                }
-            }
-        }
-
-        const count: i32 = @intCast(self.runtimes.len);
-        var next = index + delta;
-        if (next < -1) next = count - 1;
-        if (next > count - 1) next = -1;
-
-        if (inst.java_path.len > 0) self.allocator.free(inst.java_path);
-        if (next == -1) {
-            inst.java_path = "";
-            self.logger.log(.info, "instances", "{s} 的 Java 跟随全局", .{inst.id});
-        } else {
-            const runtime = self.runtimes[@intCast(next)];
-            inst.java_path = self.allocator.dupe(u8, runtime.path) catch "";
-            self.logger.log(.info, "instances", "{s} 的 Java 固定为 {d}: {s}", .{ inst.id, runtime.major, runtime.path });
-        }
-        self.saveSelectedInstance();
-    }
-
     fn instanceToggleCheck(self: *App) void {
         const inst = self.selectedInstance() orelse return;
         inst.check_assets = !inst.check_assets;
@@ -923,15 +1382,32 @@ pub const App = struct {
         self.applyRuntime(runtime);
     }
 
-    fn cycleRuntime(self: *App, delta: i32) void {
-        if (self.runtimes.len == 0) {
-            self.logger.log(.warn, "java", "没有可切换的 Java 运行时", .{});
+    /// Handles one option pick in the settings Java flyout.
+    fn pickGlobalJava(self: *App, index: usize) void {
+        if (index >= self.runtimes.len) return;
+        self.selectRuntime(index);
+        self.invalidate();
+    }
+
+    /// Handles one option pick in the instance Java flyout: index 0 follows
+    /// the global pick, anything else pins that runtime.
+    fn pickInstanceJava(self: *App, index: usize) void {
+        const inst = self.selectedInstance() orelse return;
+        if (index == 0) {
+            if (inst.java_path.len > 0) self.allocator.free(inst.java_path);
+            inst.java_path = "";
+            self.logger.log(.info, "instances", "{s} 的 Java 跟随全局", .{inst.id});
+            self.saveSelectedInstance();
             self.invalidate();
             return;
         }
-        const count: i32 = @intCast(self.runtimes.len);
-        const next = @mod(@as(i32, @intCast(self.runtime_index)) + delta, count);
-        self.selectRuntime(@intCast(next));
+        const i = index - 1;
+        if (i >= self.runtimes.len) return;
+        const runtime = self.runtimes[i];
+        if (inst.java_path.len > 0) self.allocator.free(inst.java_path);
+        inst.java_path = self.allocator.dupe(u8, runtime.path) catch "";
+        self.logger.log(.info, "instances", "{s} 的 Java 固定为 Java {d}", .{ inst.id, runtime.major });
+        self.saveSelectedInstance();
         self.invalidate();
     }
 
@@ -1170,6 +1646,7 @@ pub const App = struct {
     fn tick(self: *App) void {
         self.pollWorker();
         self.pollJavaDownload();
+        pollMftSearch(self);
 
         const now = nowMs();
         if (now - self.caret_at_ms > 530) {
@@ -1178,12 +1655,35 @@ pub const App = struct {
             if (self.focus != .none) self.invalidate();
         }
 
+        // Drop the flyout once its fade-out has finished.
+        if (self.flyout != .none and self.flyout_tween.settled(now) and self.flyout_tween.to == 0) {
+            self.flyout = .none;
+            self.invalidate();
+        }
+
+        // Motion: keep repainting while any tween is in flight — and paint
+        // one more frame when the last tween lands, so the resting state is
+        // the settled one, not the last mid-flight frame (a gear or pill
+        // that stops a degree short looks "crooked").
+        const running = self.anyTweenRunning(now);
+        if (running or (self.motion_was_running and !running)) self.invalidate();
+        self.motion_was_running = running;
+
         if (self.log_autoscroll) self.log_scroll = 0;
 
         if (self.dirty) {
             self.dirty = false;
             _ = c.InvalidateRect(self.hwnd, null, 0);
         }
+    }
+
+    fn anyTweenRunning(self: *const App, now: i64) bool {
+        if (!self.nav_tween.settled(now)) return true;
+        if (!self.pill_tween.settled(now)) return true;
+        if (!self.page_tween.settled(now)) return true;
+        if (!self.focus_tween.settled(now)) return true;
+        if (!self.autoscroll_tween.settled(now)) return true;
+        return self.flyoutAnimating(now);
     }
 
     fn invalidate(self: *App) void {
@@ -1262,6 +1762,7 @@ pub const App = struct {
         self.paintTopBar(u, size.w);
         self.paintNav(u, size.h);
         self.paintContent(u, size);
+        self.paintFlyout(u, size.w, size.h);
         if (r.end()) {
             // Composition has no implicit present: D2D only fills the back buffer.
             if (self.has_composition) self.composition.present();
@@ -1272,7 +1773,6 @@ pub const App = struct {
         }
     }
 
-    /// The custom caption: hamburger, app identity (drag region), a centred
     /// The custom caption: hamburger, app identity (drag region), and the three
     /// caption buttons. The window's title lives only here — the system caption
     fn paintTopBar(self: *App, u: f32, width: f32) void {
@@ -1353,9 +1853,66 @@ pub const App = struct {
         const p = &self.theme.palette;
         const nav_w = self.navWidth() * u;
         const top = App.titlebar_height * u;
+        const now = nowMs();
 
         // The rail sits on a slightly raised surface, like WinUI's NavigationView.
         r.fillRect(.{ .x = 0, .y = top, .w = nav_w, .h = height - top }, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.12 else 0.03));
+
+        // Selection indicator: one pill that crosses between rows with the
+        // WinUI PlayIndicatorAnimations motion — the leading edge stretches
+        // over the first third, the trailing edge contracts over the rest.
+        // The pill stays opaque the whole time; there is no fade.
+        if (!self.pill_seeded) {
+            if (self.navPillTargetY(self.page)) |ty| {
+                self.pill_tween.set(ty);
+                self.pill_travel = 0;
+                self.pill_seeded = true;
+            }
+        }
+        if (self.pill_seeded) {
+            const half = 8 * u;
+            const a = self.pill_tween.from;
+            const b = self.pill_tween.to;
+            const travel = self.pill_travel;
+            const flight_p = if (self.pill_tween.duration_ms > 0)
+                std.math.clamp(
+                    @as(f32, @floatFromInt(now - self.pill_tween.start_ms)) / @as(f32, @floatFromInt(self.pill_tween.duration_ms)),
+                    0.0,
+                    1.0,
+                )
+            else
+                @as(f32, 1.0);
+            const third = 1.0 / 3.0;
+            const stretch_e = if (flight_p <= third)
+                pillStretchCurve(travel).at(flight_p / third)
+            else
+                @as(f32, 1.0);
+            const contract_e = if (flight_p <= third)
+                @as(f32, 0.0)
+            else
+                pillContractCurve(travel).at((flight_p - third) / (1.0 - third));
+            const going_down = b >= a;
+            const top_edge = if (going_down)
+                a - half + (b - a) * contract_e
+            else
+                a - half - (a - b) * stretch_e;
+            const bottom_edge = if (going_down)
+                a + half + (b - a) * stretch_e
+            else
+                a + half - (a - b) * contract_e;
+            const pill = Rect{
+                .x = 3 * u,
+                .y = top_edge,
+                .w = 3 * u,
+                .h = bottom_edge - top_edge,
+            };
+            r.fillRound(pill, 1.5 * u, theme_mod.color(p.accent_fill));
+        }
+
+        // Labels fade in/out with the pane expansion instead of popping.
+        const expand_p = self.nav_tween.value(now);
+        const label_alpha = std.math.clamp((expand_p - 0.55) / 0.45, 0.0, 1.0);
+        const show_labels = label_alpha > 0.0;
 
         // Navigation items: labels when expanded, icon-only when collapsed.
         var y = top + 8 * u;
@@ -1366,8 +1923,9 @@ pub const App = struct {
                 .selected = selected,
                 .hovered = sameHit(self.hot, .{ .nav = page }),
                 .pressed = sameHit(self.pressed, .{ .nav = page }),
+                .text_alpha = label_alpha,
             };
-            widgets.navItem(r, &self.theme, rect, page.icon(), if (self.nav_expanded) page.title() else "", state, u);
+            widgets.navItem(r, &self.theme, rect, page.icon(), if (show_labels) page.title() else "", state, u);
             self.pushHit(rect, .{ .nav = page });
             y += tokens.sizes.nav_item_height * u + 2 * u;
         }
@@ -1383,11 +1941,13 @@ pub const App = struct {
             .selected = self.page == footer_page,
             .hovered = sameHit(self.hot, .{ .nav = footer_page }),
             .pressed = sameHit(self.pressed, .{ .nav = footer_page }),
+            .text_alpha = label_alpha,
+            .icon_spin = self.gearSpinFraction(now),
         };
-        widgets.navItem(r, &self.theme, footer_rect, footer_page.icon(), if (self.nav_expanded) footer_page.title() else "", footer_state, u);
+        widgets.navItem(r, &self.theme, footer_rect, footer_page.icon(), if (show_labels) footer_page.title() else "", footer_state, u);
         self.pushHit(footer_rect, .{ .nav = footer_page });
 
-        if (self.nav_expanded) {
+        if (show_labels) {
             // Footer: installed version count, above the settings row.
             var footer_buf: [64]u8 = undefined;
             const footer = std.fmt.bufPrint(&footer_buf, "已安装 {d} 个 26.x 版本", .{self.version_ids.items.len}) catch "";
@@ -1451,12 +2011,30 @@ pub const App = struct {
             .right,
         );
 
+        // Page entrance: the body rises 16px into place on the standard
+        // decelerate curve (WinUI page transitions); the header stays put.
+        // Clipping keeps the rising content inside the content layer.
+        const entrance = (1.0 - self.page_tween.value(nowMs())) * 16 * u;
         const body = Rect{
             .x = content.x,
             .y = content.y + title_h + 12 * u,
             .w = content.w,
             .h = content.h - title_h - 12 * u,
         };
+        if (entrance > 0.5) {
+            var entering = body;
+            entering.y += entrance;
+            r.pushClip(layer);
+            switch (self.page) {
+                .home => self.paintHome(u, entering),
+                .versions => self.paintVersions(u, entering),
+                .instances => self.paintInstances(u, entering),
+                .settings => self.paintSettings(u, entering),
+                .logs => self.paintLogs(u, entering),
+            }
+            r.popClip();
+            return;
+        }
 
         switch (self.page) {
             .home => self.paintHome(u, body),
@@ -1555,11 +2133,14 @@ pub const App = struct {
 
         self.formLabel(r, .{ .x = inner.x, .y = y, .w = label_w, .h = field_h }, "游戏版本", u);
         const version_rect = Rect{ .x = inner.x + label_w, .y = y, .w = inner.w - label_w, .h = field_h };
-        widgets.textBox(r, &self.theme, version_rect, self.version.slice(), "例如 26.3", if (self.focus == .version and self.caret_on) self.version.caret else null, .{
-            .focused = self.focus == .version,
-            .hovered = sameHit(self.hot, .version),
-        }, u);
+        const version_open = self.flyout == .version;
+        widgets.comboBox(r, &self.theme, version_rect, self.version.slice(), "选择版本", .{
+            .hovered = sameHit(self.hot, .version) and !version_open,
+            .pressed = version_open,
+            .focused = version_open,
+        }, if (version_open) self.flyout_tween.value(nowMs()) else 0, u);
         self.pushHit(version_rect, .version);
+        self.version_rect = version_rect;
         y += field_h + gap;
 
         const busy = self.running and !self.progress.finished;
@@ -1949,7 +2530,7 @@ pub const App = struct {
                 self.memoryLabel())
         else
             self.memoryLabel();
-        const java_text = if (inst) |it| (if (it.java_path.len > 0) it.java_path else self.java_line) else self.java_line;
+        const java_text = if (inst) |it| (if (it.java_path.len > 0) it.java_path else "跟随全局") else "跟随全局";
         const check_text = if (inst) |it| (if (it.check_assets) "启动时校验" else "跳过") else "启动时校验";
 
         var row_y = inner.y + 80 * u;
@@ -1967,31 +2548,28 @@ pub const App = struct {
         );
         row_y += 24 * u;
 
-        // Java — "跟随全局" (empty path) or a pinned runtime.
+        // Java — "跟随全局" (empty path) or a pinned runtime; the picker is
+        // a compact combo box whose flyout lists the detected runtimes.
         self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "Java", u);
-        const java_w = inner.w - 76 * u - 72 * u;
-        self.labelPathElided(
-            r,
-            .{ .x = inner.x + 76 * u, .y = row_y, .w = java_w, .h = small_h },
-            java_text,
-            tokens.typography.caption,
-            theme_mod.color(if (inst) |it| (if (it.java_path.len > 0) p.text_secondary else p.text_tertiary) else p.text_tertiary),
-            u,
-        );
         if (inst != null) {
-            const before = Rect{ .x = inner.right() - 68 * u, .y = row_y, .w = 30 * u, .h = small_h };
-            widgets.button(r, &self.theme, before, "‹", .subtle, .{
-                .hovered = sameHit(self.hot, .instance_java_prev),
-                .disabled = self.runtimes.len == 0,
-            }, u);
-            self.pushHit(before, .instance_java_prev);
-
-            const after = Rect{ .x = before.right() + 6 * u, .y = row_y, .w = 30 * u, .h = small_h };
-            widgets.button(r, &self.theme, after, "›", .subtle, .{
-                .hovered = sameHit(self.hot, .instance_java_next),
-                .disabled = self.runtimes.len == 0,
-            }, u);
-            self.pushHit(after, .instance_java_next);
+            const inst_java_open = self.flyout == .instance_java;
+            const inst_java_rect = Rect{ .x = inner.x + 76 * u, .y = row_y - 5 * u, .w = inner.w - 76 * u, .h = small_h + 10 * u };
+            widgets.comboBox(r, &self.theme, inst_java_rect, java_text, "跟随全局", .{
+                .hovered = sameHit(self.hot, .instance_java_pick) and !inst_java_open,
+                .pressed = inst_java_open,
+                .focused = inst_java_open,
+            }, if (inst_java_open) self.flyout_tween.value(nowMs()) else 0, u);
+            self.pushHit(inst_java_rect, .instance_java_pick);
+            self.instance_java_rect = inst_java_rect;
+        } else {
+            self.labelPathElided(
+                r,
+                .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = small_h },
+                java_text,
+                tokens.typography.caption,
+                theme_mod.color(p.text_tertiary),
+                u,
+            );
         }
         row_y += 24 * u;
 
@@ -2257,7 +2835,7 @@ pub const App = struct {
         self.pushHit(.{ .x = check_rect.x + 28 * u, .y = check_rect.y, .w = 220 * u, .h = 28 * u }, .check_assets);
 
         // ---- java
-        const java_card = Rect{ .x = right_x, .y = body.y, .w = left_w, .h = 132 * u };
+        const java_card = Rect{ .x = right_x, .y = body.y, .w = left_w, .h = 220 * u };
         widgets.card(r, &self.theme, java_card, u, false);
         const java_inner = java_card.inset(20 * u);
         self.cardTitle(r, .{ .x = java_inner.x, .y = java_inner.y, .w = java_inner.w - 28 * u, .h = 22 * u }, "Java 运行时", u);
@@ -2286,26 +2864,35 @@ pub const App = struct {
             theme_mod.color(p.text_secondary),
             u,
         );
+        var mft_caption_buf: [192]u8 = undefined;
+        self.labelPathElided(
+            r,
+            .{ .x = java_inner.x, .y = java_inner.y + 70 * u, .w = java_inner.w, .h = 24 * u },
+            mftCaption(self, &mft_caption_buf),
+            tokens.typography.caption,
+            theme_mod.color(p.text_tertiary),
+            u,
+        );
+        const mft_busy = mftSearchBusy(self) or self.mft_worker != null;
+        const mft_search_rect = Rect{ .x = java_inner.x, .y = java_inner.y + 100 * u, .w = 188 * u, .h = 32 * u };
+        widgets.button(r, &self.theme, mft_search_rect, if (mft_busy) "搜索中…" else "扫描全部 NTFS（MFT）", .standard, .{
+            .hovered = sameHit(self.hot, .java_mft_search),
+            .disabled = mft_busy,
+        }, u);
+        self.pushHit(mft_search_rect, .java_mft_search);
+
         const refind_rect = Rect{ .x = java_inner.right() - 120 * u, .y = java_inner.bottom() - 32 * u, .w = 120 * u, .h = 32 * u };
         widgets.button(r, &self.theme, refind_rect, "重新检测", .standard, .{ .hovered = sameHit(self.hot, .refind_java) }, u);
         self.pushHit(refind_rect, .refind_java);
 
-        // Runtime picker: ‹ n/m › walks the detected runtimes, the choice is persisted
-        // as config.java_path (a full popup list is not worth its own hit-testing).
-        const prev_rect = Rect{ .x = java_inner.x, .y = java_inner.bottom() - 32 * u, .w = 32 * u, .h = 32 * u };
-        widgets.button(r, &self.theme, prev_rect, "‹", .standard, .{
-            .hovered = sameHit(self.hot, .java_prev),
-            .disabled = self.runtimes.len < 2,
-        }, u);
-        self.pushHit(prev_rect, .java_prev);
-
-        const next_rect = Rect{ .x = prev_rect.right() + 4 * u, .y = prev_rect.y, .w = 32 * u, .h = 32 * u };
-        widgets.button(r, &self.theme, next_rect, "›", .standard, .{
-            .hovered = sameHit(self.hot, .java_next),
-            .disabled = self.runtimes.len < 2,
-        }, u);
-        self.pushHit(next_rect, .java_next);
-
+        // Runtime picker: a WinUI ComboBox whose flyout lists every detected
+        // runtime; the choice is persisted as config.java_path.
+        const java_open = self.flyout == .java;
+        var combo_label: []const u8 = "未检测到 Java";
+        if (self.runtime_index < self.runtimes.len) {
+            combo_label = self.runtimeShortLabel(self.runtime_index);
+        }
+        var combo_right = refind_rect.x - 8 * u;
         if (!self.javaSatisfied()) {
             // No detected runtime can run this version: offer Mojang's own runtime.
             const busy = self.javaDownloadBusy();
@@ -2314,17 +2901,23 @@ pub const App = struct {
                 "下载中…"
             else
                 std.fmt.bufPrint(&label_buf, "下载 Java {d}", .{self.requiredJavaMajor() orelse 0}) catch "下载 Java";
-            const download_rect = Rect{ .x = next_rect.right() + 8 * u, .y = next_rect.y, .w = 116 * u, .h = 32 * u };
+            const download_rect = Rect{ .x = refind_rect.x - 8 * u - 116 * u, .y = refind_rect.y, .w = 116 * u, .h = 32 * u };
             widgets.button(r, &self.theme, download_rect, text, .accent, .{
                 .hovered = sameHit(self.hot, .java_download),
                 .disabled = busy,
             }, u);
             self.pushHit(download_rect, .java_download);
-        } else if (self.runtimes.len > 0) {
-            var counter: [32]u8 = undefined;
-            const text = std.fmt.bufPrint(&counter, "{d} / {d}", .{ self.runtime_index + 1, self.runtimes.len }) catch "";
-            widgets.label(r, &self.theme, .{ .x = next_rect.right() + 8 * u, .y = next_rect.y, .w = 56 * u, .h = 32 * u }, text, tokens.typography.caption, theme_mod.color(p.text_tertiary), u, .left);
+            combo_right = download_rect.x - 8 * u;
         }
+        const java_combo_rect = Rect{ .x = java_inner.x, .y = refind_rect.y, .w = combo_right - java_inner.x, .h = 32 * u };
+        widgets.comboBox(r, &self.theme, java_combo_rect, combo_label, "选择运行时", .{
+            .hovered = sameHit(self.hot, .java_pick) and !java_open,
+            .pressed = java_open,
+            .focused = java_open,
+            .disabled = self.runtimes.len == 0,
+        }, if (java_open) self.flyout_tween.value(nowMs()) else 0, u);
+        self.pushHit(java_combo_rect, .java_pick);
+        self.java_pick_rect = java_combo_rect;
 
         // ---- diagnostics
         const diag = Rect{ .x = right_x, .y = java_card.bottom() + gap, .w = left_w, .h = 172 * u };
@@ -2375,6 +2968,111 @@ pub const App = struct {
         );
     }
 
+    // ------------------------------------------------------------------- flyout
+
+    /// The ComboBox flyout: a floating surface that fades + slides in over
+    /// 250ms (WinUI OverlayOpeningAnimation), closes over 167ms, lists every
+    /// option with an accent pill on the selected one, and light-dismisses.
+    fn paintFlyout(self: *App, u: f32, width: f32, height: f32) void {
+        const kind = self.flyout;
+        if (kind == .none) return;
+
+        const r = &self.renderer;
+        const p = &self.theme.palette;
+        // value() already applies the curve; the open/close choice only
+        // decides which of the two Fluent curves is in effect.
+        const eased = self.flyout_tween.value(nowMs());
+        const alpha = eased;
+        const anchor = self.flyout_anchor;
+        const row_h = 32 * u;
+        const inset = 8 * u;
+        const count = self.flyoutCount();
+        if (count == 0) {
+            self.flyout = .none;
+            return;
+        }
+
+        // Opening grows away from the anchor (down when it fits below, up
+        // otherwise) and closing shrinks back into it — the surface starts
+        // 8px closer to the anchor and slides to rest, never a dead drop.
+        const total_h = @as(f32, @floatFromInt(count)) * row_h + inset * 2;
+        const opens_down = anchor.y + anchor.h + total_h <= height - 8 * u;
+        const slide = 8 * u * (if (opens_down) @as(f32, eased - 1.0) else @as(f32, 1.0 - eased));
+
+        var surface_w = anchor.w;
+        const surface_h = total_h;
+        var surface_x = anchor.x;
+        var surface_y = anchor.bottom() + 4 * u;
+        if (!opens_down) surface_y = anchor.y - 4 * u - surface_h;
+        surface_x = @max(@min(surface_x, width - surface_w - 8 * u), 8 * u);
+        surface_w = @max(@min(surface_w, width - 16 * u), 120 * u);
+        if (surface_y < 8 * u) surface_y = 8 * u;
+
+        // Light dismiss: a full-window hit under the option rows.
+        self.pushHit(Rect{ .x = 0, .y = 0, .w = width, .h = height }, .dismiss);
+
+        // Surface: a solid, theme-aware sheet (WinUI flyouts are opaque, and
+        // the open/close fade applies to the whole sheet), the translucent
+        // layer tint on top, the flyout stroke rim and a soft drop shadow.
+        // Every fill's alpha is the fade multiplied by its resting alpha.
+        const surface = Rect{ .x = surface_x, .y = surface_y + slide, .w = surface_w, .h = surface_h };
+        const layer_base = theme_mod.color(p.layer_fill);
+        r.fillRound(surface, 8 * u, Color{ .r = 0, .g = 0, .b = 0, .a = 0.30 * alpha });
+        r.fillRound(surface, 8 * u, theme_mod.color(p.window_background).withAlpha(alpha));
+        r.fillRound(surface, 8 * u, layer_base.withAlpha(layer_base.a * alpha));
+        r.strokeRound(surface, 8 * u, theme_mod.color(p.flyout_stroke).withAlpha(theme_mod.color(p.flyout_stroke).a * alpha), 1);
+
+        // Options: 32u rows, hover pill, accent pill on the selected row.
+        const selected = self.flyoutSelectedIndex();
+        var option_y = surface.y + inset;
+        var index: usize = 0;
+        while (index < count) : (index += 1) {
+            const row = Rect{ .x = surface.x + 4 * u, .y = option_y, .w = surface.w - 8 * u, .h = row_h };
+            const hovered = sameHit(self.hot, .{ .flyout_option = index }) and self.flyout_tween.to == 1;
+            if (hovered) {
+                const hover = theme_mod.color(p.subtle_hover);
+                r.fillRound(row, 4 * u, hover.withAlpha(hover.a * alpha));
+            }
+            if (selected == index) {
+                // WinUI ComboBoxItemPill: a 3x16 accent bar on the leading edge.
+                r.fillRound(
+                    .{ .x = row.x + 4 * u, .y = row.y + (row_h - 16 * u) / 2, .w = 3 * u, .h = 16 * u },
+                    1.5 * u,
+                    theme_mod.color(p.accent_fill).withAlpha(alpha),
+                );
+            }
+            widgets.label(
+                r,
+                &self.theme,
+                .{ .x = row.x + 16 * u, .y = row.y, .w = row.w - 20 * u, .h = row_h },
+                self.flyoutOptionText(index),
+                tokens.typography.body,
+                theme_mod.color(p.text_primary).withAlpha(alpha),
+                u,
+                .left,
+            );
+            self.pushHit(row, .{ .flyout_option = index });
+            option_y += row_h;
+        }
+    }
+
+    /// Applies the option the user just picked, then starts the close fade.
+    fn commitFlyout(self: *App, index: usize) void {
+        switch (self.flyout) {
+            .version => {
+                if (index < self.version_ids.items.len) {
+                    self.version_index = index;
+                    self.version.set(self.version_ids.items[index]);
+                }
+            },
+            .java => self.pickGlobalJava(index),
+            .instance_java => self.pickInstanceJava(index),
+            .none => {},
+        }
+        self.closeFlyout();
+        self.invalidate();
+    }
+
     // ------------------------------------------------------------------- logs page
 
     fn paintLogs(self: *App, u: f32, body: Rect) void {
@@ -2393,7 +3091,8 @@ pub const App = struct {
         self.pushHit(clear_rect, .log_clear);
 
         const auto_rect = Rect{ .x = clear_rect.right() + 10 * u, .y = inner.y, .w = 130 * u, .h = bar_h };
-        widgets.toggleSwitch(r, &self.theme, auto_rect, self.log_autoscroll, .{ .hovered = sameHit(self.hot, .log_autoscroll) }, u);
+        const knob_p = self.autoscroll_tween.value(nowMs());
+        widgets.toggleSwitch(r, &self.theme, auto_rect, self.log_autoscroll, .{ .hovered = sameHit(self.hot, .log_autoscroll) }, knob_p, u);
         widgets.label(
             r,
             &self.theme,
@@ -2710,13 +3409,20 @@ pub const App = struct {
 
     fn activate(self: *App, hit: Hit) void {
         switch (hit) {
+            .java_mft_search => {
+                startMftSearch(self);
+                self.invalidate();
+            },
             .back => {
                 const last = self.history.pop() orelse {
                     self.invalidate();
                     return;
                 };
                 self.page = last;
-                self.focus = .none;
+                self.setFocus(.none);
+                self.beginPageEntrance();
+                self.beginPillSlide(last);
+                if (last == footer_page) self.gear_tween.begin(nowMs(), 0, 1, gear_duration_ms, .linear);
                 switch (last) {
                     .settings => self.ensureRuntimes(),
                     .instances => self.ensureInstances(),
@@ -2727,7 +3433,15 @@ pub const App = struct {
             },
             .hamburger => {
                 self.nav_expanded = !self.nav_expanded;
-                self.focus = .none;
+                self.setFocus(.none);
+                // Pane slide: decelerate opening, accelerate closing.
+                self.nav_tween.begin(
+                    nowMs(),
+                    self.nav_tween.value(nowMs()),
+                    if (self.nav_expanded) 1 else 0,
+                    anim.normal_ms,
+                    if (self.nav_expanded) anim.Curve.fast_out_slow_in else anim.Curve.slow_out_fast_in,
+                );
                 self.invalidate();
             },
             .cap_min => {
@@ -2755,7 +3469,10 @@ pub const App = struct {
                     }
                 }
                 self.page = page;
-                self.focus = .none;
+                self.setFocus(.none);
+                self.beginPageEntrance();
+                self.beginPillSlide(page);
+                if (page == footer_page) self.gear_tween.begin(nowMs(), 0, 1, gear_duration_ms, .linear);
                 switch (page) {
                     .settings => self.ensureRuntimes(),
                     .instances => self.ensureInstances(),
@@ -2773,8 +3490,17 @@ pub const App = struct {
                 self.invalidate();
             },
             .version => {
-                self.focus = .version;
-                self.version.caret = self.version.len;
+                // The version picker is a ComboBox: clicking it opens the flyout.
+                if (self.version_ids.items.len == 0) {
+                    self.invalidate();
+                    return;
+                }
+                if (self.flyout == .version) {
+                    self.closeFlyout();
+                } else {
+                    self.setFocus(.none);
+                    self.openFlyout(.version, self.version_rect);
+                }
                 self.invalidate();
             },
             .game_root => {
@@ -2831,8 +3557,14 @@ pub const App = struct {
                 self.invalidate();
             },
             .java_download => self.startJavaDownload(),
-            .java_prev => self.cycleRuntime(-1),
-            .java_next => self.cycleRuntime(1),
+            .java_pick => {
+                if (self.flyout == .java) {
+                    self.closeFlyout();
+                } else {
+                    self.openFlyout(.java, self.java_pick_rect);
+                }
+                self.invalidate();
+            },
             .log_level => |level| {
                 self.log_level = level;
                 self.logger.setMinLevel(@fromBackingInt(@intCast(@min(level, 3))));
@@ -2845,6 +3577,11 @@ pub const App = struct {
                     self.version.set(self.version_ids.items[index]);
                     self.invalidate();
                 }
+            },
+            .flyout_option => |index| self.commitFlyout(index),
+            .dismiss => {
+                self.closeFlyout();
+                self.invalidate();
             },
             .version_launch => {
                 if (self.version_index < self.version_ids.items.len) {
@@ -2893,8 +3630,14 @@ pub const App = struct {
             .instance_delete => self.deleteSelectedInstance(),
             .instance_memory_dec => self.instanceMemoryStep(-1),
             .instance_memory_inc => self.instanceMemoryStep(1),
-            .instance_java_prev => self.instanceJavaStep(-1),
-            .instance_java_next => self.instanceJavaStep(1),
+            .instance_java_pick => {
+                if (self.flyout == .instance_java) {
+                    self.closeFlyout();
+                } else {
+                    self.openFlyout(.instance_java, self.instance_java_rect);
+                }
+                self.invalidate();
+            },
             .instance_check => self.instanceToggleCheck(),
             .log_clear => {
                 if (self.log_ring) |ring| {
@@ -2907,6 +3650,7 @@ pub const App = struct {
             },
             .log_autoscroll => {
                 self.log_autoscroll = !self.log_autoscroll;
+                self.autoscroll_tween.begin(nowMs(), self.autoscroll_tween.value(nowMs()), if (self.log_autoscroll) 1 else 0, anim.faster_ms, .fast_out_slow_in);
                 self.invalidate();
             },
             .memory_dec => self.adjustMemory(-512),
@@ -2948,7 +3692,7 @@ pub const App = struct {
                 self.resetMemoryField() catch {};
                 self.saveConfig();
             },
-            .username, .version => {
+            .username => {
                 self.setConfigString(&self.config.username, self.username.slice());
                 self.saveConfig();
             },
@@ -2965,7 +3709,6 @@ pub const App = struct {
     fn focusedField(self: *App) ?*TextField {
         return switch (self.focus) {
             .username => &self.username,
-            .version => &self.version,
             .game_root => &self.game_root,
             .memory => &self.memory,
             .instance_name => &self.instance_name,
@@ -2976,16 +3719,15 @@ pub const App = struct {
     }
 
     fn cycleFocus(self: *App) void {
-        self.focus = switch (self.focus) {
+        self.setFocus(switch (self.focus) {
             .none => .username,
-            .username => .version,
-            .version => .game_root,
+            .username => .game_root,
             .game_root => .memory,
             .memory => .instance_name,
             .instance_name => .instance_jvm,
             .instance_jvm => .jvm_args,
             .jvm_args => .none,
-        };
+        });
         if (self.focusedField()) |field| field.caret = field.len;
         self.invalidate();
     }
@@ -2997,13 +3739,24 @@ pub const App = struct {
             self.cycleFocus();
             return;
         }
+        if (vk == c.VK_ESCAPE and self.flyoutOpen()) {
+            self.closeFlyout();
+            self.invalidate();
+            return;
+        }
+        if (vk == c.VK_RETURN and self.flyoutOpen()) {
+            // Enter picks the selected option (or closes on a no-match list).
+            self.commitFlyout(self.flyoutSelectedIndex() orelse self.flyoutCount());
+            return;
+        }
         if (vk == c.VK_RETURN) {
             if (self.focus != .none) self.commitField(self.focus);
             self.startLaunch();
             return;
         }
         if (vk == c.VK_ESCAPE) {
-            self.focus = .none;
+            self.setFocus(.none);
+            self.closeFlyout();
             self.invalidate();
             return;
         }
@@ -3056,8 +3809,6 @@ pub const App = struct {
     /// Surrogate pairs are held until their low half arrives.
     fn onChar(self: *App, unit: u16) void {
         const field = self.focusedField() orelse return;
-        // Version ids are ASCII: a CJK character there can only be a mistake.
-        if (self.focus == .version and unit > 126) return;
         field.insertCodeUnit(unit, &self.pending_high_surrogate);
         self.invalidate();
     }
@@ -3391,12 +4142,18 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
             const y = hiword(lparam);
             if (self.hitTest(@floatFromInt(x), @floatFromInt(y))) |hit| {
                 self.pressed = hit;
-                if (hit == .username or hit == .version or hit == .game_root or hit == .memory) {
-                    self.activate(hit);
+                switch (hit) {
+                    // Text fields commit on mouse-down; the combo boxes open
+                    // their flyout on mouse-down too, like WinUI.
+                    .username, .game_root, .memory, .version, .java_pick, .instance_java_pick => self.activate(hit),
+                    else => {},
                 }
             } else {
                 self.pressed = null;
-                self.focus = .none;
+                self.setFocus(.none);
+                if (self.flyoutOpen()) {
+                    self.closeFlyout();
+                }
             }
             self.invalidate();
             return 0;
@@ -3408,7 +4165,7 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
             if (self.pressed) |pressed| {
                 if (hit != null and App.sameHit(hit, pressed)) {
                     switch (pressed) {
-                        .username, .version, .game_root, .memory => {},
+                        .username, .version, .game_root, .memory, .java_pick, .instance_java_pick => {},
                         else => self.activate(pressed),
                     }
                 } else if (self.focus != .none) {

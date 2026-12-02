@@ -5,6 +5,7 @@
 //! as they arrive, so a multi-megabyte jar never has to sit in memory.
 
 const std = @import("std");
+const jsonz = @import("jsonz");
 const io_fs = @import("io_fs.zig");
 const core_io = @import("io.zig");
 
@@ -100,17 +101,16 @@ pub fn fetchBody(
     return allocator.dupe(u8, body.written());
 }
 
-/// Fetches a JSON document and parses it into `T`. The parse borrows from a
-/// temporary buffer, so the result must be used before this returns — which is
-/// what `fetchJsonParsed` arranges by parsing into `arena`.
+/// Fetches and parses a JSON document. The returned document owns its DOM
+/// storage through `arena`; caller must call `deinit` before the arena ends.
 pub fn fetchJsonIntoArena(
     allocator: std.mem.Allocator,
     arena: std.mem.Allocator,
     url: []const u8,
-) !std.json.Parsed(std.json.Value) {
+) !jsonz.dom.Document {
     const body = try fetchBody(allocator, url, 64 * 1024 * 1024);
     defer allocator.free(body);
-    return std.json.parseFromSlice(std.json.Value, arena, body, .{});
+    return jsonz.dom.parse(arena, body, .{});
 }
 
 fn hexToString(digest: *const [20]u8, out: *[40]u8) void {

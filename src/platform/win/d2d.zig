@@ -497,6 +497,35 @@ pub const Renderer = struct {
         self.context.lpVtbl[0].Base.PopAxisAlignedClip.?(self.target());
     }
 
+    /// Rotates every subsequent draw around (cx, cy) by `degrees` — used for
+    /// the ComboBox chevron flip. Always pair with resetTransform().
+    pub fn rotateAround(self: *Renderer, cx: f32, cy: f32, degrees: f32) void {
+        const rad = degrees * std.math.pi / 180.0;
+        const cos_v: f32 = @cos(rad);
+        const sin_v: f32 = @sin(rad);
+        const m = c.D2D1_MATRIX_3X2_F{
+            .unnamed_0 = .{
+                .unnamed_1 = .{
+                    ._11 = cos_v,
+                    ._12 = sin_v,
+                    ._21 = -sin_v,
+                    ._22 = cos_v,
+                    ._31 = cx - cos_v * cx + sin_v * cy,
+                    ._32 = cy - sin_v * cx - cos_v * cy,
+                },
+            },
+        };
+        self.context.lpVtbl[0].Base.SetTransform.?(self.target(), &m);
+    }
+
+    /// Back to the identity transform.
+    pub fn resetTransform(self: *Renderer) void {
+        const m = c.D2D1_MATRIX_3X2_F{
+            .unnamed_0 = .{ .unnamed_1 = .{ ._11 = 1, ._22 = 1 } },
+        };
+        self.context.lpVtbl[0].Base.SetTransform.?(self.target(), &m);
+    }
+
     /// Converts UTF-8 to UTF-16 and draws it. Over-long strings are truncated.
     pub fn text(self: *Renderer, str: []const u8, rect: Rect, opts: TextOpts) void {
         const b = self.brush orelse return;

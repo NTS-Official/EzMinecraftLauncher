@@ -341,12 +341,7 @@ fn exportDiagnostics(allocator: std.mem.Allocator, options: Options) !void {
     try printStdout("包含: 系统信息、{s}、{s} 末尾 128 KiB\n", .{ config_path, log_path });
 }
 fn launcherDir(allocator: std.mem.Allocator) ![]u8 {
-    const base = mcl.io.getEnvVarOwned(allocator, "APPDATA") catch |err| switch (err) {
-        error.EnvironmentVariableMissing => return error.NoAppData,
-        else => return err,
-    };
-    defer allocator.free(base);
-    return std.fs.path.join(allocator, &.{ base, "EzMinecraftLauncher" });
+    return paths.launcherDataDirForSelf(allocator);
 }
 
 fn listVersions(allocator: std.mem.Allocator, options: Options) !void {

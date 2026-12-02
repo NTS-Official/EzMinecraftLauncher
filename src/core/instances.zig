@@ -14,6 +14,7 @@
 //! slug is sanitized to `[a-z0-9-]` and made unique.
 
 const std = @import("std");
+const jsonz = @import("jsonz");
 const io_fs = @import("io_fs.zig");
 const core_io = @import("io.zig");
 
@@ -124,7 +125,7 @@ pub const Store = struct {
         const raw = try io_fs.cwd().readFileAlloc(allocator, path, 1024 * 1024);
         defer allocator.free(raw);
 
-        const parsed = try std.json.parseFromSlice(Instance, allocator, raw, .{
+        var parsed = try jsonz.typed.parse(Instance, allocator, raw, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
@@ -193,7 +194,7 @@ pub const Store = struct {
         const final_path = try std.fs.path.join(allocator, &.{ dir_path, "instance.json" });
         defer allocator.free(final_path);
 
-        const json = try std.json.Stringify.valueAlloc(allocator, instance, .{ .whitespace = .indent_2 });
+        const json = try jsonz.typed.toSlice(allocator, instance.*, .{ .pretty = true, .indent = 2 });
         defer allocator.free(json);
 
         {

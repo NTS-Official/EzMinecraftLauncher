@@ -9,6 +9,7 @@
 //! but reconstruction is out of scope: no 26.x index sets either flag.
 
 const std = @import("std");
+const jsonz = @import("jsonz");
 const io_fs = @import("io_fs.zig");
 
 pub const Error = error{
@@ -37,51 +38,53 @@ pub const Index = struct {
     }
 };
 
-fn field(obj: std.json.Value, key: []const u8) ?std.json.Value {
-    return switch (obj) {
-        .object => |o| o.get(key),
-        else => null,
-    };
+fn field(obj: jsonz.dom.Node, key: []const u8) ?jsonz.dom.Node {
+    return obj.get(key);
 }
 
-fn asBool(obj: std.json.Value, key: []const u8) bool {
+fn asBool(obj: jsonz.dom.Node, key: []const u8) bool {
     const value = field(obj, key) orelse return false;
-    return switch (value) {
-        .bool => |b| b,
-        else => false,
-    };
+    return value.asBool() orelse false;
 }
 
 /// Parses an asset index. All returned memory lives in `arena`.
 pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Index {
-    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_bytes, .{});
+    var document = try jsonz.dom.parse(arena, json_bytes, .{});
+    defer document.deinit();
+    const root = document.root();
 
     const objects_value = field(root, "objects") orelse return Error.MissingField;
-    const map = switch (objects_value) {
-        .object => |o| o,
-        else => return Error.NotAnObject,
-    };
+    if (!objects_value.isObject()) return Error.NotAnObject;
 
     var objects = std.ArrayListUnmanaged(Object).empty;
-    var it = map.iterator();
+    errdefer {
+        for (objects.items) |object| {
+            arena.free(object.path);
+            arena.free(object.hash);
+        }
+        objects.deinit(arena);
+    }
+
+    var it = objects_value.objectIterator() catch return Error.NotAnObject;
     while (it.next()) |entry| {
-        const hash_value = field(entry.value_ptr.*, "hash") orelse return Error.MissingField;
-        const hash = switch (hash_value) {
-            .string => |s| s,
-            else => return Error.MissingField,
-        };
-        const size_value = field(entry.value_ptr.*, "size") orelse return Error.MissingField;
-        const size = switch (size_value) {
-            .integer => |i| if (i >= 0) @as(u64, @intCast(i)) else 0,
-            else => return Error.WrongType,
-        };
-        // Prism derives the on-disk path from the hash, so a short hash is a
-        // corrupt index rather than something to paper over.
+        const hash_node = field(entry.value, "hash") orelse return Error.MissingField;
+        const hash = hash_node.asString() orelse return Error.MissingField;
+        const size_node = field(entry.value, "size") orelse return Error.MissingField;
+        const size = if (size_node.asNumber(.u64)) |value|
+            value
+        else if (size_node.asNumber(.i64)) |value|
+            if (value >= 0) @as(u64, @intCast(value)) else return Error.WrongType
+        else
+            return Error.WrongType;
         if (hash.len < 2) return Error.WrongType;
 
+        const owned_path = try arena.dupe(u8, entry.key);
+        errdefer arena.free(owned_path);
+        const owned_hash = try arena.dupe(u8, hash);
+        errdefer arena.free(owned_hash);
         try objects.append(arena, .{
-            .path = entry.key_ptr.*,
-            .hash = hash,
+            .path = owned_path,
+            .hash = owned_hash,
             .size = size,
         });
     }

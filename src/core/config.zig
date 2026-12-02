@@ -1,12 +1,13 @@
 //! Persistent launcher configuration.
 //!
 //! The file lives in the per-user launcher data directory
-//! (`%APPDATA%\EzMinecraftLauncher\config.json`) and is written atomically
+//! (`%LOCALAPPDATA%\EzMinecraftLauncher\config.json`, or beside a portable build) and is written atomically
 //! (temporary file + rename) so a crash mid-write cannot corrupt it. Unknown
 //! fields are ignored on read to stay forward compatible, and every string
 //! field is owned by the allocator passed to `load`, released by `deinit`.
 
 const std = @import("std");
+const jsonz = @import("jsonz");
 const paths = @import("paths.zig");
 const io_fs = @import("io_fs.zig");
 
@@ -105,7 +106,7 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !Config {
         return try Config.defaults(allocator);
     }
 
-    const parsed = std.json.parseFromSlice(
+    var parsed = jsonz.typed.parse(
         Config,
         allocator,
         raw,
@@ -144,7 +145,7 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !Config {
 /// disk before it replaces the real one, so readers never observe a partial
 /// document.
 pub fn save(allocator: std.mem.Allocator, config: Config, path: []const u8) !void {
-    const json = try std.json.Stringify.valueAlloc(allocator, config, .{ .whitespace = .indent_2 });
+    const json = try jsonz.typed.toSlice(allocator, config, .{ .pretty = true, .indent = 2 });
     defer allocator.free(json);
 
     if (std.fs.path.dirname(path)) |dir| {
@@ -250,7 +251,8 @@ test "unknown fields are ignored" {
 
     try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{
         .sub_path = "config.json",
-        .data = \\{"username":"Steve","future_field":123,"nested":{"a":[1,2,3]}}
+        .data =
+        \\{"username":"Steve","future_field":123,"nested":{"a":[1,2,3]}}
         ,
     });
 

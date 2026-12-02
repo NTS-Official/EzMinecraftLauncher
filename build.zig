@@ -24,6 +24,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const jsonz_dep = b.dependency("jsonz", .{ .target = target, .optimize = optimize });
+    emcl_mod.addImport("jsonz", jsonz_dep.module("jsonz"));
 
     // Win32 platform layer: the translated headers, the Direct2D renderer, the
     // composition host that owns the toplevel window, and system integration

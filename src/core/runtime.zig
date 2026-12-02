@@ -15,6 +15,7 @@
 //! executable bit as meaningless on Windows.
 
 const std = @import("std");
+const jsonz = @import("jsonz");
 const io_fs = @import("io_fs.zig");
 const http = @import("http.zig");
 
@@ -82,6 +83,13 @@ pub const Platform = enum {
     }
 };
 
+fn firstBuild(root: jsonz.dom.Node, component: []const u8, platform: Platform) Error!jsonz.dom.Node {
+    const platform_value = root.get(platform.key()) orelse return Error.UnknownPlatform;
+    const component_value = platform_value.get(component) orelse return Error.UnknownComponent;
+    var builds = component_value.arrayIterator() catch return Error.UnknownComponent;
+    return builds.next() orelse Error.UnknownComponent;
+}
+
 /// Resolves the component manifest URL for `component` on `platform` from the
 /// per-flavour index.
 pub fn manifestUrlFor(
@@ -90,20 +98,14 @@ pub fn manifestUrlFor(
     component: []const u8,
     platform: Platform,
 ) ![]u8 {
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, index_json, .{});
-    defer parsed.deinit();
+    var document = try jsonz.dom.parse(allocator, index_json, .{});
+    defer document.deinit();
 
-    const root = parsed.value.object;
-    const platform_value = root.get(platform.key()) orelse return Error.UnknownPlatform;
-    const component_value = platform_value.object.get(component) orelse return Error.UnknownComponent;
-
-    // Components list the builds newest-first; the first entry is current.
-    const builds = component_value.array.items;
-    if (builds.len == 0) return Error.UnknownComponent;
-
-    const manifest = builds[0].object.get("manifest") orelse return Error.UnknownComponent;
-    const url = manifest.object.get("url") orelse return Error.UnknownComponent;
-    return allocator.dupe(u8, url.string);
+    const build = try firstBuild(document.root(), component, platform);
+    const manifest = build.get("manifest") orelse return Error.UnknownComponent;
+    const url_node = manifest.get("url") orelse return Error.UnknownComponent;
+    const url = url_node.asString() orelse return Error.UnknownComponent;
+    return allocator.dupe(u8, url);
 }
 
 /// Parses the manifest of one runtime into an install plan. Directories and
@@ -118,47 +120,40 @@ pub fn parseManifest(
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    const parsed = std.json.parseFromSlice(std.json.Value, a, manifest_json, .{}) catch |err| switch (err) {
+    const document = jsonz.dom.parse(a, manifest_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return Error.OutOfMemory,
         else => return Error.EmptyManifest,
     };
-    defer parsed.deinit();
 
-    const files_value = parsed.value.object.get("files") orelse return Error.EmptyManifest;
+    const files_value = document.root().get("files") orelse return Error.EmptyManifest;
     var files: std.ArrayListUnmanaged(FileEntry) = .empty;
 
-    var iterator = files_value.object.iterator();
+    var iterator = files_value.objectIterator() catch return Error.EmptyManifest;
     while (iterator.next()) |kv| {
-        const entry = kv.value_ptr.*;
-        if (entry != .object) continue;
+        const entry = kv.value;
+        const kind = entry.get("type") orelse continue;
+        if (!std.mem.eql(u8, kind.asString() orelse continue, "file")) continue;
 
-        const kind = entry.object.get("type") orelse continue;
-        if (!std.mem.eql(u8, kind.string, "file")) continue;
+        const downloads = entry.get("downloads") orelse continue;
+        const raw = downloads.get("raw") orelse continue;
+        const url_node = raw.get("url") orelse continue;
+        const sha1_node = raw.get("sha1") orelse continue;
+        const url = url_node.asString() orelse continue;
+        const sha1 = sha1_node.asString() orelse continue;
 
-        const downloads = entry.object.get("downloads") orelse continue;
-        const raw = downloads.object.get("raw") orelse continue;
-
-        const url_value = raw.object.get("url") orelse continue;
-        const sha1_value = raw.object.get("sha1") orelse continue;
-        if (url_value != .string or sha1_value != .string) continue;
-
-        var size: u64 = 0;
-        if (raw.object.get("size")) |size_value| {
-            size = switch (size_value) {
-                .integer => |value| @intCast(@max(value, 0)),
-                else => 0,
-            };
-        }
-
-        var executable = false;
-        if (entry.object.get("executable")) |flag| {
-            executable = flag == .bool and flag.bool;
-        }
+        const size: u64 = if (raw.get("size")) |size_node|
+            size_node.asNumber(.u64) orelse if (size_node.asNumber(.i64)) |value|
+                if (value >= 0) @intCast(value) else 0
+            else
+                0
+        else
+            0;
+        const executable = if (entry.get("executable")) |flag| flag.asBool() orelse false else false;
 
         try files.append(a, .{
-            .path = try a.dupe(u8, kv.key_ptr.*),
-            .url = try a.dupe(u8, url_value.string),
-            .sha1 = try a.dupe(u8, sha1_value.string),
+            .path = try a.dupe(u8, kv.key),
+            .url = try a.dupe(u8, url),
+            .sha1 = try a.dupe(u8, sha1),
             .size = size,
             .executable = executable,
         });
@@ -182,17 +177,14 @@ pub fn versionNameFor(
     component: []const u8,
     platform: Platform,
 ) ![]u8 {
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, index_json, .{});
-    defer parsed.deinit();
+    var document = try jsonz.dom.parse(allocator, index_json, .{});
+    defer document.deinit();
 
-    const platform_value = parsed.value.object.get(platform.key()) orelse return Error.UnknownPlatform;
-    const component_value = platform_value.object.get(component) orelse return Error.UnknownComponent;
-    const builds = component_value.array.items;
-    if (builds.len == 0) return Error.UnknownComponent;
-
-    const version = builds[0].object.get("version") orelse return Error.UnknownComponent;
-    const name = version.object.get("name") orelse return Error.UnknownComponent;
-    return allocator.dupe(u8, name.string);
+    const build = try firstBuild(document.root(), component, platform);
+    const version = build.get("version") orelse return Error.UnknownComponent;
+    const name_node = version.get("name") orelse return Error.UnknownComponent;
+    const name = name_node.asString() orelse return Error.UnknownComponent;
+    return allocator.dupe(u8, name);
 }
 
 pub const FetchPlanOptions = struct {

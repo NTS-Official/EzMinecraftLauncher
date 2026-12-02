@@ -35,9 +35,14 @@
     // `zig build --fetch` can be used to fetch all dependencies of a package, recursively.
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
-    // No dependencies: the Win32/DirectX headers are translated by the build
-    // system's own `addTranslateC` step (see build.zig).
-    .dependencies = .{},
+    // The Win32/DirectX headers are translated by the build system's own
+    // `addTranslateC` step (see build.zig); `jsonz` is the external JSON dependency.
+    .dependencies = .{
+        .jsonz = .{
+            .url = "https://codeload.github.com/KercyDing/jsonz/tar.gz/refs/tags/v0.11.0",
+            .hash = "jsonz-0.11.0-DD_xnl1aCQDIwfRcq7TA-PWpq1oIcD-ptxbcj6PawWYc",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

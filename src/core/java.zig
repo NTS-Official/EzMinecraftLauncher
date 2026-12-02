@@ -2,9 +2,8 @@
 //!
 //! Prism ships and manages its own JREs; a demo launcher instead has to find
 //! something usable on the machine. 26.x declares `javaVersion.majorVersion`,
-//! so the job is: enumerate plausible `javaw.exe`s, ask each one its version,
-//! and pick the cheapest runtime that satisfies the requirement (preferring a
-//! newer one only when nothing matches).
+//! so the job is: enumerate plausible `javaw.exe`s, read each install's `release`
+//! metadata without launching it, and choose a suitable runtime.
 
 const std = @import("std");
 const io_fs = @import("io_fs.zig");
@@ -18,7 +17,7 @@ pub const Error = error{
 pub const Java = struct {
     /// Absolute path to the executable, preferring `javaw.exe` on Windows.
     path: []const u8,
-    /// Major version as reported by `java -version`, e.g. 21 or 8.
+    /// Major version read from the install's `release` file, e.g. 21 or 8.
     major: u32,
     /// False when `major` is below what the version JSON requires; the caller
     /// can still launch, but should warn.
@@ -29,58 +28,61 @@ pub const Java = struct {
     }
 };
 
-/// Parses the first `"1.8.0_400"` / `"21.0.2"` / `"25-ea"` style token out of a
-/// `java -version` banner. Handles the pre-9 `1.x` scheme by returning `x`.
-pub fn parseVersionMajor(banner: []const u8) ?u32 {
-    const start = std.mem.indexOfScalar(u8, banner, '"') orelse return null;
-    const rest = banner[start + 1 ..];
-    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
-    const version = rest[0..end];
+/// Reads the `JAVA_VERSION` property from a JDK/JRE `release` file.
+/// Handles both modern versions (`21.0.2`, `25-ea`) and legacy `1.x` versions.
+pub fn parseReleaseVersionMajor(bytes: []const u8) ?u32 {
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (!std.mem.startsWith(u8, line, "JAVA_VERSION=")) continue;
+        var version = std.mem.trim(u8, line["JAVA_VERSION=".len..], " \t\r");
+        if (version.len >= 2 and version[0] == '"' and version[version.len - 1] == '"') {
+            version = version[1 .. version.len - 1];
+        }
+        return parseVersionValue(version);
+    }
+    return null;
+}
+
+fn parseVersionValue(version: []const u8) ?u32 {
     if (version.len == 0) return null;
-
-    var i: usize = 0;
-    while (i < version.len and std.ascii.isDigit(version[i])) i += 1;
-    if (i == 0) return null;
-    const first = std.fmt.parseInt(u32, version[0..i], 10) catch return null;
+    var digit_end: usize = 0;
+    while (digit_end < version.len and std.ascii.isDigit(version[digit_end])) digit_end += 1;
+    if (digit_end == 0) return null;
+    const first = std.fmt.parseInt(u32, version[0..digit_end], 10) catch return null;
     if (first != 1) return first;
-
-    // "1.8.0_400" -> 8
-    var j = i;
-    if (j < version.len and version[j] == '.') j += 1;
-    const digit_start = j;
-    while (j < version.len and std.ascii.isDigit(version[j])) j += 1;
-    if (j == digit_start) return 1;
-    return std.fmt.parseInt(u32, version[digit_start..j], 10) catch 1;
+    if (digit_end >= version.len or version[digit_end] != '.') return first;
+    const legacy_start = digit_end + 1;
+    var legacy_end = legacy_start;
+    while (legacy_end < version.len and std.ascii.isDigit(version[legacy_end])) legacy_end += 1;
+    if (legacy_end == legacy_start) return null;
+    return std.fmt.parseInt(u32, version[legacy_start..legacy_end], 10) catch null;
 }
 
-/// Asks one executable for its version. Public so an explicit user-configured
-/// path can be described the same way a discovered one is.
+/// Reads the install's release metadata without launching the executable.
 pub fn probeVersion(allocator: std.mem.Allocator, exe_path: []const u8) ?u32 {
-    return probe(allocator, exe_path);
+    const bin_dir = std.fs.path.dirname(exe_path) orelse return null;
+    const home = if (std.ascii.eqlIgnoreCase(std.fs.path.basename(bin_dir), "bin"))
+        (std.fs.path.dirname(bin_dir) orelse return null)
+    else
+        bin_dir;
+    return readReleaseVersion(allocator, home);
 }
 
-/// Wraps a user-chosen executable, probing its major version when possible.
+fn readReleaseVersion(allocator: std.mem.Allocator, home: []const u8) ?u32 {
+    const release_path = std.fs.path.join(allocator, &.{ home, "release" }) catch return null;
+    defer allocator.free(release_path);
+    const bytes = io_fs.cwd().readFileAlloc(allocator, release_path, 64 * 1024) catch return null;
+    defer allocator.free(bytes);
+    return parseReleaseVersionMajor(bytes);
+}
+
+/// Wraps a user-chosen executable, reading the install's release metadata.
 pub fn fromPath(allocator: std.mem.Allocator, exe_path: []const u8) !Java {
     const owned = try allocator.dupe(u8, exe_path);
     errdefer allocator.free(owned);
-    const major = probe(allocator, exe_path) orelse 0;
+    const major = probeVersion(allocator, exe_path) orelse 0;
     return .{ .path = owned, .major = major, .meets_requirement = major != 0 };
-}
-
-fn probe(allocator: std.mem.Allocator, exe_path: []const u8) ?u32 {
-    var argv = [_][]const u8{ exe_path, "-version" };
-    const result = std.process.run(allocator, core_io.get(), .{
-        .argv = &argv,
-        .stdout_limit = .limited(64 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-        .create_no_window = true,
-    }) catch return null;
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    // The version banner goes to stderr on every JDK.
-    if (parseVersionMajor(result.stderr)) |major| return major;
-    return parseVersionMajor(result.stdout);
 }
 
 const Candidate = struct {
@@ -97,7 +99,7 @@ fn addCandidate(
     for (list.items) |existing| {
         if (std.ascii.eqlIgnoreCase(existing.path, exe_path)) return;
     }
-    const major = probe(allocator, exe_path) orelse return;
+    const major = probeVersion(allocator, exe_path) orelse return;
     const owned = try allocator.dupe(u8, exe_path);
     errdefer allocator.free(owned);
     try list.append(allocator, .{ .path = owned, .major = major });
@@ -131,57 +133,92 @@ fn tryExeName(
     if (fileExists(candidate)) try addCandidate(allocator, list, candidate);
 }
 
-fn scanParent(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(Candidate), parent: []const u8) !void {
+const MAX_PROGRAM_FILES_ENTRIES: usize = 128;
+const MAX_VENDOR_INSTALLS: usize = 32;
+const MAX_PATH_ENTRIES: usize = 128;
+
+fn scanChildHomes(
+    allocator: std.mem.Allocator,
+    candidates: *std.ArrayListUnmanaged(Candidate),
+    parent: []const u8,
+    max_entries: usize,
+) !void {
     var dir = io_fs.openDirAbsolute(parent, .{ .iterate = true }) catch return;
     defer dir.close();
-
     var it = dir.iterate();
-    while (it.next() catch return) |entry| {
+    var entries_seen: usize = 0;
+    while (entries_seen < max_entries and candidates.items.len < 32) {
+        const entry = (it.next() catch return) orelse break;
+        entries_seen += 1;
         if (entry.kind != .directory) continue;
         const child = std.fs.path.join(allocator, &.{ parent, entry.name }) catch continue;
         defer allocator.free(child);
-        try scanJavaHome(allocator, list, child);
+        try scanJavaHome(allocator, candidates, child);
     }
 }
 
-/// Enumerates every plausible runtime once: `MCL_JAVA`, `JAVA_HOME`, `PATH`,
-/// then the usual Windows install roots. Probes each candidate with
-/// `java -version`, which is why this is only done for `scan`/`find`.
+/// Searches only the root, direct children, and one install level below each
+/// vendor directory; both directory levels are bounded to avoid a drive crawl.
+fn scanProgramFilesRoot(
+    allocator: std.mem.Allocator,
+    candidates: *std.ArrayListUnmanaged(Candidate),
+    root: []const u8,
+) !void {
+    try scanJavaHome(allocator, candidates, root);
+    var dir = io_fs.openDirAbsolute(root, .{ .iterate = true }) catch return;
+    defer dir.close();
+    var it = dir.iterate();
+    var entries_seen: usize = 0;
+    while (entries_seen < MAX_PROGRAM_FILES_ENTRIES and candidates.items.len < 32) {
+        const entry = (it.next() catch return) orelse break;
+        entries_seen += 1;
+        if (entry.kind != .directory) continue;
+        const child = std.fs.path.join(allocator, &.{ root, entry.name }) catch continue;
+        defer allocator.free(child);
+        try scanJavaHome(allocator, candidates, child);
+        try scanChildHomes(allocator, candidates, child, MAX_VENDOR_INSTALLS);
+    }
+}
+
+/// Enumerates environment-provided locations first, then bounded Program Files
+/// roots. No filesystem-wide recursive search occurs during normal discovery.
 fn collectCandidates(allocator: std.mem.Allocator, candidates: *std.ArrayListUnmanaged(Candidate)) !void {
-    // 1. Explicit override.
     if (core_io.getEnvVarOwned(allocator, "MCL_JAVA")) |override| {
         defer allocator.free(override);
-        try addCandidate(allocator, candidates, override);
+        if (fileExists(override)) {
+            try addCandidate(allocator, candidates, override);
+        } else {
+            try scanJavaHome(allocator, candidates, override);
+        }
     } else |_| {}
 
-    // 2. JAVA_HOME.
     if (core_io.getEnvVarOwned(allocator, "JAVA_HOME")) |home| {
         defer allocator.free(home);
         try scanJavaHome(allocator, candidates, home);
     } else |_| {}
 
-    // 3. PATH.
     if (core_io.getEnvVarOwned(allocator, "PATH")) |path_var| {
         defer allocator.free(path_var);
         var it = std.mem.splitScalar(u8, path_var, ';');
-        while (it.next()) |dir_path| {
+        var entries_seen: usize = 0;
+        while (entries_seen < MAX_PATH_ENTRIES) {
+            const raw_dir = it.next() orelse break;
+            entries_seen += 1;
+            const dir_path = std.mem.trim(u8, raw_dir, " \t\"");
             if (dir_path.len == 0) continue;
             try tryExeName(allocator, candidates, dir_path, "javaw.exe");
             try tryExeName(allocator, candidates, dir_path, "java.exe");
         }
     } else |_| {}
 
-    // 4. Well-known install roots.
-    const roots = [_][]const u8{
-        "C:\\Program Files\\Eclipse Adoptium",
-        "C:\\Program Files\\Java",
-        "C:\\Program Files\\BellSoft",
-        "C:\\Program Files\\GraalVM\\JDKs",
-        "C:\\Program Files\\Microsoft",
-        "C:\\Program Files\\Zulu",
-        "C:\\Program Files (x86)\\Java",
-    };
-    for (roots) |root| try scanParent(allocator, candidates, root);
+    const root_vars = [_][]const u8{ "ProgramFiles", "ProgramFiles(x86)" };
+    for (root_vars) |name| {
+        if (core_io.getEnvVarOwned(allocator, name)) |root| {
+            defer allocator.free(root);
+            try scanProgramFilesRoot(allocator, candidates, root);
+        } else |_| {}
+        if (candidates.items.len >= 32) return;
+    }
 }
 
 /// A runtime discovered on this machine, for the "Java 运行时" settings page.
@@ -195,8 +232,8 @@ pub fn freeRuntimes(allocator: std.mem.Allocator, runtimes: []Runtime) void {
     allocator.free(runtimes);
 }
 
-/// Every runtime found on the machine, newest first. Never fails because a
-/// probe failed — an empty slice just means "nothing installed".
+/// Every runtime found in the bounded environment/Program Files search, newest
+/// first. An empty slice means no readable Java release metadata was found.
 pub fn scan(allocator: std.mem.Allocator) ![]Runtime {
     var candidates = std.ArrayListUnmanaged(Candidate).empty;
     defer {
@@ -242,8 +279,8 @@ pub fn scan(allocator: std.mem.Allocator) ![]Runtime {
 
 /// Finds a Java runtime, preferring one that satisfies `required_major`.
 ///
-/// Search order: `MCL_JAVA`, `JAVA_HOME`, `PATH`, then the usual Windows
-/// install roots. The caller owns the result's `path`.
+/// Search order: `MCL_JAVA`, `JAVA_HOME`, `PATH`, then environment-provided
+/// `ProgramFiles` and `ProgramFiles(x86)` roots. The caller owns `path`.
 pub fn find(allocator: std.mem.Allocator, required_major: ?u32) !Java {
     var candidates = std.ArrayListUnmanaged(Candidate).empty;
     defer {
@@ -279,34 +316,43 @@ pub fn find(allocator: std.mem.Allocator, required_major: ?u32) !Java {
 // Tests
 // ---------------------------------------------------------------------------
 
-test "parseVersionMajor understands modern and legacy banners" {
-    try std.testing.expectEqual(@as(u32, 21), parseVersionMajor(
-        "openjdk version \"21.0.2\" 2024-01-16 LTS",
+test "parseReleaseVersionMajor handles modern, legacy, and early access versions" {
+    try std.testing.expectEqual(@as(u32, 21), parseReleaseVersionMajor(
+        "IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_VERSION=\"21.0.2\"\n",
     ).?);
-    try std.testing.expectEqual(@as(u32, 8), parseVersionMajor(
-        "java version \"1.8.0_400\"",
+    try std.testing.expectEqual(@as(u32, 8), parseReleaseVersionMajor(
+        "JAVA_VERSION=\"1.8.0_400\"\n",
     ).?);
-    try std.testing.expectEqual(@as(u32, 25), parseVersionMajor(
-        "openjdk version \"25-ea\" 2025-09-16",
+    try std.testing.expectEqual(@as(u32, 25), parseReleaseVersionMajor(
+        "JAVA_VERSION=\"25-ea\"\n",
     ).?);
-    try std.testing.expectEqual(@as(u32, 17), parseVersionMajor(
-        "openjdk version \"17\" 2021-09-14",
+    try std.testing.expectEqual(@as(u32, 17), parseReleaseVersionMajor(
+        "JAVA_VERSION=17\n",
     ).?);
-    try std.testing.expect(parseVersionMajor("no quotes here") == null);
-    try std.testing.expect(parseVersionMajor("") == null);
+    try std.testing.expect(parseReleaseVersionMajor("IMPLEMENTOR=\"Vendor\"\n") == null);
+    try std.testing.expect(parseReleaseVersionMajor("JAVA_VERSION=\"bad\"\n") == null);
 }
 
-test "find returns a runtime whose major is parsed correctly" {
-    const a = std.testing.allocator;
-    const java = find(a, 8) catch |err| switch (err) {
-        Error.NoJavaFound => return, // CI may not have a JDK
-        else => return err,
-    };
-    defer java.deinit(a);
+test "probeVersion reads bounded release metadata without launching java" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = io_fs.Dir.fromRaw(tmp.dir);
+    try dir.makePath("jdk/bin");
+    {
+        var release = try dir.createFile("jdk/release", .{ .truncate = true });
+        defer release.close();
+        try release.writeAll("JAVA_VERSION=\"22.0.1\"\n");
+    }
+    {
+        var executable = try dir.createFile("jdk/bin/java.exe", .{ .truncate = true });
+        defer executable.close();
+        try executable.writeAll("not executed");
+    }
 
-    try std.testing.expect(java.major >= 8);
-    try std.testing.expect(java.meets_requirement);
-    try std.testing.expect(std.fs.path.isAbsolute(java.path));
-    try std.testing.expect(std.mem.endsWith(u8, java.path, "java.exe") or
-        std.mem.endsWith(u8, java.path, "javaw.exe"));
+    const home = try dir.realpathAlloc(allocator, "jdk");
+    defer allocator.free(home);
+    const exe_path = try std.fs.path.join(allocator, &.{ home, "bin", "java.exe" });
+    defer allocator.free(exe_path);
+    try std.testing.expectEqual(@as(?u32, 22), probeVersion(allocator, exe_path));
 }

@@ -8,6 +8,7 @@ pub const theme = @import("theme.zig");
 pub const widgets = @import("widgets.zig");
 pub const text_field = @import("text_field.zig");
 pub const logfmt = @import("logfmt.zig");
+pub const anim = @import("anim.zig");
 // `shell.zig` is intentionally *not* exported here: it drives a real window
 // through the Win32 host, so it is compiled as part of the executable module
 // (which owns the `win32` import) while this module stays headless and testable.
@@ -20,4 +21,5 @@ test {
     std.testing.refAllDecls(widgets);
     std.testing.refAllDecls(text_field);
     std.testing.refAllDecls(logfmt);
+    std.testing.refAllDecls(anim);
 }

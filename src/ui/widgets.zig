@@ -191,6 +191,8 @@ pub const TextBoxState = struct {
     /// Extra effective-pixel inset from the right edge for the text/caret
     /// (NumberBox reserves this strip for its spin buttons).
     text_right: f32 = 0,
+    /// Focus underline growth, 0..1 (WinUI's focus underline animation).
+    focus_p: f32 = 1,
 };
 
 pub fn textBox(
@@ -228,13 +230,19 @@ pub fn textBox(
         1,
     );
     if (state.focused) {
-        const underline = Rect{
-            .x = rect.x + px(1, u),
-            .y = rect.bottom() - px(1.5, u),
-            .w = rect.w - px(2, u),
-            .h = px(1.5, u),
-        };
-        r.fillRound(underline, px(1, u), theme_mod.color(p.accent_fill));
+        // WinUI's focus underline grows from the left edge over the focus
+        // animation; the shell feeds the eased progress in via `focus_p`.
+        const progress = std.math.clamp(state.focus_p, 0.0, 1.0);
+        const full = rect.w - px(2, u);
+        if (progress > 0) {
+            const underline = Rect{
+                .x = rect.x + px(1, u),
+                .y = rect.bottom() - px(1.5, u),
+                .w = @max(full * progress, px(1, u)),
+                .h = px(1.5, u),
+            };
+            r.fillRound(underline, px(1, u), theme_mod.color(p.accent_fill));
+        }
     }
 
     const text_rect = Rect{
@@ -288,6 +296,12 @@ pub const NavState = struct {
     selected: bool = false,
     hovered: bool = false,
     pressed: bool = false,
+    /// Label fade while the nav pane slides open/closed (0..1). At 0 the
+    /// caller passes no text at all, so the label is skipped.
+    text_alpha: f32 = 1,
+    /// Optional icon spin (0..1): the icon rotates 360° with it, used for
+    /// the settings gear when its page activates.
+    icon_spin: f32 = 0,
 };
 
 pub fn navItem(
@@ -314,16 +328,8 @@ pub fn navItem(
         r.fillRound(rect, radius, theme_mod.color(fill));
     }
 
-    // The selection indicator: a 3px accent bar hugging the left edge.
-    if (state.selected) {
-        const bar = Rect{
-            .x = rect.x + px(1, u),
-            .y = rect.y + rect.h * 0.5 - px(8, u),
-            .w = px(3, u),
-            .h = px(16, u),
-        };
-        r.fillRound(bar, px(1.5, u), theme_mod.color(p.accent_fill));
-    }
+    // The selection pill is drawn by the shell so it can slide between rows,
+    // like WinUI's animated NavigationView indicator.
 
     const icon_rect = Rect{
         .x = if (text.len == 0) rect.x + (rect.w - px(18, u)) / 2 else rect.x + px(12, u),
@@ -331,7 +337,19 @@ pub fn navItem(
         .w = px(18, u),
         .h = rect.h,
     };
-    glyph(r, icon_rect, icon, px(16, u), theme_mod.color(p.text_primary));
+    // Pressed icons dim to half opacity, like WinUI's pressed icon state.
+    var icon_color = theme_mod.color(p.text_primary);
+    if (state.pressed) icon_color = icon_color.withAlpha(icon_color.a * 0.5);
+    if (@abs(state.icon_spin) > 0.001) {
+        r.rotateAround(icon_rect.x + icon_rect.w * 0.5, icon_rect.y + icon_rect.h * 0.5, 360.0 * state.icon_spin);
+        glyph(r, icon_rect, icon, px(16, u), icon_color);
+        r.resetTransform();
+    } else {
+        glyph(r, icon_rect, icon, px(16, u), icon_color);
+    }
+
+    var label_color = theme_mod.color(if (state.selected) p.text_primary else p.text_secondary);
+    if (state.text_alpha < 1) label_color = label_color.withAlpha(label_color.a * state.text_alpha);
 
     label(
         r,
@@ -344,7 +362,7 @@ pub fn navItem(
         },
         text,
         tokens.typography.body,
-        theme_mod.color(if (state.selected) p.text_primary else p.text_secondary),
+        label_color,
         u,
         .left,
     );
@@ -360,7 +378,10 @@ pub fn buttonIcon(r: *d2d.Renderer, th: *const Theme, rect: Rect, codepoint: []c
     } else if (state.hovered and !state.selected) {
         r.fillRound(rect, radius, theme_mod.color(p.subtle_hover));
     }
-    glyph(r, rect, codepoint, 14 * u, theme_mod.color(p.text_primary));
+    // Pressed icons dim to half opacity, like WinUI's pressed icon state.
+    var icon_color = theme_mod.color(p.text_primary);
+    if (state.pressed) icon_color = icon_color.withAlpha(icon_color.a * 0.5);
+    glyph(r, rect, codepoint, 14 * u, icon_color);
 }
 
 // ------------------------------------------------------- title bar / captions
@@ -393,10 +414,12 @@ pub fn captionButton(
         r.fillRect(rect, theme_mod.color(p.subtle_hover));
     }
 
-    const glyph_color = if (danger and (state.hovered or state.pressed))
+    var glyph_color = if (danger and (state.hovered or state.pressed))
         Color.hex(0xFFFFFF)
     else
         theme_mod.color(p.text_primary);
+    // Pressed caption glyphs dim to half opacity.
+    if (state.pressed) glyph_color = glyph_color.withAlpha(glyph_color.a * 0.5);
     glyph(r, rect, codepoint, 10 * u, glyph_color);
 }
 
@@ -419,9 +442,10 @@ pub fn progressBar(r: *d2d.Renderer, th: *const Theme, rect: Rect, fraction: f32
 
 // -------------------------------------------------------------- toggle switch
 
-pub fn toggleSwitch(r: *d2d.Renderer, th: *const Theme, rect: Rect, on: bool, state: Interact, u: f32) void {
+pub fn toggleSwitch(r: *d2d.Renderer, th: *const Theme, rect: Rect, on: bool, state: Interact, knob_p: f32, u: f32) void {
     const p = &th.palette;
-    // WinUI ToggleSwitch: 40x20 track with a 14px knob.
+    // WinUI ToggleSwitch: 40x20 track with a 12->14px knob that slides across
+    // in 83ms (`knob_p` is the eased progress, 0 = fully off, 1 = fully on).
     const track = Rect{
         .x = rect.x,
         .y = rect.y + rect.h * 0.5 - px(10, u),
@@ -451,8 +475,11 @@ pub fn toggleSwitch(r: *d2d.Renderer, th: *const Theme, rect: Rect, on: bool, st
     else
         theme_mod.color(p.text_secondary);
 
-    const knob_d = px(if (on) 14 else 12, u);
-    const knob_x = if (on) track.right() - knob_d - px(3, u) else track.x + px(3, u);
+    const progress = std.math.clamp(knob_p, 0.0, 1.0);
+    const knob_d = px(12, u) + px(2, u) * progress;
+    const off_x = track.x + px(3, u);
+    const on_x = track.right() - knob_d - px(3, u);
+    const knob_x = off_x + (on_x - off_x) * progress;
     r.fillRound(
         .{ .x = knob_x, .y = track.y + (track.h - knob_d) * 0.5, .w = knob_d, .h = knob_d },
         knob_d * 0.5,
@@ -568,7 +595,9 @@ pub fn radio(r: *d2d.Renderer, th: *const Theme, rect: Rect, selected: bool, sta
 /// Closed ComboBox visual: a standard-height field with the selected text and
 /// a chevron at the right. (The popup flyout is painted by the shell with
 /// `card` + `flyout_stroke`; this paints only the control itself.)
-pub fn comboBox(r: *d2d.Renderer, th: *const Theme, rect: Rect, text: []const u8, placeholder: []const u8, state: TextBoxState, u: f32) void {
+/// `chev_p` (0..1) is the flyout's open progress: the chevron flips 180° with
+/// it, and a pressed control dims its glyphs, like WinUI's pressed states.
+pub fn comboBox(r: *d2d.Renderer, th: *const Theme, rect: Rect, text: []const u8, placeholder: []const u8, state: TextBoxState, chev_p: f32, u: f32) void {
     const p = &th.palette;
     const radius = px(tokens.radii.control, u);
 
@@ -586,15 +615,20 @@ pub fn comboBox(r: *d2d.Renderer, th: *const Theme, rect: Rect, text: []const u8
     if (state.focused) focusRing(r, th, rect, radius);
 
     // Drop-down glyph: ComboBoxDropDownGlyphForeground (TextFillColorSecondary).
+    // WinUI flips it 180° while the flyout opens; a pressed control dims it.
     const glyph_rect = Rect{ .x = rect.right() - px(30, u), .y = rect.y, .w = px(20, u), .h = rect.h };
-    glyph(
-        r,
-        glyph_rect,
-        "\u{e70d}",
-        px(12, u),
-        theme_mod.color(if (state.disabled) p.text_disabled else p.text_secondary),
-    );
+    var chev_color = theme_mod.color(if (state.disabled) p.text_disabled else p.text_secondary);
+    if (state.pressed) chev_color = chev_color.withAlpha(chev_color.a * 0.5);
+    if (chev_p > 0.001) {
+        r.rotateAround(glyph_rect.x + glyph_rect.w * 0.5, glyph_rect.y + glyph_rect.h * 0.5, 180.0 * chev_p);
+        glyph(r, glyph_rect, "\u{e70d}", px(12, u), chev_color);
+        r.resetTransform();
+    } else {
+        glyph(r, glyph_rect, "\u{e70d}", px(12, u), chev_color);
+    }
 
+    var text_color = theme_mod.color(if (state.disabled) p.text_disabled else p.text_primary);
+    if (state.pressed) text_color = text_color.withAlpha(text_color.a * 0.5);
     const text_rect = Rect{
         .x = rect.x + px(12, u),
         .y = rect.y,
@@ -604,7 +638,7 @@ pub fn comboBox(r: *d2d.Renderer, th: *const Theme, rect: Rect, text: []const u8
     if (text.len == 0) {
         label(r, th, text_rect, placeholder, tokens.typography.body, theme_mod.color(p.text_tertiary), u, .left);
     } else {
-        label(r, th, text_rect, text, tokens.typography.body, theme_mod.color(if (state.disabled) p.text_disabled else p.text_primary), u, .left);
+        label(r, th, text_rect, text, tokens.typography.body, text_color, u, .left);
     }
 }
 

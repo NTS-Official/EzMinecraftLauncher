@@ -2,7 +2,7 @@ const std = @import("std");
 const io_fs = @import("io_fs.zig");
 const core_io = @import("io.zig");
 
-pub const Error = error{NoAppData};
+pub const Error = error{ NoAppData, NoLocalAppData };
 
 /// Resolved locations inside a Minecraft installation directory.
 ///
@@ -161,8 +161,7 @@ pub const GameDirs = struct {
     }
 };
 
-/// Default installation root: `%APPDATA%\.minecraft` on Windows.
-///
+/// Default Minecraft installation root: `%APPDATA%\\.minecraft` on Windows.
 /// The caller owns the returned slice.
 pub fn defaultRoot(allocator: std.mem.Allocator) ![]const u8 {
     const appdata = core_io.getEnvVarOwned(allocator, "APPDATA") catch |err| switch (err) {
@@ -171,6 +170,49 @@ pub fn defaultRoot(allocator: std.mem.Allocator) ![]const u8 {
     };
     defer allocator.free(appdata);
     return std.fs.path.join(allocator, &.{ appdata, ".minecraft" });
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    for (0..haystack.len - needle.len + 1) |start| {
+        if (std.ascii.eqlIgnoreCase(haystack[start .. start + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+/// Resolve launcher-owned data: `%LOCALAPPDATA%\\EzMinecraftLauncher` normally,
+/// or `<executable directory>\\data` when the executable's filename contains
+/// `portable` (case-insensitive). `local_app_data` is unused in portable mode.
+pub fn resolveLauncherDataDir(
+    allocator: std.mem.Allocator,
+    executable_path: []const u8,
+    local_app_data: ?[]const u8,
+) ![]u8 {
+    const executable_name = std.fs.path.basename(executable_path);
+    if (containsIgnoreCase(executable_name, "portable")) {
+        const executable_dir = std.fs.path.dirname(executable_path) orelse return error.ExecutableDirectoryUnavailable;
+        return std.fs.path.join(allocator, &.{ executable_dir, "data" });
+    }
+    const local = local_app_data orelse return Error.NoLocalAppData;
+    return std.fs.path.join(allocator, &.{ local, "EzMinecraftLauncher" });
+}
+
+/// Resolve the current executable and the LocalAppData environment value once.
+pub fn launcherDataDirForSelf(allocator: std.mem.Allocator) ![]u8 {
+    const executable_path = try std.process.executablePathAlloc(core_io.get(), allocator);
+    defer allocator.free(executable_path);
+
+    if (containsIgnoreCase(std.fs.path.basename(executable_path), "portable")) {
+        return resolveLauncherDataDir(allocator, executable_path, null);
+    }
+
+    const local_app_data = core_io.getEnvVarOwned(allocator, "LOCALAPPDATA") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return Error.NoLocalAppData,
+        else => return err,
+    };
+    defer allocator.free(local_app_data);
+    return resolveLauncherDataDir(allocator, executable_path, local_app_data);
 }
 
 test "defaultRoot prefers APPDATA" {
@@ -183,6 +225,45 @@ test "defaultRoot prefers APPDATA" {
     defer a.free(root);
     try std.testing.expect(std.fs.path.isAbsolute(root));
     try std.testing.expect(std.mem.endsWith(u8, root, ".minecraft"));
+}
+
+test "launcher data defaults to LocalAppData" {
+    const allocator = std.testing.allocator;
+    const data_dir = try resolveLauncherDataDir(
+        allocator,
+        "C:\\Apps\\EzMinecraftLauncher.exe",
+        "C:\\Users\\Player\\AppData\\Local",
+    );
+    defer allocator.free(data_dir);
+    try std.testing.expectEqualStrings(
+        "C:\\Users\\Player\\AppData\\Local\\EzMinecraftLauncher",
+        data_dir,
+    );
+}
+
+test "portable executable stores data beside itself" {
+    const allocator = std.testing.allocator;
+    const data_dir = try resolveLauncherDataDir(
+        allocator,
+        "D:\\Tools\\EzMinecraftLauncher-Portable.exe",
+        null,
+    );
+    defer allocator.free(data_dir);
+    try std.testing.expectEqualStrings("D:\\Tools\\data", data_dir);
+}
+
+test "portable token in a parent directory does not enable portable mode" {
+    const allocator = std.testing.allocator;
+    const data_dir = try resolveLauncherDataDir(
+        allocator,
+        "D:\\portable\\EzMinecraftLauncher.exe",
+        "C:\\Users\\Player\\AppData\\Local",
+    );
+    defer allocator.free(data_dir);
+    try std.testing.expectEqualStrings(
+        "C:\\Users\\Player\\AppData\\Local\\EzMinecraftLauncher",
+        data_dir,
+    );
 }
 
 test "GameDirs derives the standard layout" {

@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const jsonz = @import("jsonz");
 
 pub const Error = error{
     NotAnObject,
@@ -337,36 +338,24 @@ pub const Version = struct {
     }
 };
 
-fn field(obj: std.json.Value, key: []const u8) ?std.json.Value {
-    return switch (obj) {
-        .object => |o| o.get(key),
-        else => null,
-    };
+fn field(obj: jsonz.dom.Node, key: []const u8) ?jsonz.dom.Node {
+    return obj.get(key);
 }
 
-fn str(obj: std.json.Value, key: []const u8) ?[]const u8 {
+fn str(obj: jsonz.dom.Node, key: []const u8) ?[]const u8 {
     const value = field(obj, key) orelse return null;
-    return switch (value) {
-        .string => |s| s,
-        else => null,
-    };
+    return value.asString();
 }
 
-fn uint(obj: std.json.Value, key: []const u8) ?u64 {
+fn uint(obj: jsonz.dom.Node, key: []const u8) ?u64 {
     const value = field(obj, key) orelse return null;
-    return switch (value) {
-        .integer => |i| if (i >= 0) @intCast(i) else null,
-        else => null,
-    };
+    return value.asNumber(.u64);
 }
 
-fn parseRules(arena: std.mem.Allocator, value: std.json.Value) ![]const Rule {
-    const array = switch (value) {
-        .array => |a| a,
-        else => return Error.WrongType,
-    };
+fn parseRules(arena: std.mem.Allocator, value: jsonz.dom.Node) ![]const Rule {
+    var array = value.arrayIterator() catch return Error.WrongType;
     var rules = std.ArrayListUnmanaged(Rule).empty;
-    for (array.items) |item| {
+    while (array.next()) |item| {
         const action = str(item, "action") orelse return Error.InvalidRule;
         const allow = if (std.mem.eql(u8, action, "allow"))
             true
@@ -388,65 +377,51 @@ fn parseRules(arena: std.mem.Allocator, value: std.json.Value) ![]const Rule {
 
 fn parseArgs(
     arena: std.mem.Allocator,
-    value: std.json.Value,
+    value: jsonz.dom.Node,
 ) ![]const ArgEntry {
-    const array = switch (value) {
-        .array => |a| a,
-        else => return Error.WrongType,
-    };
+    var array = value.arrayIterator() catch return Error.WrongType;
     var entries = std.ArrayListUnmanaged(ArgEntry).empty;
-    for (array.items) |item| {
-        switch (item) {
-            .string => |s| {
-                const vals = try arena.alloc([]const u8, 1);
-                vals[0] = s;
-                try entries.append(arena, .{ .values = vals });
-            },
-            .object => {
-                const value_field = field(item, "value") orelse return Error.MissingField;
-                var vals = std.ArrayListUnmanaged([]const u8).empty;
-                switch (value_field) {
-                    .string => |s| try vals.append(arena, s),
-                    .array => |a| {
-                        for (a.items) |v| {
-                            switch (v) {
-                                .string => |s| try vals.append(arena, s),
-                                else => return Error.WrongType,
-                            }
-                        }
-                    },
-                    else => return Error.WrongType,
-                }
-                var rules: []const Rule = &.{};
-                if (field(item, "rules")) |r| rules = try parseRules(arena, r);
-                try entries.append(arena, .{
-                    .values = try vals.toOwnedSlice(arena),
-                    .rules = rules,
-                });
-            },
-            else => return Error.WrongType,
+    while (array.next()) |item| {
+        if (item.asString()) |string_value| {
+            const vals = try arena.alloc([]const u8, 1);
+            vals[0] = string_value;
+            try entries.append(arena, .{ .values = vals });
+            continue;
         }
+        if (!item.isObject()) return Error.WrongType;
+
+        const value_field = field(item, "value") orelse return Error.MissingField;
+        var vals = std.ArrayListUnmanaged([]const u8).empty;
+        if (value_field.asString()) |string_value| {
+            try vals.append(arena, string_value);
+        } else {
+            var values = value_field.arrayIterator() catch return Error.WrongType;
+            while (values.next()) |entry| {
+                const string_value = entry.asString() orelse return Error.WrongType;
+                try vals.append(arena, string_value);
+            }
+        }
+        var rules: []const Rule = &.{};
+        if (field(item, "rules")) |rule_node| rules = try parseRules(arena, rule_node);
+        try entries.append(arena, .{
+            .values = try vals.toOwnedSlice(arena),
+            .rules = rules,
+        });
     }
     return entries.toOwnedSlice(arena);
 }
 
-fn parseLibraries(arena: std.mem.Allocator, value: std.json.Value) ![]const Library {
-    const array = switch (value) {
-        .array => |a| a,
-        else => return Error.WrongType,
-    };
+fn parseLibraries(arena: std.mem.Allocator, value: jsonz.dom.Node) ![]const Library {
+    var array = value.arrayIterator() catch return Error.WrongType;
     var libs = std.ArrayListUnmanaged(Library).empty;
-    for (array.items) |item| {
+    while (array.next()) |item| {
         const name = str(item, "name") orelse return Error.MissingField;
         const gradle = parseGradle(name) catch continue;
 
         var lib = Library{ .name = name, .gradle = gradle };
-        if (field(item, "rules")) |r| lib.rules = try parseRules(arena, r);
+        if (field(item, "rules")) |rules| lib.rules = try parseRules(arena, rules);
         if (field(item, "natives")) |natives_map| {
-            lib.has_natives_map = switch (natives_map) {
-                .object => |o| o.count() != 0,
-                else => false,
-            };
+            lib.has_natives_map = natives_map.isObject() and (natives_map.len() catch 0) != 0;
         }
         if (field(item, "downloads")) |downloads| {
             if (field(downloads, "artifact")) |artifact| {
@@ -463,7 +438,10 @@ fn parseLibraries(arena: std.mem.Allocator, value: std.json.Value) ![]const Libr
 
 /// Parses a version JSON document. All returned memory lives in `arena`.
 pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Version {
-    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_bytes, .{});
+    const document = try jsonz.dom.parse(arena, json_bytes, .{});
+    // The returned slices borrow strings from this document. It lives inside
+    // the caller's arena, so do not deinit it before that arena is released.
+    const root = document.root();
 
     const id = str(root, "id") orelse return Error.MissingField;
     const main_class = str(root, "mainClass") orelse return Error.MissingField;
