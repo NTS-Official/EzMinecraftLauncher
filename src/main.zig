@@ -1,12 +1,8 @@
-//! Entry point for the launcher demo.
+//! Executable entry point for the launcher.
 //!
-//! Two modes share the same pipeline:
-//!
-//! * `--print-command <version> [username]` resolves everything, prints the
-//!   fully substituted java command line and exits without launching the game.
-//!   This is the headless acceptance test for the parsing/arg-substitution
-//!   code.
-//! * anything else opens the capy window.
+//! The process host installs Zig's `std.Io` and environment before invoking
+//! core/CLI/UI operations. Core modules do not import this host or any windowing
+//! API; they receive the process I/O context through `mcl.io`.
 
 const std = @import("std");
 const mcl = @import("emcl");
@@ -15,29 +11,9 @@ const paths = mcl.paths;
 const pipeline = mcl.pipeline;
 const launch = mcl.launch;
 
-/// capy allocates through `root.capy_allocator` when the root module declares
-/// it (`internal.zig:29-49`). The SMP allocator is safe to call from the UI
-/// thread and from the worker thread at the same time.
-pub const capy_allocator = std.heap.smp_allocator;
-
-/// capy's vendored zigwin32 needs the TCHAR mode pinned by the *root* module
-/// (`vendor/zigwin32/win32/zig.zig` `unicode_mode`); the win32 Dropdown peer
-/// uses `_T()`, so without this the build fails with
-/// "'_T' requires that UNICODE be set to true or false in the root module".
-pub const UNICODE = true;
-
-/// DPI awareness is declared in `src/platform/win/app.manifest`
-/// (`PerMonitorV2, PerMonitor`), which is the right place: it takes effect before
-/// the first window exists, so nothing is ever painted at the wrong scale.
-///
-/// capy's win32 backend then calls `SetProcessDpiAwarenessContext()` again
-/// (`backends/win32/backend.zig:82`). An awareness context can only be set once
-/// per process, so that second call returns 0 with ERROR_ACCESS_DENIED and capy
-/// logs `debug(win32): could not set dpi awareness mode; windows might look
-/// blurry on high-dpi screens` — a harmless duplicate, not a real failure.
-/// We keep the manifest (no blurry first frame) and stop the misleading line by
-/// pinning the log level to `info`: third-party debug chatter is not our
-/// diagnostics, our own `logging` module is.
+/// DPi awareness is declared in the manifest and takes effect before the
+/// first window exists. Keep third-party debug chatter out of normal logs; the
+/// launcher uses its own structured logger for diagnostics.
 pub const std_options: std.Options = .{ .log_level = .info };
 
 const default_username = "Player";
@@ -75,21 +51,18 @@ const usage =
     \\
 ;
 
-pub fn main() !void {
-    var gpa_state = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa_state.deinit();
-    const allocator = gpa_state.allocator();
-
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+pub fn main(init: std.process.Init) !void {
+    mcl.io.install(init.io, init.minimal.environ);
+    const allocator = init.gpa;
+    const args = try std.process.Args.toSlice(init.minimal.args, init.arena.allocator());
 
     const options = parseArgs(args) catch |err| switch (err) {
         error.HelpRequested => {
-            try std.io.getStdOut().writeAll(usage);
+            try stdoutWrite(usage);
             return;
         },
         else => {
-            try std.io.getStdErr().writeAll(usage);
+            try stderrWrite(usage);
             return err;
         },
     };
@@ -104,9 +77,24 @@ pub fn main() !void {
     }
 }
 
+fn stdoutWrite(bytes: []const u8) !void {
+    try std.Io.File.stdout().writeStreamingAll(mcl.io.get(), bytes);
+}
+
+fn stderrWrite(bytes: []const u8) !void {
+    try std.Io.File.stderr().writeStreamingAll(mcl.io.get(), bytes);
+}
+
+fn printStdout(comptime format: []const u8, args: anytype) !void {
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.File.stdout().writer(mcl.io.get(), &buffer);
+    try writer.interface.print(format, args);
+    try writer.interface.flush();
+}
+
 const ArgError = error{ HelpRequested, MissingValue, UnknownOption };
 
-fn parseArgs(args: []const []const u8) ArgError!Options {
+fn parseArgs(args: anytype) ArgError!Options {
     var options = Options{};
     var index: usize = 1;
     var positional: usize = 0;
@@ -186,10 +174,9 @@ fn printCommand(allocator: std.mem.Allocator, options: Options) !void {
     };
     defer outcome.deinit(allocator);
 
-    var stdout = std.io.getStdOut().writer();
-    try stdout.print("{s}\n", .{progress.command_line_buf.items});
-    try stdout.print("// java: {s} ({d})\n", .{ outcome.java.path, outcome.java.major });
-    try stdout.print("// libraries: {d} downloaded, assets {d} objects ({d} missing)\n", .{
+    try printStdout("{s}\n", .{progress.command_line_buf.items});
+    try printStdout("// java: {s} ({d})\n", .{ outcome.java.path, outcome.java.major });
+    try printStdout("// libraries: {d} downloaded, assets {d} objects ({d} missing)\n", .{
         outcome.downloaded,
         outcome.assets_total,
         outcome.assets_missing,
@@ -201,7 +188,7 @@ fn printCommand(allocator: std.mem.Allocator, options: Options) !void {
         // come up.
         const cwd = dirs.root;
         const child = try launch.spawn(allocator, outcome.command.argv.items, cwd);
-        try stdout.print("// launched pid {d}\n", .{launch.processId(child)});
+        try printStdout("// launched pid {d}\n", .{launch.processId(&child)});
     }
 }
 
@@ -229,15 +216,14 @@ fn verifyOnly(allocator: std.mem.Allocator, options: Options) !void {
     };
     defer outcome.deinit(allocator);
 
-    var stdout = std.io.getStdOut().writer();
-    try stdout.print("版本 {s}\n", .{options.version});
-    try stdout.print("java: {s} ({d})\n", .{ outcome.java.path, outcome.java.major });
-    try stdout.print("下载 {d} 个文件，资源 {d} 个对象（缺失 {d}）\n", .{
+    try printStdout("版本 {s}\n", .{options.version});
+    try printStdout("java: {s} ({d})\n", .{ outcome.java.path, outcome.java.major });
+    try printStdout("下载 {d} 个文件，资源 {d} 个对象（缺失 {d}）\n", .{
         outcome.downloaded,
         outcome.assets_total,
         outcome.assets_missing,
     });
-    try stdout.print("校验完成\n", .{});
+    try printStdout("校验完成\n", .{});
 }
 
 /// 下载 Mojang 提供的 Java 运行时。
@@ -246,12 +232,11 @@ fn verifyOnly(allocator: std.mem.Allocator, options: Options) !void {
 /// 后者会从版本 JSON 的 `javaVersion.component` 读取组件，也就是「这个版本需要哪个
 /// 运行时」的官方答案。
 fn installJava(allocator: std.mem.Allocator, options: Options) !void {
-    var stdout = std.io.getStdOut().writer();
     var dirs = try openDirs(allocator, options);
     defer dirs.deinit();
 
     const launcher_dir = launcherDir(allocator) catch |err| {
-        try stdout.print("无法确定启动器目录: {s}\n", .{@errorName(err)});
+        try printStdout("无法确定启动器目录: {s}\n", .{@errorName(err)});
         return err;
     };
     defer allocator.free(launcher_dir);
@@ -259,38 +244,37 @@ fn installJava(allocator: std.mem.Allocator, options: Options) !void {
     const component = try resolveRuntimeComponent(allocator, options.version);
     defer allocator.free(component);
 
-    try stdout.print("组件 {s}：读取运行时清单……\n", .{component});
+    try printStdout("组件 {s}：读取运行时清单……\n", .{component});
     var plan = mcl.runtime.fetchPlan(allocator, component, .{}) catch |err| {
-        try stdout.print("获取清单失败: {s}\n", .{@errorName(err)});
+        try printStdout("获取清单失败: {s}\n", .{@errorName(err)});
         return err;
     };
     defer plan.deinit();
 
     const total_mib = @as(f64, @floatFromInt(plan.totalBytes())) / (1024.0 * 1024.0);
-    try stdout.print("运行时 {s}（{s}）：{d} 个文件，{d:.1} MiB\n", .{
+    try printStdout("运行时 {s}（{s}）：{d} 个文件，{d:.1} MiB\n", .{
         plan.component,
         plan.version_name,
         plan.files.len,
         total_mib,
     });
 
-    var reporter = ProgressReporter{ .stdout = stdout };
+    var reporter = ProgressReporter{};
     const result = mcl.runtime.install(allocator, launcher_dir, &plan, .{
         .progress = ProgressReporter.onProgress,
         .ctx = &reporter,
     }) catch |err| {
-        try stdout.print("\n下载失败: {s}\n", .{@errorName(err)});
+        try printStdout("\n下载失败: {s}\n", .{@errorName(err)});
         return err;
     };
     defer result.deinit(allocator);
 
-    try stdout.print("\n安装完成: {s}\n", .{result.runtime_dir});
-    try stdout.print("java: {s}\n", .{result.java_path});
-    try stdout.print("可在设置页用它作为全局 Java 运行时\n", .{});
+    try printStdout("\n安装完成: {s}\n", .{result.runtime_dir});
+    try printStdout("java: {s}\n", .{result.java_path});
+    try printStdout("可在设置页用它作为全局 Java 运行时\n", .{});
 }
 
 const ProgressReporter = struct {
-    stdout: std.fs.File.Writer,
     last_percent: u8 = 255,
 
     fn onProgress(ctx: *anyopaque, done_files: usize, total_files: usize, done_bytes: u64, total_bytes: u64) void {
@@ -298,8 +282,11 @@ const ProgressReporter = struct {
         const percent: u8 = if (total_bytes == 0) 0 else @intCast(@min(done_bytes * 100 / total_bytes, 100));
         if (percent == self.last_percent and done_files != total_files) return;
         self.last_percent = percent;
-        self.stdout.print("\r  {d:>3}%  {d}/{d} 个文件", .{ percent, done_files, total_files }) catch {};
-        if (done_files == total_files) self.stdout.writeAll("\n") catch {};
+        var buffer: [256]u8 = undefined;
+        var writer = std.Io.File.stdout().writer(mcl.io.get(), &buffer);
+        writer.interface.print("\r  {d:>3}%  {d}/{d} 个文件", .{ percent, done_files, total_files }) catch {};
+        if (done_files == total_files) writer.interface.writeAll("\n") catch {};
+        writer.interface.flush() catch {};
     }
 };
 
@@ -317,7 +304,7 @@ fn resolveRuntimeComponent(allocator: std.mem.Allocator, spec: []const u8) ![]u8
     const json_path = try dirs.versionJson(spec);
     defer dirs.allocator.free(json_path);
 
-    const json = std.fs.cwd().readFileAlloc(allocator, json_path, 8 * 1024 * 1024) catch |err| {
+    const json = mcl.io_fs.cwd().readFileAlloc(allocator, json_path, 8 * 1024 * 1024) catch |err| {
         std.debug.print("读取 {s} 失败: {s}\n", .{ json_path, @errorName(err) });
         return err;
     };
@@ -333,10 +320,9 @@ fn resolveRuntimeComponent(allocator: std.mem.Allocator, spec: []const u8) ![]u8
 /// 只是让它能在没有桌面会话的情况下验证：跑一次，文件就该带着当前配置和日志。
 fn exportDiagnostics(allocator: std.mem.Allocator, options: Options) !void {
     _ = options;
-    var stdout = std.io.getStdOut().writer();
 
     const launcher_dir = launcherDir(allocator) catch |err| {
-        try stdout.print("无法确定启动器目录: {s}\n", .{@errorName(err)});
+        try printStdout("无法确定启动器目录: {s}\n", .{@errorName(err)});
         return err;
     };
     defer allocator.free(launcher_dir);
@@ -350,13 +336,13 @@ fn exportDiagnostics(allocator: std.mem.Allocator, options: Options) !void {
 
     try mcl.logging.exportDiagnostics(allocator, out_path, config_path, log_path);
 
-    const stat = try std.fs.cwd().statFile(out_path);
-    try stdout.print("诊断包: {s}（{d} 字节）\n", .{ out_path, stat.size });
-    try stdout.print("包含: 系统信息、{s}、{s} 末尾 128 KiB\n", .{ config_path, log_path });
+    const stat = try mcl.io_fs.cwd().statFile(out_path);
+    try printStdout("诊断包: {s}（{d} 字节）\n", .{ out_path, stat.size });
+    try printStdout("包含: 系统信息、{s}、{s} 末尾 128 KiB\n", .{ config_path, log_path });
 }
 fn launcherDir(allocator: std.mem.Allocator) ![]u8 {
-    const base = std.process.getEnvVarOwned(allocator, "APPDATA") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => return error.NoAppData,
+    const base = mcl.io.getEnvVarOwned(allocator, "APPDATA") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return error.NoAppData,
         else => return err,
     };
     defer allocator.free(base);
@@ -373,12 +359,11 @@ fn listVersions(allocator: std.mem.Allocator, options: Options) !void {
         ids.deinit(allocator);
     }
 
-    var stdout = std.io.getStdOut().writer();
     if (ids.items.len == 0) {
-        try stdout.print("在 {s} 下没有找到 26.x 版本\n", .{dirs.versions});
+        try printStdout("在 {s} 下没有找到 26.x 版本\n", .{dirs.versions});
         return;
     }
-    for (ids.items) |id| try stdout.print("{s}\n", .{id});
+    for (ids.items) |id| try printStdout("{s}\n", .{id});
 }
 
 fn runGui(allocator: std.mem.Allocator, options: Options) !void {

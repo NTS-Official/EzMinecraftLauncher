@@ -6,6 +6,8 @@
 //! when empty), which is why no CA file is shipped with the launcher.
 
 const std = @import("std");
+const io_fs = @import("io_fs.zig");
+const core_io = @import("io.zig");
 
 pub const default_timeout_ms = 30 * 1000;
 
@@ -29,23 +31,24 @@ pub const Response = struct {
 /// Fetches `url` and returns the body. Redirects are followed by `fetch`.
 /// `max_bytes` guards against a misrouted URL dumping something huge into RAM.
 pub fn fetch(allocator: std.mem.Allocator, url: []const u8, max_bytes: usize) !Response {
-    var client: std.http.Client = .{ .allocator = allocator };
+    var client: std.http.Client = .{ .allocator = allocator, .io = core_io.get() };
     defer client.deinit();
 
-    var body = std.ArrayList(u8).init(allocator);
-    errdefer body.deinit();
+    var body = std.Io.Writer.Allocating.init(allocator);
+    defer body.deinit();
 
     const result = try client.fetch(.{
         .location = .{ .url = url },
-        .response_storage = .{ .dynamic = &body },
-        .max_append_size = max_bytes,
+        .response_writer = &body.writer,
         .keep_alive = false,
     });
 
     if (result.status != .ok) return Error.HttpStatus;
-    if (body.items.len == 0) return Error.EmptyResponse;
+    const bytes = body.written();
+    if (bytes.len == 0) return Error.EmptyResponse;
+    if (bytes.len > max_bytes) return Error.ResponseTooLarge;
 
-    return .{ .body = try body.toOwnedSlice(), .status = result.status };
+    return .{ .body = try allocator.dupe(u8, bytes), .status = result.status };
 }
 
 /// Downloads `url` into `dest_path`, verifying size and SHA-1 when the caller
@@ -59,9 +62,7 @@ pub fn fetch(allocator: std.mem.Allocator, url: []const u8, max_bytes: usize) !R
 pub fn sha1Hex(bytes: []const u8) [40]u8 {
     var digest: [20]u8 = undefined;
     std.crypto.hash.Sha1.hash(bytes, &digest, .{});
-    var hex: [40]u8 = undefined;
-    _ = std.fmt.bufPrint(&hex, "{s}", .{std.fmt.fmtSliceHexLower(&digest)}) catch unreachable;
-    return hex;
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 pub fn downloadFile(
@@ -82,21 +83,21 @@ pub fn downloadFile(
         if (!std.ascii.eqlIgnoreCase(&hex, sha1)) return Error.Sha1Mismatch;
     }
 
-    if (std.fs.path.dirname(dest_path)) |parent| try std.fs.cwd().makePath(parent);
+    if (std.fs.path.dirname(dest_path)) |parent| try io_fs.cwd().makePath(parent);
 
     const part_path = try std.fmt.allocPrint(allocator, "{s}.part", .{dest_path});
     defer allocator.free(part_path);
 
     {
-        const file = try std.fs.cwd().createFile(part_path, .{ .truncate = true });
+        const file = try io_fs.cwd().createFile(part_path, .{ .truncate = true });
         defer file.close();
         try file.writeAll(response.body);
         try file.sync();
     }
-    std.fs.cwd().rename(part_path, dest_path) catch |err| switch (err) {
-        error.PathAlreadyExists, error.AccessDenied => {
-            std.fs.cwd().deleteFile(dest_path) catch {};
-            try std.fs.cwd().rename(part_path, dest_path);
+    io_fs.cwd().rename(part_path, dest_path) catch |err| switch (err) {
+        error.AccessDenied => {
+            io_fs.cwd().deleteFile(dest_path) catch {};
+            try io_fs.cwd().rename(part_path, dest_path);
         },
         else => return err,
     };

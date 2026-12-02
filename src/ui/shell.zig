@@ -7,8 +7,8 @@
 //! paint, and `activate` runs the matching command.
 
 const std = @import("std");
-const capy = @import("capy");
 const d2d = @import("win32").d2d;
+const host = @import("win32").host;
 const system = @import("win32").system;
 const c = d2d.c;
 const tokens = @import("tokens.zig");
@@ -138,9 +138,9 @@ const LogRing = struct {
     const max_lines = 400;
     const line_len = 256;
 
-    mutex: std.Thread.Mutex = .{},
+    mutex: mcl.io.Mutex = .{},
     buf: [max_lines][line_len]u8 = undefined,
-    lens: [max_lines]u16 = [_]u16{0} ** max_lines,
+    lens: [max_lines]u16 = @splat(0),
     head: usize = 0,
     count: usize = 0,
 
@@ -166,6 +166,12 @@ const LogRing = struct {
         return self.buf[slot][0..self.lens[slot]];
     }
 };
+
+/// Wall-clock milliseconds. Zig 0.17 removed `std.time.milliTimestamp()`; the
+/// replacement is a clock reading through the installed `std.Io`.
+fn nowMs() i64 {
+    return std.Io.Clock.real.now(mcl.io.get()).toMilliseconds();
+}
 
 /// Formats a UTC millisecond timestamp as local `HH:MM:SS`. The log file stays
 /// in UTC (so two machines can be compared), but on screen a line written at
@@ -229,7 +235,7 @@ pub const Options = struct {
 /// Progress of a Mojang runtime download. The worker thread writes it under the
 /// mutex; the UI only ever reads a snapshot, so a slow install never stalls a frame.
 pub const JavaDownload = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: mcl.io.Mutex = .{},
     active: bool = false,
     finished: bool = false,
     /// Set by the UI once it has reported the result into the log.
@@ -278,7 +284,7 @@ pub const App = struct {
     hwnd: c.HWND = null,
 
     // interaction
-    hits: std.ArrayListUnmanaged(HitRect) = .{},
+    hits: std.ArrayListUnmanaged(HitRect) = .empty,
     hot: ?Hit = null,
     pressed: ?Hit = null,
     focus: Focus = .none,
@@ -297,7 +303,7 @@ pub const App = struct {
     jvm_args: TextField,
 
     // data
-    version_ids: std.ArrayListUnmanaged([]const u8) = .{},
+    version_ids: std.ArrayListUnmanaged([]const u8) = .empty,
     /// Instances live on disk; the list is reloaded after every mutation.
     instances: []mcl.instances.Instance = &.{},
     store: ?mcl.instances.Store = null,
@@ -339,7 +345,10 @@ pub const App = struct {
     detail_buf: [512]u8 = undefined,
     detail_len: usize = 0,
 
-    prev_proc: c.WNDPROC = null,
+    /// Owned window + D3D11/DirectComposition surface. The renderer paints into
+    /// its swapchain, so the two live and die together.
+    composition: host.Composition = undefined,
+    has_composition: bool = false,
     renderer: d2d.Renderer = undefined,
     has_renderer: bool = false,
     dirty: bool = true,
@@ -356,19 +365,29 @@ pub const App = struct {
 // ------------------------------------------------------------------- lifecycle
 
 fn launcherDir(allocator: std.mem.Allocator) ![]u8 {
-    const appdata = std.process.getEnvVarOwned(allocator, "APPDATA") catch {
+    const appdata = mcl.io.getEnvVarOwned(allocator, "APPDATA") catch {
         return allocator.dupe(u8, ".");
     };
     defer allocator.free(appdata);
     return std.fs.path.join(allocator, &.{ appdata, "EzMinecraftLauncher" });
 }
 
-fn toHwnd(pointer: anytype) c.HWND {
-    // capy's HWND is zigwin32's `*opaque{}` (alignment 1) while the cimport type
-    // is an extern struct (alignment 4); real HWNDs are 2-byte aligned, so the
-    // alignment check has to be off.
-    @setRuntimeSafety(false);
-    return @ptrFromInt(@intFromPtr(pointer));
+/// Keeps the swapchain buffers in step with the client area. The render target
+/// holds a reference to the old back buffer, so it has to be released while the
+/// buffer still exists.
+fn syncSurfaceSize(self: *App) void {
+    if (!self.has_composition) return;
+    const size = self.clientSize();
+    const w: u32 = @intFromFloat(@max(size.w, 1));
+    const h: u32 = @intFromFloat(@max(size.h, 1));
+    if (w == self.composition.width and h == self.composition.height) return;
+
+    if (self.has_renderer) self.renderer.beforeResize();
+    self.composition.resize(w, h) catch |err| {
+        self.logger.log(.warn, "app", "调整交换链失败: {s}", .{@errorName(err)});
+        return;
+    };
+    if (self.has_renderer) self.renderer.afterResize();
 }
 
 fn resizeToDesignSize(hwnd: c.HWND) void {
@@ -386,7 +405,7 @@ fn resizeToDesignSize(hwnd: c.HWND) void {
     var width: c_int = @intFromFloat(App.design_width * scale + frame_w);
     var height: c_int = @intFromFloat(App.design_height * scale + frame_h);
 
-    var work: c.RECT = undefined;
+    var work: c.RECT = .{ .left = 0, .top = 0, .right = window_rect.right, .bottom = window_rect.bottom };
     if (c.SystemParametersInfoW(c.SPI_GETWORKAREA, 0, &work, 0) != 0) {
         width = @min(width, work.right - work.left);
         height = @min(height, work.bottom - work.top);
@@ -494,7 +513,7 @@ fn readRequiredJavaMajor(self: *App, id: []const u8) ?u32 {
     const path = self.dirs.versionJson(id) catch return null;
     defer self.dirs.allocator.free(path);
 
-    const raw = std.fs.cwd().readFileAlloc(arena_state.allocator(), path, 8 * 1024 * 1024) catch return null;
+    const raw = mcl.io_fs.cwd().readFileAlloc(arena_state.allocator(), path, 8 * 1024 * 1024) catch return null;
     const parsed = mcl.version.parse(arena_state.allocator(), raw) catch return null;
     return parsed.java_major;
 }
@@ -694,7 +713,7 @@ fn seedLogRingFromFile(self: *App, ring: *LogRing) void {
     const path = std.fs.path.join(self.allocator, &.{ self.launcher_dir, "launcher.log" }) catch return;
     defer self.allocator.free(path);
 
-    const file = std.fs.cwd().openFile(path, .{}) catch return;
+    const file = mcl.io_fs.cwd().openFile(path, .{}) catch return;
     defer file.close();
     const size = file.getEndPos() catch return;
     const max_tail: u64 = 64 * 1024;
@@ -706,7 +725,7 @@ fn seedLogRingFromFile(self: *App, ring: *LogRing) void {
     var first = start != 0;
     var iterator = std.mem.splitScalar(u8, data, '\n');
     while (iterator.next()) |raw| {
-        const line = std.mem.trimRight(u8, raw, "\r");
+        const line = std.mem.trimEnd(u8, raw, "\r");
         if (first) {
             first = false;
             continue;
@@ -948,7 +967,7 @@ fn versionComponent(self: *App) ?[]u8 {
     if (id.len == 0) return null;
     const json_path = self.dirs.versionJson(id) catch return null;
     defer self.dirs.allocator.free(json_path);
-    const json = std.fs.cwd().readFileAlloc(self.allocator, json_path, 8 * 1024 * 1024) catch return null;
+    const json = mcl.io_fs.cwd().readFileAlloc(self.allocator, json_path, 8 * 1024 * 1024) catch return null;
     defer self.allocator.free(json);
     const component = mcl.runtime.componentOf(json) orelse return null;
     return self.allocator.dupe(u8, component) catch null;
@@ -1118,7 +1137,7 @@ fn tick(self: *App) void {
     self.pollWorker();
     self.pollJavaDownload();
 
-    const now = std.time.milliTimestamp();
+    const now = nowMs();
     if (now - self.caret_at_ms > 530) {
         self.caret_at_ms = now;
         self.caret_on = !self.caret_on;
@@ -1185,17 +1204,28 @@ fn paint(self: *App) void {
 
     const r = &self.renderer;
 
-    // Mica-like backdrop: a restrained vertical gradient instead of a flat fill.
-    r.begin(self.theme.backdropTop().withAlpha(1.0));
+    // With a composition swapchain the back buffer can start transparent, which
+    // is what lets DWM's Mica show through. The tint is deliberately heavy
+    // (~86%): WinUI's Mica is a heavily desaturated wallpaper sample, so letting
+    // the blur read through at full strength washes out text contrast.
+    const mica_tint: f32 = if (self.mica) 0.86 else 1.0;
+    r.begin(if (self.mica) Color{ .r = 0, .g = 0, .b = 0, .a = 0 } else self.theme.backdropTop());
     r.fillVerticalGradient(
         .{ .x = 0, .y = 0, .w = size.w, .h = size.h },
-        self.theme.backdropTop(),
-        self.theme.backdropBottom(),
+        self.theme.backdropTop().withAlpha(mica_tint),
+        self.theme.backdropBottom().withAlpha(mica_tint),
     );
 
     self.paintNav(u, size.h);
     self.paintContent(u, size);
-    _ = r.end();
+    if (r.end()) {
+        // Composition has no implicit present: D2D only fills the back buffer.
+        if (self.has_composition) self.composition.present();
+    } else {
+        // D2D lost the device: drop the target so the next paint rebuilds it.
+        r.beforeResize();
+        r.afterResize();
+    }
 }
 
 fn paintNav(self: *App, u: f32, height: f32) void {
@@ -1577,7 +1607,7 @@ fn paintVersions(self: *App, u: f32, body: Rect) void {
     const jar_path = std.fmt.bufPrint(&jar_buf, "{s}\\{s}\\{s}.jar", .{ self.dirs.versions, id, id }) catch "";
 
     var size_buf: [64]u8 = undefined;
-    const jar_size: []const u8 = if (std.fs.cwd().statFile(jar_path)) |stat| blk: {
+    const jar_size: []const u8 = if (mcl.io_fs.cwd().statFile(jar_path)) |stat| blk: {
         break :blk std.fmt.bufPrint(&size_buf, "{d:.1} MiB", .{@as(f64, @floatFromInt(stat.size)) / (1024.0 * 1024.0)}) catch "—";
     } else |_| "未下载";
 
@@ -2296,7 +2326,7 @@ fn startLaunchMode(self: *App, mode: LaunchMode) void {
     const json_path = self.dirs.versionJson(version_id) catch null;
     if (json_path) |path| {
         defer self.dirs.allocator.free(path);
-        var file = std.fs.cwd().openFile(path, .{}) catch {
+        var file = mcl.io_fs.cwd().openFile(path, .{}) catch {
             self.logger.log(.err, "launch", "找不到版本文件: {s}", .{path});
             self.setDetail("找不到 {s}/{s}.json", .{ self.dirs.versions, version_id });
             return;
@@ -2445,25 +2475,26 @@ fn reportCrashFiles(self: *App) void {
     const path = std.fs.path.join(self.allocator, &.{ game_dir, "crash-reports" }) catch return;
     defer self.allocator.free(path);
 
-    var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch {
+    var dir = mcl.io_fs.cwd().openDir(path, .{ .iterate = true }) catch {
         self.logger.log(.info, "launch", "没有找到 crash-reports 目录", .{});
         return;
     };
     defer dir.close();
 
     var newest: ?[]const u8 = null;
-    var newest_ms: i128 = 0;
+    // std.Io.File.Stat.mtime is an Io.Timestamp (nanoseconds), not an int.
+    var newest_ns: i96 = 0;
     defer if (newest) |name| self.allocator.free(name);
 
     var iterator = dir.iterate();
     while (iterator.next() catch null) |entry| {
         if (entry.kind != .file) continue;
         const stat = dir.statFile(entry.name) catch continue;
-        const stamp = stat.mtime;
-        if (newest == null or stamp > newest_ms) {
+        const stamp = stat.mtime.nanoseconds;
+        if (newest == null or stamp > newest_ns) {
             if (newest) |old| self.allocator.free(old);
             newest = self.allocator.dupe(u8, entry.name) catch null;
-            newest_ms = stamp;
+            newest_ns = stamp;
         }
     }
     if (newest) |name| self.logger.log(.warn, "launch", "崩溃报告: {s}", .{name});
@@ -2867,37 +2898,56 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
     }
     try self.detectJava();
 
-    try capy.init();
-    var window = try capy.Window.init();
-    window.setTitle("EzMinecraftLauncher");
-    window.setPreferredSize(@intFromFloat(App.design_width), @intFromFloat(App.design_height));
-    window.show();
+    // Own the toplevel ourselves: no redirection bitmap means the client area
+    // is not a GDI surface, which is the precondition for handing it to
+    // DirectComposition. DWM then draws real Mica behind our alpha surface.
+    const window = try host.Window.create(
+        "EzMinecraftLauncherWindow",
+        "EzMinecraftLauncher",
+        @intFromFloat(App.design_width),
+        @intFromFloat(App.design_height),
+    );
+    defer window.destroy();
+    self.hwnd = window.hwnd;
 
-    self.hwnd = App.toHwnd(window.peer.hwnd);
+    // The composition target must exist before any paint: it builds the D3D11
+    // device, the swapchain and the DComp visual tree.
+    const composition = host.Composition.init(self.hwnd, @intFromFloat(App.design_width), @intFromFloat(App.design_height)) catch |err| {
+        self.logger.log(.err, "app", "创建合成窗口失败: {s}", .{@errorName(err)});
+        return err;
+    };
+    self.composition = composition;
+    self.has_composition = true;
+    defer {
+        if (self.has_composition) {
+            self.composition.deinit();
+            self.has_composition = false;
+        }
+    }
 
     self.mica = system.applyBackdrop(self.hwnd, .mica);
     system.setCorners(self.hwnd, .round);
     system.setDarkTitleBar(self.hwnd, self.theme.isDark());
-    // Size the window first: the render target is created for whatever client
-    // area exists at this moment, and resizing afterwards would force D2D to
-    // rebuild its swap chain.
-    App.resizeToDesignSize(self.hwnd);
 
-    self.renderer = try d2d.Renderer.init(self.hwnd, if (self.mica) .premultiplied else .ignore);
+    window.show();
+    // Size after showing: the client rect drives the swapchain dimensions.
+    App.resizeToDesignSize(self.hwnd);
+    self.syncSurfaceSize();
+
+    self.renderer = try d2d.Renderer.init(&self.composition);
     self.has_renderer = true;
 
-    const prev = c.SetWindowLongPtrW(self.hwnd, c.GWLP_WNDPROC, @intCast(@intFromPtr(&windowProc)));
-    self.prev_proc = @ptrFromInt(@as(usize, @bitCast(prev)));
-
+    host.installWindowProc(&windowProc);
     g_app = self;
     self.logger.log(.info, "app", "界面已启动，配置目录 {s}", .{self.launcher_dir});
     _ = c.SetFocus(self.hwnd);
-    _ = c.InvalidateRect(self.hwnd, null, 0);
+    window.requestRedraw();
 
-    while (capy.stepEventLoop(.Asynchronous)) {
+    while (host.pump()) {
         self.tick();
-        std.Thread.sleep(4 * std.time.ns_per_ms);
+        std.Io.sleep(mcl.io.get(), .fromMilliseconds(4), .awake) catch {};
     }
+
 
     if (self.running) {
         self.progress.requestCancel();
@@ -2996,6 +3046,7 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
                 self.minimized = true;
             } else {
                 self.minimized = false;
+                self.syncSurfaceSize();
                 self.invalidate();
             }
             return 0;
@@ -3080,6 +3131,7 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
                 suggested.bottom - suggested.top,
                 c.SWP_NOZORDER | c.SWP_NOACTIVATE,
             );
+            self.syncSurfaceSize();
             self.invalidate();
             return 0;
         },
@@ -3089,7 +3141,6 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
         },
         else => {},
     }
-    if (self.prev_proc) |prev| return c.CallWindowProcW(prev, hwnd, msg, wparam, lparam);
     return c.DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 

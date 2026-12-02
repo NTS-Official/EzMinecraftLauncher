@@ -39,8 +39,8 @@ pub const Variables = struct {
 
     /// Looks up a variable by the name used inside `${...}`.
     pub fn lookup(self: Variables, key: []const u8) ?[]const u8 {
-        inline for (@typeInfo(Variables).@"struct".fields) |f| {
-            if (std.mem.eql(u8, key, f.name)) return @field(self, f.name);
+        inline for (@typeInfo(Variables).@"struct".field_names) |name| {
+            if (std.mem.eql(u8, key, name)) return @field(self, name);
         }
         return null;
     }
@@ -57,7 +57,7 @@ pub fn expand(
     vars: Variables,
     unknown: ?*std.ArrayListUnmanaged([]const u8),
 ) ![]const u8 {
-    var out = std.ArrayListUnmanaged(u8){};
+    var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
 
     var i: usize = 0;
@@ -98,7 +98,7 @@ pub fn expandAll(
     vars: Variables,
     unknown: ?*std.ArrayListUnmanaged([]const u8),
 ) !std.ArrayListUnmanaged([]const u8) {
-    var out = std.ArrayListUnmanaged([]const u8){};
+    var out = std.ArrayListUnmanaged([]const u8).empty;
     errdefer freeAll(allocator, &out);
     for (args) |arg| {
         try out.append(allocator, try expand(allocator, arg, vars, unknown));
@@ -140,7 +140,7 @@ test "expand substitutes known variables" {
 
 test "expand leaves unknown placeholders verbatim and reports them" {
     const a = std.testing.allocator;
-    var unknown = std.ArrayListUnmanaged([]const u8){};
+    var unknown = std.ArrayListUnmanaged([]const u8).empty;
     defer {
         for (unknown.items) |k| a.free(k);
         unknown.deinit(a);

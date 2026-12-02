@@ -1,4 +1,6 @@
 const std = @import("std");
+const io_fs = @import("io_fs.zig");
+const core_io = @import("io.zig");
 
 pub const Error = error{NoAppData};
 
@@ -120,13 +122,13 @@ pub const GameDirs = struct {
         allocator: std.mem.Allocator,
         prefix: ?[]const u8,
     ) !std.ArrayListUnmanaged([]const u8) {
-        var ids = std.ArrayListUnmanaged([]const u8){};
+        var ids = std.ArrayListUnmanaged([]const u8).empty;
         errdefer {
             for (ids.items) |id| allocator.free(id);
             ids.deinit(allocator);
         }
 
-        var dir = std.fs.cwd().openDir(self.versions, .{ .iterate = true }) catch |err| switch (err) {
+        var dir = io_fs.cwd().openDir(self.versions, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return ids,
             else => return err,
         };
@@ -163,8 +165,8 @@ pub const GameDirs = struct {
 ///
 /// The caller owns the returned slice.
 pub fn defaultRoot(allocator: std.mem.Allocator) ![]const u8 {
-    const appdata = std.process.getEnvVarOwned(allocator, "APPDATA") catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => return Error.NoAppData,
+    const appdata = core_io.getEnvVarOwned(allocator, "APPDATA") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return Error.NoAppData,
         else => return err,
     };
     defer allocator.free(appdata);
@@ -215,15 +217,15 @@ test "listVersions filters by prefix and requires an id-matching json" {
 
     // Two 26.x versions, one legacy version, one directory without a json.
     // They live under the `versions` subdirectory, as in a real install.
-    try tmp.dir.makePath("versions/26.3");
-    try tmp.dir.writeFile(.{ .sub_path = "versions/26.3/26.3.json", .data = "{}" });
-    try tmp.dir.makePath("versions/26.1.2");
-    try tmp.dir.writeFile(.{ .sub_path = "versions/26.1.2/26.1.2.json", .data = "{}" });
-    try tmp.dir.makePath("versions/1.21.1");
-    try tmp.dir.writeFile(.{ .sub_path = "versions/1.21.1/1.21.1.json", .data = "{}" });
-    try tmp.dir.makePath("versions/broken");
+    try io_fs.Dir.fromRaw(tmp.dir).makePath("versions/26.3");
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "versions/26.3/26.3.json", .data = "{}" });
+    try io_fs.Dir.fromRaw(tmp.dir).makePath("versions/26.1.2");
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "versions/26.1.2/26.1.2.json", .data = "{}" });
+    try io_fs.Dir.fromRaw(tmp.dir).makePath("versions/1.21.1");
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "versions/1.21.1/1.21.1.json", .data = "{}" });
+    try io_fs.Dir.fromRaw(tmp.dir).makePath("versions/broken");
 
-    const root = try tmp.dir.realpathAlloc(a, ".");
+    const root = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(root);
 
     var dirs = try GameDirs.init(a, root);

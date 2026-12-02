@@ -1,8 +1,8 @@
 # EzMinecraftLauncher
 
-一个用 **Zig + Win32 + Direct2D** 手写的 Minecraft 启动器（离线模式）。窗口与消息循环交给
-[capy](https://github.com/capy-ui/capy)，界面全部由我们自己用 Direct2D / DirectWrite 绘制，
-视觉参照 **WinUI 3 / Fluent Design**。
+一个用 **Zig + Win32 + D3D11 + Direct2D** 手写的 Minecraft 启动器（离线模式）。窗口创建、
+消息循环、D3D11 合成交换链与 DirectComposition 全部由平台的 `host` 层自己持有，
+界面由 Direct2D / DirectWrite 绘制，视觉参照 **WinUI 3 / Fluent Design**，背景是真正的 DWM Mica。
 
 当前范围：离线认证、26.x 版本解析与启动、实例（隔离存档目录、独立内存/JVM 参数/Java 路径）、
 Java 运行时枚举与手动选择、设置持久化、结构化日志与诊断导出。
@@ -12,10 +12,12 @@ Java 运行时枚举与手动选择、设置持久化、结构化日志与诊断
 ```powershell
 zig build                 # 生成 zig-out\bin\EzMinecraftLauncher.exe
 zig build run             # 直接运行
-zig build test            # 核心 65 个 + UI 23 个单元测试，无需窗口
+zig build test            # 核心 68 个 + UI 23 个单元测试，无需窗口
 ```
 
-要求 Zig 0.14.1、Windows 10/11。依赖（capy）由 `build.zig.zon` 固定到指定 commit。
+要求 **Zig 0.17.1**、Windows 10 1809+ / Windows 11。**没有任何第三方依赖**：`build.zig.zon`
+的 `dependencies` 是空的，Win32 头文件由构建系统自带的 `addTranslateC` 在构建期翻译
+（`src/platform/win/win32.h` → `win32_c` 模块）。
 
 ### 命令行
 
@@ -39,13 +41,15 @@ zig build test            # 核心 65 个 + UI 23 个单元测试，无需窗口
 ```
 src/
   main.zig            命令行解析 → GUI / print-command / list-versions
-  core/               纯 std，无 capy、无 win32，可无窗口测试
+  core/               纯 std，无 win32、无渲染，可无窗口测试
+    io.zig            平台注入的 std.Io + 环境变量读取 + Mutex 适配
+    io_fs.zig         阻塞式跨平台文件封装（std.Io.Dir / std.Io.File）
     paths.zig         .minecraft 目录布局
     version.zig       版本 JSON：libraries / rules / arguments / assetIndex / javaVersion
     auth.zig          离线 UUID（MD5("OfflinePlayer:"+name) 与版本位修正）
     args.zig          参数展开、规则与 feature 过滤
     assets.zig        asset index → objects 映射
-    download.zig      SHA-1 校验下载（.part + 原子 rename）
+    download.zig      流式 SHA-1 校验下载（.part + 原子 rename，不整块进内存）
     natives.zig       本地库解压（仅旧版 `natives` 映射需要；覆盖写，跳过重复条目）
     java.zig          Java 运行时探测与扫描（MCL_JAVA → JAVA_HOME → PATH → 常见安装路径）
     http.zig          HTTP 抓取与带 SHA-1 校验的原子下载
@@ -55,9 +59,14 @@ src/
     config.zig        config.json 读写（原子写、未知字段容忍、内存钳制）
     instances.zig     实例存储：instances\<id>\instance.json + 隔离的 minecraft\ 目录
     logging.zig       结构化日志、文件轮转、监听器、诊断导出
-  platform/win/       win32 平台层
-    win32.zig         全项目唯一的 @cImport（windows.h / d2d1 / dwrite / d3d11 / dxgi1_2）
-    d2d.zig           Direct2D + DirectWrite 渲染器（矩形、圆角、描边、渐变、裁剪、文本、测量）
+  platform/win/       win32 平台层（唯一允许接触 Win32 的地方）
+    win32.h           构建期翻译的 C 头：windows.h / d2d1 / d2d1_1 / dwrite / d3d11 / dxgi1_2
+    win32.zig         pub const c = @import("win32_c")，全项目共用同一份翻译结果
+    host.zig          自持窗口（RegisterClassExW / CreateWindowExW + WS_EX_NOREDIRECTIONBITMAP）、
+                      消息泵、D3D11 设备与 CreateSwapChainForComposition、DirectComposition 视觉树
+    dcomp.zig         DirectComposition 接口（mingw 的 dcomp.h 无法翻译，这里手工声明 vtable
+                      并运行时 LoadLibraryW("dcomp.dll") + GetProcAddress）
+    d2d.zig           Direct2D + DirectWrite 渲染器，目标为交换链后备缓冲的 ID2D1DeviceContext
     system.zig        亮暗主题、系统强调色、Mica/圆角/深色标题栏、用 ShellExecuteW 打开目录（best-effort）
     app.manifest      Common Controls 6 + PerMonitorV2 DPI + UTF-8
     resource.rc       以数字类型 24 (RT_MANIFEST) 嵌入上面的 manifest
@@ -71,10 +80,32 @@ src/
 ```
 
 依赖方向是单向的：`app → ui → platform`，`ui → core`，`platform → core`，`core` 不依赖任何上层。
+`core` 里没有任何 `win32` / 渲染导入，平台相关的东西（`std.Io`、环境变量）都是 `main` 在启动时
+注入的（`mcl.io.install(init.io, init.minimal.environ)`），所以核心逻辑换平台不用改。
 
-自绘而不是用 capy 控件的原因：capy 0.4.1 的 win32 绘制上下文是空实现（`rectangle()` / `text()`
-直接丢弃参数），Dropdown / CheckBox 在 vendored zigwin32 下无法编译；同时手绘才能做出 WinUI 的
-圆角、强调色描边、焦点环与 Fluent 图标。
+自绘界面：WinUI 3 没有可选的无依赖绑定，而手绘才能做出圆角、强调色描边、焦点环与 Fluent 图标，
+也让整个程序保持零第三方依赖。
+
+### 平台层与真正的 Mica
+
+`ID2D1HwndRenderTarget` 画不出 Mica：带重定向表面的窗口由 DWM 按不透明合成，即使 `Clear(alpha 0)`
+也看不到桌面背景。所以窗口现在由 `platform/win/host.zig` 自己创建，样式带
+`WS_EX_NOREDIRECTIONBITMAP`，渲染路径是：
+
+```
+D3D11CreateDevice(BGRA) → QueryInterface(IDXGIDevice) → CreateDXGIFactory1 → IDXGIFactory2
+  → CreateSwapChainForComposition → IDCompositionDevice.CreateTargetForHwnd / CreateVisual
+  → SetContent(swapchain) → SetRoot → Commit
+绘制：ID2D1Factory1.CreateDevice(dxgiDevice) → ID2D1Device.CreateDeviceContext
+  → CreateBitmapFromDxgiSurface(后备缓冲, TARGET|CANNOT_DRAW) → SetTarget → 画 → Present + Commit
+```
+
+背景清成透明（`Clear` 用 alpha 0），DWM 的 Mica 才会透过来；渐变层用 ~86% 的不透明度叠在上面，
+因为 WinUI 的 Mica 本身是高度去饱和的壁纸采样，全强度透过来会把文字对比度冲掉。
+
+mingw 的 `dcomp.h` 无法被 translate-c 处理（`must use 'struct' tag` 一片），mingw 也没有
+`dcomp` 的导入库，所以 `dcomp.zig` 手工声明了 `IDCompositionDevice` / `IDCompositionTarget` /
+`IDCompositionVisual` 的 vtable 前缀，并运行时从 `dcomp.dll` 取 `DCompositionCreateDevice`。
 
 ## 页面
 
@@ -98,19 +129,16 @@ src/
 | 需要的 Java 主版本（读 + 解析 ~200 KiB 版本 JSON） | 首次用到时缓存 | 以版本号字符串为键；paint 路径每帧都会问，之前每帧解析一次 |
 | DirectWrite 字体格式 | 首次绘制用到某个字号时 | `Renderer.formatFor` 按 (字号, 粗细, 字族) 缓存，最多 12 个 |
 
-实测（Debug，150% DPI，窗口 1500×1020 客户区，停在主页）：空载工作集 58.9 MiB、私有内存
-47.7 MiB、10 秒空闲 CPU 16 ms、319 句柄 / 4 线程。这部分几乎全是 Direct2D 的 HWND 渲染目标
-隐含创建的 D3D11 设备与驱动分配，本工程自己的页面数据即使全部加载也只有百 KiB 量级；
-ReleaseFast 实测无明显差异（58.2 / 48 MiB），所以没有为了省内存去改默认构建模式。
+实测（Debug，150% DPI，窗口 1522×1076，停在主页）：工作集 84.4 MiB、私有内存 128.9 MiB、
+385 句柄 / 8 线程。这部分几乎全是 D3D11 设备、合成交换链与 DirectWrite 的字体缓存，本工程自己的
+页面数据即使全部加载也只有百 KiB 量级。
 
 渲染目标在创建时就按最终窗口尺寸建立（`resizeToDesignSize` 挪到 `Renderer.init` 之前），
-否则首帧会先建一个 978×624 的目标、窗口变大后 D2D 只能重建交换链。另外给目标尺寸加了
-8192 上限并打印告警，防止从最小化恢复时被异常客户区尺寸骗去分配超大表面。
+否则首帧会先建一个 978×624 的后备缓冲、窗口变大后还要再重建。另外给尺寸加了 8192 上限并打印
+告警，防止从最小化恢复时被异常客户区尺寸骗去分配超大表面。
 
-**已知开销**：窗口最小化再恢复时，DWM 会重建重定向表面，D2D 的 HWND 渲染目标随之重新绑定，
-私有内存在这个瞬间会 +68 MiB 并保持（此后多次最小化/恢复不再增长）。把这次的改动 stash
-掉用纯旧代码复现，同样 +68 MiB，所以这是 `ID2D1HwndRenderTarget` 固有的行为，不是懒加载引入的；
-真正的解法是改用 D3D11 合成交换链（见「已知限制」里的 Mica 部分）。
+**最小化开销已消失**：换上合成交换链之后，最小化再恢复只让工作集从 84.4 → 85.1 MiB，不再出现
+旧版 `ID2D1HwndRenderTarget` 那次 +68 MiB 且永不回收的跳变——重定向表面不再是我们的问题了。
 
 ## Java 运行时
 
@@ -159,20 +187,16 @@ ReleaseFast 实测无明显差异（58.2 / 48 MiB），所以没有为了省内�
 
 ## 已知限制（后续工作）
 
-- **Mica 背景**：DWM 的 `DWMSBT_MAINWINDOW` 无法透过 `ID2D1HwndRenderTarget` 显示 —— 带重定向表面的
-  窗口由 DWM 按不透明合成，即使 `Clear(alpha 0)` 也看不到桌面背景（[Direct2D 透明清除的既有结论](https://stackoverflow.com/questions/2603276/how-do-i-clear-a-direct2d-render-target-to-fully-transparent)、
-  [`DWMWA_SYSTEMBACKDROP_TYPE` 文档](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type)）。
-  当前用垂直渐变模拟 Mica。真正的 Mica 需要 `WS_EX_NOREDIRECTIONBITMAP` 窗口 + D3D11
-  `CreateSwapChainForComposition`（或 `IDCompositionSurface`）+ 预乘 alpha 的 D2D 表面，
-  代价是窗口创建与消息循环要由我们自己持有，不能再借 capy 的窗口；mingw 的 `dcomp.h` 目前也无法
-  翻译，需手工声明 COM 接口或运行时 `GetProcAddress`（[DirectComposition 与 Direct2D 的官方建议](https://learn.microsoft.com/en-us/windows/win32/directcomp/directcomposition-portal)）。
+- **Mica 背景**：已用 `WS_EX_NOREDIRECTIONBITMAP` 窗口 + D3D11 `CreateSwapChainForComposition` +
+  DirectComposition 实现（见「平台层与真正的 Mica」）。`system.applyBackdrop` 仍然保留 best-effort
+  语义：系统低于 Windows 11 或 `DwmSetWindowAttribute` 失败时退回不透明渐变，界面不会因此报错。
 - **进程生命周期**：`pipeline.run` 在工作线程里阻塞等待游戏退出（不阻塞 UI）。启动后界面进入
   `游戏运行中`，`取消` 变成 `结束游戏`，按 PID 调用 `TerminateProcess` 终止；游戏退出后状态回到
   `已启动`。游戏退出后 progress.exit_code 记录退出码：非零时日志会提示，并列出 crash-reports 里最新的一份报告。
 - **版本范围**：只解析 26.x（`minecraftArguments` 旧格式不支持）。
 - **登录**：仅离线模式，没有微软账号登录。
-- **实例管理**：可新建/删除/设为默认/重命名（详情卡标题即名称输入框），内存、Java、资源校验、
-  JVM 参数均可在实例详情里直接改（JVM 参数留空即沿用设置页的全局值）；尚不能复制实例或导入整合包。
+- **实例管理**：可新建/删除/设为默认/重命名/复制（详情卡标题即名称输入框），内存、Java、资源校验、
+  JVM 参数均可在实例详情里直接改（JVM 参数留空即沿用设置页的全局值）；尚不能导入整合包。
 - **文本输入**：TextField 按 UTF-8 边界编辑，WM_CHAR 会重组 UTF-16 代理对，因此中文可以正常输入；
   版本号字段仍然只收 ASCII。
 - **Java 自动下载**：只下载 Mojang 官方运行时；不检测系统包管理器，也不做版本降级。

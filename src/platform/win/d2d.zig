@@ -1,13 +1,16 @@
-//! Direct2D + DirectWrite wrapper.
+//! Direct2D + DirectWrite painting onto a composition swapchain.
 //!
-//! The launcher paints its whole window itself (capy's win32 draw context is a
-//! stub, and GDI cannot give us the translucent card look we want), so this
-//! module owns the D2D factory, a per-window HWND render target, one reusable
-//! solid-colour brush and a small cache of DirectWrite text formats.
+//! The launcher paints its whole window itself, so this module owns the D2D
+//! factory, one reusable solid-colour brush and a small cache of DirectWrite
+//! text formats. The drawing surface is an `ID2D1DeviceContext` whose target is
+//! a bitmap wrapping the DirectComposition swapchain's back buffer, which is
+//! what makes a `WS_EX_NOREDIRECTIONBITMAP` window able to show real Mica
+//! behind whatever the UI leaves transparent.
 
 const std = @import("std");
 
 pub const c = @import("win32.zig").c;
+const host = @import("host.zig");
 
 pub const Color = struct {
     r: f32,
@@ -63,10 +66,6 @@ pub const Align = enum { left, center, right };
 /// Segoe UI Variable optical sizes Windows 11 uses; `mono` is for logs.
 pub const Family = enum { ui, display, mono, icon };
 
-/// Surface alpha behaviour. `premultiplied` lets the DWM Mica backdrop show
-/// through wherever the frame is cleared to transparent.
-pub const AlphaMode = enum { ignore, premultiplied };
-
 pub const TextOpts = struct {
     size: f32 = 13,
     color: Color = Color.hex(0xEDEDED),
@@ -77,19 +76,27 @@ pub const TextOpts = struct {
     clip: bool = true,
 };
 
-const IID_ID2D1Factory = c.GUID{
-    .Data1 = 0x06152247,
-    .Data2 = 0x6f50,
-    .Data3 = 0x465a,
-    .Data4 = .{ 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07 },
+/// `ID2D1Factory1` = {bb12d362-daee-4b9a-aa1d-14ba401cfa1f}. The translator does
+/// export it (`c.IID_ID2D1Factory1`), but keeping the literal here documents the
+/// exact bytes; a single wrong nibble in this GUID is what E_NOINTERFACE looks
+/// like at runtime.
+const IID_ID2D1Factory1 = c.GUID{
+    .Data1 = 0xbb12d362,
+    .Data2 = 0xdaee,
+    .Data3 = 0x4b9a,
+    .Data4 = .{ 0xaa, 0x1d, 0x14, 0xba, 0x40, 0x1c, 0xfa, 0x1f },
 };
 
+/// `IDWriteFactory` = {b859ee5a-d838-4b5b-a2e8-1adc7d93db48}.
 const IID_IDWriteFactory = c.GUID{
     .Data1 = 0xb859ee5a,
     .Data2 = 0xd838,
     .Data3 = 0x4b5b,
     .Data4 = .{ 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 },
 };
+
+/// `D2DERR_RECREATE_TARGET` is not exported by the translated headers.
+const d2derr_recreate_target: c.HRESULT = @bitCast(@as(u32, 0x8899000C));
 
 const FontFormat = struct {
     size: f32,
@@ -99,47 +106,84 @@ const FontFormat = struct {
 };
 
 const max_formats = 12;
-/// Ceiling for the render target, so a bogus client rect cannot allocate a
-/// multi-gigabyte surface.
+/// Ceiling for the composited surface, so a bogus client rect cannot allocate a
+/// multi-gigabyte buffer.
 const max_dimension: u32 = 8192;
 
 pub const Renderer = struct {
-    factory: *c.ID2D1Factory,
+    factory: *c.ID2D1Factory1,
+    d2d_device: *c.ID2D1Device,
+    /// Shared with the shell's host: the swapchain and its back buffer.
+    composition: *host.Composition,
+    context: *c.ID2D1DeviceContext,
+    target_bitmap: ?*c.ID2D1Bitmap1 = null,
     dwrite: *c.IDWriteFactory,
-    rt: ?*c.ID2D1HwndRenderTarget = null,
     brush: ?*c.ID2D1SolidColorBrush = null,
     formats: [max_formats]FontFormat = undefined,
     format_count: usize = 0,
-    hwnd: c.HWND = null,
-    alpha_mode: AlphaMode = .ignore,
     width: f32 = 0,
     height: f32 = 0,
     utf16_buf: [2048]u16 = undefined,
 
-    pub fn init(hwnd: c.HWND, alpha_mode: AlphaMode) !Renderer {
-        var self = Renderer{ .factory = undefined, .dwrite = undefined, .hwnd = hwnd, .alpha_mode = alpha_mode };
-
+    pub fn init(composition: *host.Composition) !Renderer {
+        var factory_ptr: ?*anyopaque = null;
         const opts: c.D2D1_FACTORY_OPTIONS = .{ .debugLevel = c.D2D1_DEBUG_LEVEL_NONE };
-        var factory: ?*c.ID2D1Factory = null;
         const hr_factory = c.D2D1CreateFactory(
             c.D2D1_FACTORY_TYPE_SINGLE_THREADED,
-            &IID_ID2D1Factory,
+            &IID_ID2D1Factory1,
             &opts,
-            @ptrCast(@alignCast(&factory)),
+            &factory_ptr,
         );
-        if (hr_factory < 0 or factory == null) return error.D2DFactoryFailed;
-        self.factory = factory.?;
+        if (hr_factory < 0 or factory_ptr == null) return error.D2DFactoryFailed;
+        const factory: *c.ID2D1Factory1 = @ptrCast(@alignCast(factory_ptr.?));
 
-        var dwrite: ?*c.IDWriteFactory = null;
+        // DWriteCreateFactory hands back an IUnknown**, so the out parameter is
+        // typed as such rather than the ?*anyopaque the D2D factory uses.
+        var dwrite_unknown: ?*c.struct_IUnknown = null;
         const hr_dw = c.DWriteCreateFactory(
             c.DWRITE_FACTORY_TYPE_SHARED,
             &IID_IDWriteFactory,
-            @ptrCast(@alignCast(&dwrite)),
+            @ptrCast(&dwrite_unknown),
         );
-        if (hr_dw < 0 or dwrite == null) return error.DWriteFactoryFailed;
-        self.dwrite = dwrite.?;
+        if (hr_dw < 0 or dwrite_unknown == null) return error.DWriteFactoryFailed;
+        const dwrite: *c.IDWriteFactory = @ptrCast(@alignCast(dwrite_unknown.?));
 
+        // factory1 -> ID2D1Device -> ID2D1DeviceContext is the composition-side
+        // path; ID2D1HwndRenderTarget cannot carry alpha, which is why the old
+        // renderer could never show Mica.
+        var d2d_device: ?*c.ID2D1Device = null;
+        const hr_dev = factory.lpVtbl[0].CreateDevice.?(factory, composition.dxgi_device, &d2d_device);
+        if (hr_dev < 0 or d2d_device == null) return error.D2DDeviceFailed;
+
+        var context: ?*c.ID2D1DeviceContext = null;
+        const hr_ctx = d2d_device.?.lpVtbl[0].CreateDeviceContext.?(
+            d2d_device,
+            @intCast(c.D2D1_DEVICE_CONTEXT_OPTIONS_NONE),
+            &context,
+        );
+        if (hr_ctx < 0 or context == null) return error.D2DContextFailed;
+        context.?.lpVtbl[0].SetUnitMode.?(context, @intCast(c.D2D1_UNIT_MODE_PIXELS));
+
+        var self = Renderer{
+            .factory = factory,
+            .d2d_device = d2d_device.?,
+            .composition = composition,
+            .context = context.?,
+            .dwrite = dwrite,
+        };
         try self.ensureTarget();
+
+        var brush: ?*c.ID2D1SolidColorBrush = null;
+        const white = c.D2D1_COLOR_F{ .r = 1, .g = 1, .b = 1, .a = 1 };
+        const hr_brush = self.context.lpVtbl[0].Base.CreateSolidColorBrush.?(
+            @ptrCast(self.context),
+            &white,
+            null,
+            &brush,
+        );
+        if (hr_brush < 0 or brush == null) return error.CreateBrushFailed;
+        self.brush = brush.?;
+
         return self;
     }
 
@@ -151,7 +195,9 @@ pub const Renderer = struct {
         self.format_count = 0;
         self.releaseTarget();
         _ = self.dwrite.lpVtbl[0].Release.?(@ptrCast(self.dwrite));
-        _ = self.factory.lpVtbl[0].Base.Release.?(@ptrCast(self.factory));
+        _ = self.context.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(self.context));
+        _ = self.d2d_device.lpVtbl[0].Base.Base.Release.?(@ptrCast(self.d2d_device));
+        _ = self.factory.lpVtbl[0].Base.Base.Release.?(@ptrCast(self.factory));
     }
 
     fn releaseTarget(self: *Renderer) void {
@@ -159,136 +205,98 @@ pub const Renderer = struct {
             _ = b.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(b));
             self.brush = null;
         }
-        if (self.rt) |rt| {
-            _ = rt.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(rt));
-            self.rt = null;
+        if (self.target_bitmap) |bitmap| {
+            _ = bitmap.lpVtbl[0].Base.Base.Base.Base.Release.?(@ptrCast(bitmap));
+            self.target_bitmap = null;
         }
     }
-
 
     fn ensureTarget(self: *Renderer) !void {
-        var rc: c.RECT = undefined;
-        if (c.GetClientRect(self.hwnd, &rc) == 0) return error.NoClientRect;
-        // A minimized window reports an empty client area; do not build a 1x1
-        // target only to throw it away on the next restore.
-        if (rc.right - rc.left <= 0 or rc.bottom - rc.top <= 0) {
-            self.releaseTarget();
-            return;
+        const w = self.composition.width;
+        const h = self.composition.height;
+        if (w == 0 or h == 0) return;
+        const sane_w = @min(w, max_dimension);
+        const sane_h = @min(h, max_dimension);
+        if (sane_w != w or sane_h != h) {
+            std.log.warn("d2d: 渲染目标尺寸 {d}x{d} 异常，按 {d}x{d} 处理", .{ w, h, sane_w, sane_h });
         }
-        // A restore from minimized can hand us a nonsense client rect for a
-        // frame or two; a target built from it would allocate (and keep) a huge
-        // surface, so clamp to something a real monitor can show.
-        const raw_w: u32 = @intCast(rc.right - rc.left);
-        const raw_h: u32 = @intCast(rc.bottom - rc.top);
-        const sane_w = @min(raw_w, max_dimension);
-        const sane_h = @min(raw_h, max_dimension);
-        if (sane_w != raw_w or sane_h != raw_h) {
-            std.log.warn("d2d: 渲染目标尺寸 {d}x{d} 异常，按 {d}x{d} 处理", .{ raw_w, raw_h, sane_w, sane_h });
-        }
-        const w: u32 = @max(sane_w, 1);
-        const h: u32 = @max(sane_h, 1);
 
-        if (self.rt) |rt| {
+        if (self.target_bitmap) |bitmap| {
             if (self.width == @as(f32, @floatFromInt(w)) and self.height == @as(f32, @floatFromInt(h))) return;
-            const size = c.D2D1_SIZE_U{ .width = w, .height = h };
-            const hr = rt.lpVtbl[0].Resize.?(rt, &size);
-            if (hr >= 0) {
-                self.width = @floatFromInt(w);
-                self.height = @floatFromInt(h);
-                return;
-            }
-            self.releaseTarget();
+            _ = bitmap.lpVtbl[0].Base.Base.Base.Base.Release.?(@ptrCast(bitmap));
+            self.target_bitmap = null;
+            self.width = 0;
+            self.height = 0;
         }
 
-        const dpi = windowDpi(self.hwnd);
-        const rt_props = c.D2D1_RENDER_TARGET_PROPERTIES{
-            .type = c.D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            .pixelFormat = .{
-                .format = c.DXGI_FORMAT_B8G8R8A8_UNORM,
-                .alphaMode = switch (self.alpha_mode) {
-                    .ignore => c.D2D1_ALPHA_MODE_IGNORE,
-                    .premultiplied => c.D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-            },
-            // 96 dpi means one DIP == one device pixel: the UI scales its own
-            // metrics by window DPI, so D2D must not scale them a second time.
-            .dpiX = 96,
-            .dpiY = 96,
-            .usage = c.D2D1_RENDER_TARGET_USAGE_NONE,
-            .minLevel = c.D2D1_FEATURE_LEVEL_DEFAULT,
-        };
-        const hwnd_props = c.D2D1_HWND_RENDER_TARGET_PROPERTIES{
-            .hwnd = self.hwnd,
-            .pixelSize = .{ .width = w, .height = h },
-            .presentOptions = c.D2D1_PRESENT_OPTIONS_NONE,
-        };
-        var rt: ?*c.ID2D1HwndRenderTarget = null;
-        const hr = self.factory.lpVtbl[0].CreateHwndRenderTarget.?(
-            self.factory,
-            &rt_props,
-            &hwnd_props,
-            @ptrCast(@alignCast(&rt)),
+        const bitmap = try self.composition.backBufferBitmap(self.context);
+        self.target_bitmap = bitmap;
+        self.context.lpVtbl[0].SetTarget.?(
+            self.context,
+            @ptrCast(bitmap),
         );
-        if (hr < 0 or rt == null) return error.CreateRenderTargetFailed;
-        self.rt = rt.?;
-        self.width = @floatFromInt(w);
-        self.height = @floatFromInt(h);
-
-        var brush: ?*c.ID2D1SolidColorBrush = null;
-        const white = c.D2D1_COLOR_F{ .r = 1, .g = 1, .b = 1, .a = 1 };
-        const hr_brush = self.rt.?.lpVtbl[0].Base.CreateSolidColorBrush.?(
-            self.renderTargetPtr(),
-            &white,
-            null,
-            @ptrCast(@alignCast(&brush)),
-        );
-        if (hr_brush < 0 or brush == null) return error.CreateBrushFailed;
-        self.brush = brush.?;
-
-        // D2D text is laid out in DIPs; make 1 DIP == 1 physical pixel by
-        // scaling the whole target by the window DPI.
-        _ = dpi;
+        self.width = @floatFromInt(self.composition.width);
+        self.height = @floatFromInt(self.composition.height);
     }
 
-    fn renderTargetPtr(self: *Renderer) [*c]c.ID2D1RenderTarget {
-        return @ptrCast(self.rt.?);
+    /// Must be called before the swapchain resizes: the bitmap keeps a
+    /// reference to the buffer being released.
+    pub fn beforeResize(self: *Renderer) void {
+        if (self.target_bitmap) |bitmap| {
+            _ = bitmap.lpVtbl[0].Base.Base.Base.Base.Release.?(@ptrCast(bitmap));
+            self.target_bitmap = null;
+        }
+        self.width = 0;
+        self.height = 0;
+    }
+
+    pub fn afterResize(self: *Renderer) void {
+        self.ensureTarget() catch |err| {
+            std.log.warn("d2d: 重建渲染目标失败: {s}", .{@errorName(err)});
+        };
+    }
+
+    pub fn hasTarget(self: *Renderer) bool {
+        return self.target_bitmap != null;
     }
 
     pub fn begin(self: *Renderer, background: Color) void {
         self.ensureTarget() catch return;
-        if (self.rt == null) return;
-        const target = self.renderTargetPtr();
-        self.rt.?.lpVtbl[0].Base.BeginDraw.?(target);
-        self.rt.?.lpVtbl[0].Base.Clear.?(target, &background.toD2d());
+        if (self.target_bitmap == null) return;
+        self.context.lpVtbl[0].Base.BeginDraw.?(@ptrCast(self.context));
+        self.context.lpVtbl[0].Base.Clear.?(@ptrCast(self.context), &background.toD2d());
     }
 
-    /// Returns false when the device was lost and the frame must be retried.
-    /// True while the render target is alive; WM_PAINT uses it to schedule a
-    /// rebuild after D2D loses the target (mode change, RDP session, ...).
-    pub fn hasTarget(self: *Renderer) bool {
-        return self.rt != null;
-    }
-
+    /// Returns false when the device was lost and the frame must be retried;
+    /// true while the target is alive.
     pub fn end(self: *Renderer) bool {
-        if (self.rt == null) return true;
-        const target = self.renderTargetPtr();
-        const hr = self.rt.?.lpVtbl[0].Base.EndDraw.?(target, null, null);
-        if (hr == c.D2DERR_RECREATE_TARGET) {
-            self.releaseTarget();
+        if (self.target_bitmap == null) return true;
+        const hr = self.context.lpVtbl[0].Base.EndDraw.?(@ptrCast(self.context), null, null);
+        if (hr == d2derr_recreate_target) {
+            self.beforeResize();
             return false;
         }
         return hr >= 0;
+    }
+
+    /// Publishes the finished frame to the window.
+    pub fn present(self: *Renderer) void {
+        self.composition.present();
     }
 
     fn setColor(self: *Renderer, color: Color) void {
         if (self.brush) |b| _ = b.lpVtbl[0].SetColor.?(b, &color.toD2d());
     }
 
+    fn target(self: *Renderer) [*c]c.ID2D1RenderTarget {
+        return @ptrCast(self.context);
+    }
+
     pub fn fillRect(self: *Renderer, rect: Rect, color: Color) void {
         const b = self.brush orelse return;
         const r = c.D2D1_RECT_F{ .left = rect.x, .top = rect.y, .right = rect.right(), .bottom = rect.bottom() };
         self.setColor(color);
-        self.rt.?.lpVtbl[0].Base.FillRectangle.?(self.renderTargetPtr(), &r, @ptrCast(b));
+        self.context.lpVtbl[0].Base.FillRectangle.?(self.target(), &r, @ptrCast(b));
     }
 
     pub fn fillRound(self: *Renderer, rect: Rect, radius: f32, color: Color) void {
@@ -299,7 +307,7 @@ pub const Renderer = struct {
             .radiusY = radius,
         };
         self.setColor(color);
-        self.rt.?.lpVtbl[0].Base.FillRoundedRectangle.?(self.renderTargetPtr(), &shape, @ptrCast(b));
+        self.context.lpVtbl[0].Base.FillRoundedRectangle.?(self.target(), &shape, @ptrCast(b));
     }
 
     pub fn strokeRound(self: *Renderer, rect: Rect, radius: f32, color: Color, width: f32) void {
@@ -315,27 +323,27 @@ pub const Renderer = struct {
             .radiusY = radius,
         };
         self.setColor(color);
-        self.rt.?.lpVtbl[0].Base.DrawRoundedRectangle.?(self.renderTargetPtr(), &shape, @ptrCast(b), width, null);
+        self.context.lpVtbl[0].Base.DrawRoundedRectangle.?(self.target(), &shape, @ptrCast(b), width, null);
     }
 
     /// Vertical two-stop gradient inside `rect`, used for the Mica-like page
     /// background and for accent hovers. Cheap: one brush, no layers.
     pub fn fillVerticalGradient(self: *Renderer, rect: Rect, top: Color, bottom: Color) void {
-        if (self.rt == null) return;
-        const target = self.renderTargetPtr();
+        if (self.target_bitmap == null) return;
+        const rt = self.target();
         const stops = [2]c.D2D1_GRADIENT_STOP{
             .{ .position = 0, .color = top.toD2d() },
             .{ .position = 1, .color = bottom.toD2d() },
         };
 
         var collection: ?*c.ID2D1GradientStopCollection = null;
-        const hr = self.rt.?.lpVtbl[0].Base.CreateGradientStopCollection.?(
-            target,
+        const hr = self.context.lpVtbl[0].Base.CreateGradientStopCollection.?(
+            rt,
             &stops,
             2,
             c.D2D1_GAMMA_2_2,
             c.D2D1_EXTEND_MODE_CLAMP,
-            @ptrCast(@alignCast(&collection)),
+            &collection,
         );
         if (hr < 0 or collection == null) return;
         defer _ = collection.?.lpVtbl[0].Base.Base.Release.?(@ptrCast(collection.?));
@@ -345,25 +353,25 @@ pub const Renderer = struct {
             .startPoint = .{ .x = rect.x, .y = rect.y },
             .endPoint = .{ .x = rect.x, .y = rect.bottom() },
         };
-        const hr2 = self.rt.?.lpVtbl[0].Base.CreateLinearGradientBrush.?(
-            target,
+        const hr2 = self.context.lpVtbl[0].Base.CreateLinearGradientBrush.?(
+            rt,
             &props,
             null,
             collection.?,
-            @ptrCast(@alignCast(&brush)),
+            &brush,
         );
         if (hr2 < 0 or brush == null) return;
         defer _ = brush.?.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(brush.?));
 
         const r = c.D2D1_RECT_F{ .left = rect.x, .top = rect.y, .right = rect.right(), .bottom = rect.bottom() };
-        self.rt.?.lpVtbl[0].Base.FillRectangle.?(target, &r, @ptrCast(brush.?));
+        self.context.lpVtbl[0].Base.FillRectangle.?(rt, &r, @ptrCast(brush.?));
     }
 
     pub fn line(self: *Renderer, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) void {
         const b = self.brush orelse return;
         self.setColor(color);
-        self.rt.?.lpVtbl[0].Base.DrawLine.?(
-            self.renderTargetPtr(),
+        self.context.lpVtbl[0].Base.DrawLine.?(
+            self.target(),
             .{ .x = x1, .y = y1 },
             .{ .x = x2, .y = y2 },
             @ptrCast(b),
@@ -374,15 +382,15 @@ pub const Renderer = struct {
 
     pub fn pushClip(self: *Renderer, rect: Rect) void {
         const r = c.D2D1_RECT_F{ .left = rect.x, .top = rect.y, .right = rect.right(), .bottom = rect.bottom() };
-        self.rt.?.lpVtbl[0].Base.PushAxisAlignedClip.?(
-            self.renderTargetPtr(),
+        self.context.lpVtbl[0].Base.PushAxisAlignedClip.?(
+            self.target(),
             &r,
             c.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         );
     }
 
     pub fn popClip(self: *Renderer) void {
-        self.rt.?.lpVtbl[0].Base.PopAxisAlignedClip.?(self.renderTargetPtr());
+        self.context.lpVtbl[0].Base.PopAxisAlignedClip.?(self.target());
     }
 
     /// Converts UTF-8 to UTF-16 and draws it. Over-long strings are truncated.
@@ -405,8 +413,10 @@ pub const Renderer = struct {
 
         const r = c.D2D1_RECT_F{ .left = rect.x, .top = rect.y, .right = rect.right(), .bottom = rect.bottom() };
         self.setColor(opts.color);
-        self.rt.?.lpVtbl[0].Base.DrawTextA.?(
-            self.renderTargetPtr(),
+        // The translated headers only declare `DrawTextW` (the `...A` spelling
+        // is a d2d1.h macro under a UNICODE build).
+        self.context.lpVtbl[0].Base.DrawTextW.?(
+            self.target(),
             &self.utf16_buf,
             @intCast(len),
             format,
@@ -432,7 +442,7 @@ pub const Renderer = struct {
             // its internal cache.
             4096.0,
             512.0,
-            @ptrCast(@alignCast(&layout)),
+            &layout,
         );
         if (hr < 0 or layout == null) return 0;
         defer _ = layout.?.lpVtbl[0].Release.?(@ptrCast(layout.?));
@@ -468,7 +478,7 @@ pub const Renderer = struct {
             c.DWRITE_FONT_STRETCH_NORMAL,
             size,
             std.unicode.utf8ToUtf16LeStringLiteral("zh-cn"),
-            @ptrCast(@alignCast(&format)),
+            &format,
         );
         if (hr < 0 or format == null) return null;
         _ = format.?.lpVtbl[0].SetWordWrapping.?(format, c.DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -479,9 +489,26 @@ pub const Renderer = struct {
 };
 
 pub fn windowDpi(hwnd: c.HWND) u32 {
-    const gdi = struct {
-        extern "user32" fn GetDpiForWindow(hwnd: c.HWND) callconv(.winapi) u32;
-    };
-    const dpi = gdi.GetDpiForWindow(hwnd);
+    const dpi = c.GetDpiForWindow(hwnd);
     return if (dpi == 0) 96 else dpi;
+}
+
+test "colour hex unpacks channels and keeps alpha opaque" {
+    const color = Color.hex(0x1F6FEB);
+    try std.testing.expectApproxEqAbs(@as(f32, 0x1F) / 255.0, color.r, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0x6F) / 255.0, color.g, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0xEB) / 255.0, color.b, 1e-6);
+    try std.testing.expectEqual(@as(f32, 1.0), color.a);
+    try std.testing.expectEqual(@as(f32, 0.5), color.withAlpha(0.5).a);
+}
+
+test "rect helpers stay consistent" {
+    const r = Rect{ .x = 10, .y = 20, .w = 100, .h = 40 };
+    try std.testing.expectEqual(@as(f32, 110), r.right());
+    try std.testing.expectEqual(@as(f32, 60), r.bottom());
+    try std.testing.expect(r.contains(10, 20));
+    try std.testing.expect(!r.contains(110, 60));
+    const inner = r.inset(4);
+    try std.testing.expectEqual(@as(f32, 14), inner.x);
+    try std.testing.expectEqual(@as(f32, 92), inner.w);
 }

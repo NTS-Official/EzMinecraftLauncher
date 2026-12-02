@@ -26,4 +26,4 @@ And I do not want to avoid this, just proving even without those scaffolds we ca
 
 See [this doc](docs\overview.md) to view more details.
 
-Asides playing around Zig and Capy UI, this pet project is built to show the ability of "Oh, of course we can throw browsers and webview or whatsoever away then we can build a nice cross-platform launcher without wasting your systems' RAM or anything else."
+Asides playing around Zig, Win32 and Direct3D, this pet project is built to show the ability of "Oh, of course we can throw browsers and webview or whatsoever away then we can build a nice cross-platform launcher without wasting your systems' RAM or anything else."

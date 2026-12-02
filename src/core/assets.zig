@@ -9,6 +9,7 @@
 //! but reconstruction is out of scope: no 26.x index sets either flag.
 
 const std = @import("std");
+const io_fs = @import("io_fs.zig");
 
 pub const Error = error{
     NotAnObject,
@@ -61,7 +62,7 @@ pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Index {
         else => return Error.NotAnObject,
     };
 
-    var objects = std.ArrayListUnmanaged(Object){};
+    var objects = std.ArrayListUnmanaged(Object).empty;
     var it = map.iterator();
     while (it.next()) |entry| {
         const hash_value = field(entry.value_ptr.*, "hash") orelse return Error.MissingField;
@@ -103,9 +104,9 @@ pub const Missing = struct {
 pub fn collectMissing(
     allocator: std.mem.Allocator,
     index: Index,
-    objects_dir: std.fs.Dir,
+    objects_dir: io_fs.Dir,
 ) !std.ArrayListUnmanaged(Missing) {
-    var missing = std.ArrayListUnmanaged(Missing){};
+    var missing = std.ArrayListUnmanaged(Missing).empty;
     errdefer missing.deinit(allocator);
 
     for (index.objects) |object| {
@@ -177,17 +178,17 @@ test "collectMissing finds absent and wrong-sized objects" {
     defer tmp.cleanup();
 
     // Present with the right size.
-    try tmp.dir.makePath("aa");
-    try tmp.dir.writeFile(.{ .sub_path = "aa/aabbccdd", .data = "0123456789" });
+    try io_fs.Dir.fromRaw(tmp.dir).makePath("aa");
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "aa/aabbccdd", .data = "0123456789" });
     // Present but truncated.
-    try tmp.dir.makePath("ee");
-    try tmp.dir.writeFile(.{ .sub_path = "ee/eeff0011", .data = "012" });
+    try io_fs.Dir.fromRaw(tmp.dir).makePath("ee");
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "ee/eeff0011", .data = "012" });
 
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const index = try parse(arena_state.allocator(), sample_index);
 
-    var missing = try collectMissing(a, index, tmp.dir);
+    var missing = try collectMissing(a, index, io_fs.Dir.fromRaw(tmp.dir));
     defer missing.deinit(a);
 
     try std.testing.expectEqual(@as(usize, 1), missing.items.len);
@@ -204,7 +205,7 @@ test "collectMissing lists everything when the directory is empty" {
     defer arena_state.deinit();
     const index = try parse(arena_state.allocator(), sample_index);
 
-    var missing = try collectMissing(a, index, tmp.dir);
+    var missing = try collectMissing(a, index, io_fs.Dir.fromRaw(tmp.dir));
     defer missing.deinit(a);
     try std.testing.expectEqual(@as(usize, 2), missing.items.len);
 }
@@ -221,7 +222,7 @@ test "an empty index totals zero bytes and has nothing missing" {
     try std.testing.expectEqual(@as(usize, 0), index.objects.len);
     try std.testing.expectEqual(@as(u64, 0), index.totalBytes());
 
-    var missing = try collectMissing(a, index, tmp.dir);
+    var missing = try collectMissing(a, index, io_fs.Dir.fromRaw(tmp.dir));
     defer missing.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), missing.items.len);
 }

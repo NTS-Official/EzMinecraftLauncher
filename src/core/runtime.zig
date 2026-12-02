@@ -15,6 +15,7 @@
 //! executable bit as meaningless on Windows.
 
 const std = @import("std");
+const io_fs = @import("io_fs.zig");
 const http = @import("http.zig");
 
 pub const all_manifest_url = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
@@ -124,7 +125,7 @@ pub fn parseManifest(
     defer parsed.deinit();
 
     const files_value = parsed.value.object.get("files") orelse return Error.EmptyManifest;
-    var files: std.ArrayListUnmanaged(FileEntry) = .{};
+    var files: std.ArrayListUnmanaged(FileEntry) = .empty;
 
     var iterator = files_value.object.iterator();
     while (iterator.next()) |kv| {
@@ -259,8 +260,8 @@ pub const InstallResult = struct {
 /// re-run after an interrupted one) cheap: 2 s instead of 4.5 min for the
 /// 411-file Java runtime.
 pub fn fileHasSize(dest: []const u8, size: u64) bool {
-    const stat = std.fs.cwd().statFile(dest) catch return false;
-    return stat.size == size;
+    const stat = io_fs.cwd().statFile(dest) catch return false;
+    return stat.kind == .file and stat.size == size;
 }
 pub fn install(
     allocator: std.mem.Allocator,
@@ -271,7 +272,7 @@ pub fn install(
     const runtime_dir = try std.fs.path.join(allocator, &.{ launcher_dir, "runtimes", plan.component });
     errdefer allocator.free(runtime_dir);
 
-    try std.fs.cwd().makePath(runtime_dir);
+    try io_fs.cwd().makePath(runtime_dir);
 
     const total_bytes = plan.totalBytes();
     var done_bytes: u64 = 0;
@@ -413,19 +414,19 @@ test "fileHasSize only accepts an exact size match" {
     defer tmp.cleanup();
 
     {
-        const file = try tmp.dir.createFile("runtime-file", .{ .truncate = true });
+        const file = try io_fs.Dir.fromRaw(tmp.dir).createFile("runtime-file", .{ .truncate = true });
         defer file.close();
         try file.writeAll("1234567");
     }
 
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, "runtime-file");
+    const path = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(std.testing.allocator, "runtime-file");
     defer std.testing.allocator.free(path);
 
     try std.testing.expect(fileHasSize(path, 7));
     try std.testing.expect(!fileHasSize(path, 6));
     try std.testing.expect(!fileHasSize(path, 8));
 
-    const missing = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const missing = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(std.testing.allocator, ".");
     defer std.testing.allocator.free(missing);
     try std.testing.expect(!fileHasSize(missing, 0));
 }

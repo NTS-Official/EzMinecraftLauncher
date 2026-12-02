@@ -1,6 +1,9 @@
-//! Module root for the win32 platform layer: Direct2D rendering, system
-//! integration (theme, accent, backdrop) and the single win32 cimport.
+//! Module root for the win32 platform layer: the owned composition window,
+//! Direct2D rendering on its swapchain, DirectComposition bindings and system
+//! integration (theme, accent, backdrop, dark title bar).
 
 pub const win32 = @import("win32.zig");
+pub const dcomp = @import("dcomp.zig");
+pub const host = @import("host.zig");
 pub const d2d = @import("d2d.zig");
 pub const system = @import("system.zig");

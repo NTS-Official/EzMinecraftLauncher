@@ -154,7 +154,7 @@ pub const Gradle = struct {
 
     /// `artifact-version[-classifier].extension`
     pub fn fileName(self: Gradle, allocator: std.mem.Allocator) ![]const u8 {
-        var buf = std.ArrayListUnmanaged(u8){};
+        var buf = std.ArrayListUnmanaged(u8).empty;
         errdefer buf.deinit(allocator);
         try buf.appendSlice(allocator, self.artifact);
         try buf.append(allocator, '-');
@@ -174,7 +174,7 @@ pub const Gradle = struct {
         const name = try self.fileName(allocator);
         defer allocator.free(name);
 
-        var group_dir = std.ArrayListUnmanaged(u8){};
+        var group_dir = std.ArrayListUnmanaged(u8).empty;
         defer group_dir.deinit(allocator);
         for (self.group) |ch| {
             try group_dir.append(allocator, if (ch == '.') std.fs.path.sep else ch);
@@ -289,7 +289,7 @@ pub fn collectArgs(
     entries: []const ArgEntry,
     target: Target,
 ) !std.ArrayListUnmanaged([]const u8) {
-    var out = std.ArrayListUnmanaged([]const u8){};
+    var out = std.ArrayListUnmanaged([]const u8).empty;
     errdefer out.deinit(allocator);
     for (entries) |entry| {
         if (rulesHaveFeatures(entry.rules)) continue;
@@ -328,7 +328,7 @@ pub const Version = struct {
         allocator: std.mem.Allocator,
         target: Target,
     ) !std.ArrayListUnmanaged(*const Library) {
-        var out = std.ArrayListUnmanaged(*const Library){};
+        var out = std.ArrayListUnmanaged(*const Library).empty;
         errdefer out.deinit(allocator);
         for (self.libraries) |*lib| {
             if (lib.isActive(target)) try out.append(allocator, lib);
@@ -365,7 +365,7 @@ fn parseRules(arena: std.mem.Allocator, value: std.json.Value) ![]const Rule {
         .array => |a| a,
         else => return Error.WrongType,
     };
-    var rules = std.ArrayListUnmanaged(Rule){};
+    var rules = std.ArrayListUnmanaged(Rule).empty;
     for (array.items) |item| {
         const action = str(item, "action") orelse return Error.InvalidRule;
         const allow = if (std.mem.eql(u8, action, "allow"))
@@ -394,7 +394,7 @@ fn parseArgs(
         .array => |a| a,
         else => return Error.WrongType,
     };
-    var entries = std.ArrayListUnmanaged(ArgEntry){};
+    var entries = std.ArrayListUnmanaged(ArgEntry).empty;
     for (array.items) |item| {
         switch (item) {
             .string => |s| {
@@ -402,9 +402,9 @@ fn parseArgs(
                 vals[0] = s;
                 try entries.append(arena, .{ .values = vals });
             },
-            .object => |_| {
+            .object => {
                 const value_field = field(item, "value") orelse return Error.MissingField;
-                var vals = std.ArrayListUnmanaged([]const u8){};
+                var vals = std.ArrayListUnmanaged([]const u8).empty;
                 switch (value_field) {
                     .string => |s| try vals.append(arena, s),
                     .array => |a| {
@@ -435,7 +435,7 @@ fn parseLibraries(arena: std.mem.Allocator, value: std.json.Value) ![]const Libr
         .array => |a| a,
         else => return Error.WrongType,
     };
-    var libs = std.ArrayListUnmanaged(Library){};
+    var libs = std.ArrayListUnmanaged(Library).empty;
     for (array.items) |item| {
         const name = str(item, "name") orelse return Error.MissingField;
         const gradle = parseGradle(name) catch continue;

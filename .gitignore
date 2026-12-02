@@ -17,3 +17,5 @@ reference/
 
 # Local verification helpers (screenshots, window driving) — not part of the product
 tools/
+/zig-pkg
+.tmp/

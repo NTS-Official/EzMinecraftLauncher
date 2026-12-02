@@ -7,6 +7,8 @@
 //! newer one only when nothing matches).
 
 const std = @import("std");
+const io_fs = @import("io_fs.zig");
+const core_io = @import("io.zig");
 
 pub const Error = error{
     NoJavaFound,
@@ -67,10 +69,11 @@ pub fn fromPath(allocator: std.mem.Allocator, exe_path: []const u8) !Java {
 
 fn probe(allocator: std.mem.Allocator, exe_path: []const u8) ?u32 {
     var argv = [_][]const u8{ exe_path, "-version" };
-    const result = std.process.Child.run(.{
-        .allocator = allocator,
+    const result = std.process.run(allocator, core_io.get(), .{
         .argv = &argv,
-        .max_output_bytes = 64 * 1024,
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+        .create_no_window = true,
     }) catch return null;
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
@@ -112,7 +115,7 @@ fn scanJavaHome(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(Cand
 }
 
 fn fileExists(path: []const u8) bool {
-    const file = std.fs.cwd().openFile(path, .{}) catch return false;
+    const file = io_fs.cwd().openFile(path, .{}) catch return false;
     file.close();
     return true;
 }
@@ -129,7 +132,7 @@ fn tryExeName(
 }
 
 fn scanParent(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(Candidate), parent: []const u8) !void {
-    var dir = std.fs.openDirAbsolute(parent, .{ .iterate = true }) catch return;
+    var dir = io_fs.openDirAbsolute(parent, .{ .iterate = true }) catch return;
     defer dir.close();
 
     var it = dir.iterate();
@@ -146,19 +149,19 @@ fn scanParent(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged(Candid
 /// `java -version`, which is why this is only done for `scan`/`find`.
 fn collectCandidates(allocator: std.mem.Allocator, candidates: *std.ArrayListUnmanaged(Candidate)) !void {
     // 1. Explicit override.
-    if (std.process.getEnvVarOwned(allocator, "MCL_JAVA")) |override| {
+    if (core_io.getEnvVarOwned(allocator, "MCL_JAVA")) |override| {
         defer allocator.free(override);
         try addCandidate(allocator, candidates, override);
     } else |_| {}
 
     // 2. JAVA_HOME.
-    if (std.process.getEnvVarOwned(allocator, "JAVA_HOME")) |home| {
+    if (core_io.getEnvVarOwned(allocator, "JAVA_HOME")) |home| {
         defer allocator.free(home);
         try scanJavaHome(allocator, candidates, home);
     } else |_| {}
 
     // 3. PATH.
-    if (std.process.getEnvVarOwned(allocator, "PATH")) |path_var| {
+    if (core_io.getEnvVarOwned(allocator, "PATH")) |path_var| {
         defer allocator.free(path_var);
         var it = std.mem.splitScalar(u8, path_var, ';');
         while (it.next()) |dir_path| {
@@ -195,7 +198,7 @@ pub fn freeRuntimes(allocator: std.mem.Allocator, runtimes: []Runtime) void {
 /// Every runtime found on the machine, newest first. Never fails because a
 /// probe failed — an empty slice just means "nothing installed".
 pub fn scan(allocator: std.mem.Allocator) ![]Runtime {
-    var candidates = std.ArrayListUnmanaged(Candidate){};
+    var candidates = std.ArrayListUnmanaged(Candidate).empty;
     defer {
         for (candidates.items) |candidate| allocator.free(candidate.path);
         candidates.deinit(allocator);
@@ -205,7 +208,7 @@ pub fn scan(allocator: std.mem.Allocator) ![]Runtime {
     // One entry per installation: a JDK ships both java.exe and javaw.exe, and
     // listing both turns the picker into noise. Unprobeable runtimes are dropped
     // because we cannot tell the user what version they are.
-    var unique = std.ArrayListUnmanaged(Candidate){};
+    var unique = std.ArrayListUnmanaged(Candidate).empty;
     defer unique.deinit(allocator);
     for (candidates.items) |candidate| {
         if (candidate.major == 0) continue;
@@ -242,7 +245,7 @@ pub fn scan(allocator: std.mem.Allocator) ![]Runtime {
 /// Search order: `MCL_JAVA`, `JAVA_HOME`, `PATH`, then the usual Windows
 /// install roots. The caller owns the result's `path`.
 pub fn find(allocator: std.mem.Allocator, required_major: ?u32) !Java {
-    var candidates = std.ArrayListUnmanaged(Candidate){};
+    var candidates = std.ArrayListUnmanaged(Candidate).empty;
     defer {
         for (candidates.items) |candidate| allocator.free(candidate.path);
         candidates.deinit(allocator);

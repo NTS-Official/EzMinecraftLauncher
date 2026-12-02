@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const args = @import("args.zig");
+const core_io = @import("io.zig");
 
 pub const Error = error{
     EmptyClasspath,
@@ -9,7 +10,7 @@ pub const Error = error{
 };
 
 pub const Command = struct {
-    argv: std.ArrayListUnmanaged([]const u8) = .{},
+    argv: std.ArrayListUnmanaged([]const u8) = .empty,
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *Command) void {
@@ -19,7 +20,7 @@ pub const Command = struct {
 
     /// One-line rendering for `--print-command` and for the log pane.
     pub fn render(self: Command, allocator: std.mem.Allocator) ![]const u8 {
-        var out = std.ArrayListUnmanaged(u8){};
+        var out = std.ArrayListUnmanaged(u8).empty;
         errdefer out.deinit(allocator);
         for (self.argv.items, 0..) |item, i| {
             if (i != 0) try out.append(allocator, ' ');
@@ -38,7 +39,7 @@ pub fn joinClasspath(
     entries: []const []const u8,
     separator: []const u8,
 ) ![]const u8 {
-    var out = std.ArrayListUnmanaged(u8){};
+    var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
     for (entries, 0..) |entry, i| {
         if (i != 0) try out.appendSlice(allocator, separator);
@@ -83,20 +84,23 @@ pub fn spawn(
     argv: []const []const u8,
     cwd: []const u8,
 ) !std.process.Child {
-    var child = std.process.Child.init(argv, allocator);
-    child.cwd = cwd;
-    child.stdin_behavior = .Ignore;
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Ignore;
-    try child.spawn();
-    return child;
+    _ = allocator; // SpawnOptions borrows the argv and cwd slices for the call.
+    return std.process.spawn(core_io.get(), .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .create_no_window = true,
+    });
 }
 
-/// `std.process.Child.id` is the process HANDLE on Windows, not a pid, so
-/// anything that wants to show or act on a pid has to ask the kernel.
-pub fn processId(child: std.process.Child) u32 {
+/// `std.process.Child.id` is a Windows process HANDLE, not a pid, so callers
+/// must ask the kernel while the child is still running.
+pub fn processId(child: *const std.process.Child) u32 {
     if (@import("builtin").os.tag != .windows) return 0;
-    return GetProcessId(child.id);
+    const handle = child.id orelse return 0;
+    return GetProcessId(handle);
 }
 
 extern "kernel32" fn GetProcessId(process: std.os.windows.HANDLE) callconv(.winapi) u32;

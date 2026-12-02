@@ -14,6 +14,8 @@
 //! slug is sanitized to `[a-z0-9-]` and made unique.
 
 const std = @import("std");
+const io_fs = @import("io_fs.zig");
+const core_io = @import("io.zig");
 
 pub const schema_version: u32 = 1;
 
@@ -59,7 +61,7 @@ pub const Store = struct {
     pub fn init(allocator: std.mem.Allocator, launcher_dir: []const u8) !Store {
         const root = try std.fs.path.join(allocator, &.{ launcher_dir, "instances" });
         errdefer allocator.free(root);
-        try std.fs.cwd().makePath(root);
+        try io_fs.cwd().makePath(root);
         return .{ .allocator = allocator, .root = root };
     }
 
@@ -71,13 +73,13 @@ pub const Store = struct {
     /// Every readable instance, newest first. Broken entries are skipped
     /// instead of failing the whole listing.
     pub fn list(self: *const Store, allocator: std.mem.Allocator) ![]Instance {
-        var result = std.ArrayListUnmanaged(Instance){};
+        var result = std.ArrayListUnmanaged(Instance).empty;
         errdefer {
             for (result.items) |*instance| instance.deinit(allocator);
             result.deinit(allocator);
         }
 
-        var dir = std.fs.cwd().openDir(self.root, .{ .iterate = true }) catch |err| switch (err) {
+        var dir = io_fs.cwd().openDir(self.root, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return result.toOwnedSlice(allocator),
             else => return err,
         };
@@ -119,7 +121,7 @@ pub const Store = struct {
         const path = try self.jsonPath(allocator, id);
         defer allocator.free(path);
 
-        const raw = try std.fs.cwd().readFileAlloc(allocator, path, 1024 * 1024);
+        const raw = try io_fs.cwd().readFileAlloc(allocator, path, 1024 * 1024);
         defer allocator.free(raw);
 
         const parsed = try std.json.parseFromSlice(Instance, allocator, raw, .{
@@ -160,11 +162,11 @@ pub const Store = struct {
 
         const dir_path = try std.fs.path.join(allocator, &.{ self.root, id });
         defer allocator.free(dir_path);
-        try std.fs.cwd().makePath(dir_path);
+        try io_fs.cwd().makePath(dir_path);
 
         const game_dir = try std.fs.path.join(allocator, &.{ dir_path, "minecraft" });
         defer allocator.free(game_dir);
-        try std.fs.cwd().makePath(game_dir);
+        try io_fs.cwd().makePath(game_dir);
 
         var instance = Instance{
             .id = id,
@@ -172,7 +174,7 @@ pub const Store = struct {
             .version_id = try allocator.dupe(u8, version_id),
             .jvm_args = try allocator.dupe(u8, ""),
             .java_path = try allocator.dupe(u8, ""),
-            .created_ms = std.time.milliTimestamp(),
+            .created_ms = std.Io.Clock.real.now(core_io.get()).toMilliseconds(),
         };
         errdefer instance.deinit(allocator);
 
@@ -184,28 +186,28 @@ pub const Store = struct {
     pub fn save(self: *const Store, allocator: std.mem.Allocator, instance: *const Instance) !void {
         const dir_path = try std.fs.path.join(allocator, &.{ self.root, instance.id });
         defer allocator.free(dir_path);
-        try std.fs.cwd().makePath(dir_path);
+        try io_fs.cwd().makePath(dir_path);
 
         const tmp_path = try std.fs.path.join(allocator, &.{ dir_path, "instance.json.tmp" });
         defer allocator.free(tmp_path);
         const final_path = try std.fs.path.join(allocator, &.{ dir_path, "instance.json" });
         defer allocator.free(final_path);
 
-        const json = try std.json.stringifyAlloc(allocator, instance, .{ .whitespace = .indent_2 });
+        const json = try std.json.Stringify.valueAlloc(allocator, instance, .{ .whitespace = .indent_2 });
         defer allocator.free(json);
 
         {
-            const file = try std.fs.cwd().createFile(tmp_path, .{ .truncate = true });
+            const file = try io_fs.cwd().createFile(tmp_path, .{ .truncate = true });
             defer file.close();
             try file.writeAll(json);
             try file.writeAll("\n");
             try file.sync();
         }
 
-        std.fs.cwd().rename(tmp_path, final_path) catch |err| switch (err) {
-            error.PathAlreadyExists, error.AccessDenied => {
-                std.fs.cwd().deleteFile(final_path) catch {};
-                try std.fs.cwd().rename(tmp_path, final_path);
+        io_fs.cwd().rename(tmp_path, final_path) catch |err| switch (err) {
+            error.AccessDenied => {
+                io_fs.cwd().deleteFile(final_path) catch {};
+                try io_fs.cwd().rename(tmp_path, final_path);
             },
             else => return err,
         };
@@ -215,7 +217,7 @@ pub const Store = struct {
     pub fn remove(self: *const Store, allocator: std.mem.Allocator, id: []const u8) !void {
         const dir_path = try std.fs.path.join(allocator, &.{ self.root, id });
         defer allocator.free(dir_path);
-        std.fs.cwd().deleteTree(dir_path) catch return;
+        io_fs.cwd().deleteTree(dir_path) catch return;
     }
 
     /// Clones `id` into a new instance named `name`: the whole game directory
@@ -251,12 +253,12 @@ pub const Store = struct {
         const dest_dir = try std.fs.path.join(allocator, &.{ self.root, created.id, "minecraft" });
         defer allocator.free(dest_dir);
 
-        var src = std.fs.cwd().openDir(source_dir, .{ .iterate = true }) catch |err| switch (err) {
+        var src = io_fs.cwd().openDir(source_dir, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return created,
             else => return err,
         };
         defer src.close();
-        var dst = try std.fs.cwd().openDir(dest_dir, .{ .iterate = true });
+        var dst = try io_fs.cwd().openDir(dest_dir, .{ .iterate = true });
         defer dst.close();
         try copyDir(src, dst);
 
@@ -278,7 +280,7 @@ pub const Store = struct {
             defer allocator.free(path);
 
             const exists = blk: {
-                var dir = std.fs.cwd().openDir(path, .{}) catch break :blk false;
+                var dir = io_fs.cwd().openDir(path, .{}) catch break :blk false;
                 dir.close();
                 break :blk true;
             };
@@ -294,7 +296,7 @@ pub const Store = struct {
 /// Symlinks and other exotic entries are skipped on purpose: an instance is a
 /// self-contained game directory, and following links could drag the whole disk
 /// into `instances/`.
-fn copyDir(source: std.fs.Dir, dest: std.fs.Dir) !void {
+fn copyDir(source: io_fs.Dir, dest: io_fs.Dir) !void {
     var iterator = source.iterate();
     while (try iterator.next()) |entry| {
         switch (entry.kind) {
@@ -318,7 +320,7 @@ fn copyDir(source: std.fs.Dir, dest: std.fs.Dir) !void {
 /// `"My 1.21 World!"` -> `"my-1-21-world"`. Non-ASCII collapses to `-`, which is
 /// why an all-CJK name becomes `"instance"` and gets a numeric suffix.
 pub fn slugify(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8){};
+    var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
 
     var last_dash = false;
@@ -366,7 +368,7 @@ test "store create, list, save, remove" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const launcher_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const launcher_dir = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(launcher_dir);
 
     var store = try Store.init(allocator, launcher_dir);
@@ -386,7 +388,7 @@ test "store create, list, save, remove" {
     // The isolated game directory exists.
     const game_dir = try first.minecraftDir(allocator, store.root);
     defer allocator.free(game_dir);
-    var dir = try std.fs.cwd().openDir(game_dir, .{});
+    var dir = try io_fs.cwd().openDir(game_dir, .{});
     dir.close();
 
     // Round-trip a changed value.
@@ -414,7 +416,7 @@ test "duplicate copies the game directory and the overrides" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const launcher_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const launcher_dir = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(launcher_dir);
 
     var store = try Store.init(allocator, launcher_dir);
@@ -435,11 +437,11 @@ test "duplicate copies the game directory and the overrides" {
         &.{ launcher_dir, "instances", original.id, "minecraft", "saves", "world" },
     );
     defer allocator.free(world_dir);
-    try std.fs.cwd().makePath(world_dir);
+    try io_fs.cwd().makePath(world_dir);
     {
         const level_path = try std.fs.path.join(allocator, &.{ world_dir, "level.dat" });
         defer allocator.free(level_path);
-        const level = try std.fs.cwd().createFile(level_path, .{ .truncate = true });
+        const level = try io_fs.cwd().createFile(level_path, .{ .truncate = true });
         defer level.close();
         try level.writeAll("level");
     }
@@ -460,7 +462,7 @@ test "duplicate copies the game directory and the overrides" {
         &.{ launcher_dir, "instances", copy.id, "minecraft", "saves", "world", "level.dat" },
     );
     defer allocator.free(copied_level);
-    const data = try std.fs.cwd().readFileAlloc(allocator, copied_level, 64);
+    const data = try io_fs.cwd().readFileAlloc(allocator, copied_level, 64);
     defer allocator.free(data);
     try testing.expectEqualStrings("level", data);
 }
@@ -471,7 +473,7 @@ test "store skips broken instance entries" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const launcher_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const launcher_dir = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(allocator, ".");
     defer allocator.free(launcher_dir);
 
     var store = try Store.init(allocator, launcher_dir);
@@ -483,15 +485,15 @@ test "store skips broken instance entries" {
     // A directory without instance.json, and one with garbage JSON.
     const broken_dir = try std.fs.path.join(allocator, &.{ store.root, "broken" });
     defer allocator.free(broken_dir);
-    try std.fs.cwd().makePath(broken_dir);
+    try io_fs.cwd().makePath(broken_dir);
 
     const garbage_dir = try std.fs.path.join(allocator, &.{ store.root, "garbage" });
     defer allocator.free(garbage_dir);
-    try std.fs.cwd().makePath(garbage_dir);
+    try io_fs.cwd().makePath(garbage_dir);
     const garbage_json = try std.fs.path.join(allocator, &.{ garbage_dir, "instance.json" });
     defer allocator.free(garbage_json);
     {
-        const file = try std.fs.cwd().createFile(garbage_json, .{ .truncate = true });
+        const file = try io_fs.cwd().createFile(garbage_json, .{ .truncate = true });
         defer file.close();
         try file.writeAll("{ not json");
     }

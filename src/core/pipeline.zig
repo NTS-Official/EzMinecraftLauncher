@@ -6,6 +6,8 @@
 //! a mutex-guarded `Progress` the UI can poll.
 
 const std = @import("std");
+const io_fs = @import("io_fs.zig");
+const core_io = @import("io.zig");
 const builtin = @import("builtin");
 
 const args_mod = @import("args.zig");
@@ -56,7 +58,7 @@ pub const Stage = enum {
 /// Shared between the UI thread and the worker. Every field is read or written
 /// under `mutex`.
 pub const Progress = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: core_io.Mutex = .{},
     stage: Stage = .idle,
     message_buf: [512]u8 = undefined,
     message_len: usize = 0,
@@ -67,7 +69,7 @@ pub const Progress = struct {
     ok: bool = false,
     cancel: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Fully substituted command line, for the log pane and `--print-command`.
-    command_line_buf: std.ArrayListUnmanaged(u8) = .{},
+    command_line_buf: std.ArrayListUnmanaged(u8) = .empty,
     command_line_ready: bool = false,
     /// Process id of the running game, `0` when nothing is running. Published
     /// before the pipeline blocks in `child.wait()` so the UI can offer
@@ -193,7 +195,7 @@ pub fn run(
     const json_path = try dirs.versionJson(options.version_id);
     defer dirs.allocator.free(json_path);
 
-    const json_bytes = std.fs.cwd().readFileAlloc(arena, json_path, 16 * 1024 * 1024) catch |err| switch (err) {
+    const json_bytes = io_fs.cwd().readFileAlloc(arena, json_path, 16 * 1024 * 1024) catch |err| switch (err) {
         error.FileNotFound => return Error.NoVersion,
         else => return err,
     };
@@ -214,9 +216,9 @@ pub fn run(
 
     const active = try version.activeLibraries(arena, target);
 
-    var classpath_entries = std.ArrayListUnmanaged([]const u8){};
-    var native_jars = std.ArrayListUnmanaged([]const u8){};
-    var download_jobs = std.ArrayListUnmanaged(Job){};
+    var classpath_entries = std.ArrayListUnmanaged([]const u8).empty;
+    var native_jars = std.ArrayListUnmanaged([]const u8).empty;
+    var download_jobs = std.ArrayListUnmanaged(Job).empty;
 
     var total_bytes: u64 = 0;
 
@@ -389,7 +391,7 @@ pub fn run(
     vars.classpath = classpath;
     vars.classpath_separator = ";";
 
-    var unknown = std.ArrayListUnmanaged([]const u8){};
+    var unknown = std.ArrayListUnmanaged([]const u8).empty;
     defer {
         for (unknown.items) |key| arena.free(key);
         unknown.deinit(arena);
@@ -460,7 +462,7 @@ pub fn run(
         // can read the log, exactly like Prism's "keep launcher open"
         // behaviour, and needs a way to stop a game that is already running.
         // `Child.id` is the process HANDLE on Windows, not a pid.
-        const pid = launch.processId(child);
+        const pid = launch.processId(&child);
         progress.mutex.lock();
         progress.game_pid = pid;
         progress.stage = .running;
@@ -470,9 +472,9 @@ pub fn run(
         // The exit code is the only crash signal a launcher gets for free: the
         // game writes `crash-reports/` itself, but a hard kill (or a JVM that
         // never got that far) is only visible here.
-        const term: ?std.process.Child.Term = child.wait() catch null;
+        const term: ?std.process.Child.Term = child.wait(core_io.get()) catch null;
         const exit_code: i32 = if (term) |t| switch (t) {
-            .Exited => |code| @intCast(code),
+            .exited => |code| @intCast(code),
             else => -1,
         } else -1;
 
@@ -532,7 +534,7 @@ fn verifyAssets(
     const index_path = try dirs.assetIndexJson(version.asset_index_id);
     defer dirs.allocator.free(index_path);
 
-    const json_bytes = std.fs.cwd().readFileAlloc(arena, index_path, 64 * 1024 * 1024) catch |err| switch (err) {
+    const json_bytes = io_fs.cwd().readFileAlloc(arena, index_path, 64 * 1024 * 1024) catch |err| switch (err) {
         error.FileNotFound => blk: {
             // A launcher-provisioned install may lack the index; fetch it once.
             const url = version.asset_index_url orelse return error.NoAssetIndex;
@@ -547,7 +549,7 @@ fn verifyAssets(
                 cancelHelper,
                 progress,
             ) catch return error.NoAssetIndex;
-            break :blk try std.fs.cwd().readFileAlloc(arena, index_path, 64 * 1024 * 1024);
+            break :blk try io_fs.cwd().readFileAlloc(arena, index_path, 64 * 1024 * 1024);
         },
         else => return err,
     };
@@ -555,8 +557,8 @@ fn verifyAssets(
     const index = try assets_mod.parse(arena, json_bytes);
 
     // Open (or create) the objects directory; a fresh install has none yet.
-    std.fs.cwd().makePath(dirs.assets_objects) catch {};
-    var objects_dir = std.fs.cwd().openDir(dirs.assets_objects, .{}) catch return error.NoAssetObjects;
+    io_fs.cwd().makePath(dirs.assets_objects) catch {};
+    var objects_dir = io_fs.cwd().openDir(dirs.assets_objects, .{}) catch return error.NoAssetObjects;
     defer objects_dir.close();
 
     var missing = try assets_mod.collectMissing(arena, index, objects_dir);

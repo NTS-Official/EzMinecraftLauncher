@@ -9,9 +9,15 @@ pub const widgets = @import("widgets.zig");
 pub const text_field = @import("text_field.zig");
 pub const logfmt = @import("logfmt.zig");
 // `shell.zig` is intentionally *not* exported here: it drives a real window
-// through capy, so it is compiled as part of the executable module (which owns
-// the capy import) while this module stays headless and testable.
+// through the Win32 host, so it is compiled as part of the executable module
+// (which owns the `win32` import) while this module stays headless and testable.
 
 test {
-    std.testing.refAllDeclsRecursive(@This());
+    // Zig 0.17 dropped `refAllDeclsRecursive`, so the list is explicit.
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(tokens);
+    std.testing.refAllDecls(theme);
+    std.testing.refAllDecls(widgets);
+    std.testing.refAllDecls(text_field);
+    std.testing.refAllDecls(logfmt);
 }

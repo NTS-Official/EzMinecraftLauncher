@@ -11,6 +11,7 @@
 //! (`applyJnilibHack` is gated on Java >= 8) and is deliberately omitted.
 
 const std = @import("std");
+const io_fs = @import("io_fs.zig");
 
 pub const Error = error{
     MissingJar,
@@ -33,15 +34,15 @@ pub fn wipeAndExtract(
 ) !ExtractResult {
     // `deleteTree` tolerates a missing directory on Windows; anything else that
     // goes wrong shows up as a failure to `makePath` right after.
-    std.fs.cwd().deleteTree(natives_dir) catch {};
-    try std.fs.cwd().makePath(natives_dir);
+    io_fs.cwd().deleteTree(natives_dir) catch {};
+    try io_fs.cwd().makePath(natives_dir);
 
-    var dir = try std.fs.cwd().openDir(natives_dir, .{ .iterate = true });
+    var dir = try io_fs.cwd().openDir(natives_dir, .{ .iterate = true });
     defer dir.close();
 
     var result = ExtractResult{};
     for (jar_paths) |jar_path| {
-        const file = std.fs.cwd().openFile(jar_path, .{}) catch |err| switch (err) {
+        const file = io_fs.cwd().openFile(jar_path, .{}) catch |err| switch (err) {
             error.FileNotFound => return Error.MissingJar,
             else => return err,
         };
@@ -69,44 +70,27 @@ pub fn wipeAndExtract(
 /// `unzipNatives` simply overwrites, which is the behaviour Minecraft expects,
 /// so each entry's name is read from the central directory first, the stale file
 /// is removed, and then `Entry.extract` writes it.
-fn extractOverwriting(dest: std.fs.Dir, file: std.fs.File) !void {
-    const stream = file.seekableStream();
-
-    var iterator = try std.zip.Iterator(@TypeOf(stream)).init(stream);
-    var filename_buf: [std.fs.max_path_bytes]u8 = undefined;
+fn extractOverwriting(dest: io_fs.Dir, file: io_fs.File) !void {
+    var stream_buffer: [8192]u8 = undefined;
+    var stream = file.reader(&stream_buffer);
+    var iterator = try std.zip.Iterator.init(&stream);
+    var filename_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
 
     while (try iterator.next()) |entry| {
-        const name = try readEntryName(stream, entry, &filename_buf);
-        // `allow_backslashes = true` below normalizes the separator, so the
-        // delete has to look at the same normalized name.
-        std.mem.replaceScalar(u8, name, '\\', '/');
-
-        if (name.len == 0 or name[name.len - 1] != '/') {
+        const name = try entry.getFilename(&stream, &filename_buf, .{ .allow_backslashes = true });
+        if (name.len > 0 and name[name.len - 1] == '/') {
+            const directory_name = name[0 .. name.len - 1];
+            if (dest.statFile(directory_name)) |stat| {
+                if (stat.kind == .file) dest.deleteFile(directory_name) catch {};
+            } else |_| {}
+        } else {
             dest.deleteFile(name) catch {};
-            // `Entry.extract` creates the parent directories itself, but it
-            // cannot create a directory whose *name* collides with a stale
-            // file left by an earlier jar.
             if (std.fs.path.dirname(name)) |dirname| try dest.makePath(dirname);
         }
-
-        const crc = try entry.extract(stream, .{ .allow_backslashes = true }, &filename_buf, dest);
-        if (crc != entry.crc32) return error.ZipCrcMismatch;
+        // Zig 0.17's std.zip API writes exclusively; deleting an existing
+        // entry first retains Prism's overwrite semantics for shared metadata.
+        try entry.extract(&stream, .{ .allow_backslashes = true }, &filename_buf, dest.raw);
     }
-}
-
-/// Reads an entry's filename out of the central directory without extracting
-/// anything. Mirrors the first steps of `std.zip` `Entry.extract`.
-fn readEntryName(
-    stream: anytype,
-    entry: anytype,
-    buf: []u8,
-) ![]u8 {
-    if (buf.len < entry.filename_len) return error.ZipInsufficientBuffer;
-    const name = buf[0..entry.filename_len];
-    try stream.seekTo(entry.header_zip_offset + @sizeOf(std.zip.CentralDirectoryFileHeader));
-    const len = try stream.context.reader().readAll(name);
-    if (len != name.len) return error.ZipBadFileOffset;
-    return name;
 }
 
 /// Lists the `.jar` files directly inside `dir_path`, sorted, ignoring
@@ -115,10 +99,10 @@ pub fn listJars(
     allocator: std.mem.Allocator,
     dir_path: []const u8,
 ) !std.ArrayListUnmanaged([]const u8) {
-    var dir = try std.fs.cwd().openDir(dir_path, .{ .iterate = true });
+    var dir = try io_fs.cwd().openDir(dir_path, .{ .iterate = true });
     defer dir.close();
 
-    var names = std.ArrayListUnmanaged([]const u8){};
+    var names = std.ArrayListUnmanaged([]const u8).empty;
     errdefer {
         for (names.items) |name| allocator.free(name);
         names.deinit(allocator);
@@ -153,8 +137,8 @@ const FixtureEntry = struct {
 /// `std.zip` in Zig 0.14.1 ships no public zip writer, and shelling out to a
 /// real Minecraft jar would make the test depend on the machine.
 fn writeFixtureJar(path: []const u8, entries: []const FixtureEntry) !void {
-    var out = std.ArrayListUnmanaged(u8){};
-    defer out.deinit(std.testing.allocator);
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
 
     const Central = struct {
         name: []const u8,
@@ -162,26 +146,26 @@ fn writeFixtureJar(path: []const u8, entries: []const FixtureEntry) !void {
         size: u32,
         offset: u32,
     };
-    var central = std.ArrayListUnmanaged(Central){};
+    var central = std.ArrayListUnmanaged(Central).empty;
     defer central.deinit(std.testing.allocator);
 
     for (entries) |entry| {
         const crc = std.hash.Crc32.hash(entry.content);
-        const offset: u32 = @intCast(out.items.len);
+        const offset: u32 = @intCast(out.written().len);
 
-        try out.writer(std.testing.allocator).writeInt(u32, 0x04034b50, .little);
-        try out.writer(std.testing.allocator).writeInt(u16, 20, .little); // version needed
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // flags
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // method: store
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // mod time
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // mod date
-        try out.writer(std.testing.allocator).writeInt(u32, crc, .little);
-        try out.writer(std.testing.allocator).writeInt(u32, @intCast(entry.content.len), .little);
-        try out.writer(std.testing.allocator).writeInt(u32, @intCast(entry.content.len), .little);
-        try out.writer(std.testing.allocator).writeInt(u16, @intCast(entry.name.len), .little);
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // extra len
-        try out.appendSlice(std.testing.allocator, entry.name);
-        try out.appendSlice(std.testing.allocator, entry.content);
+        try out.writer.writeInt(u32, 0x04034b50, .little);
+        try out.writer.writeInt(u16, 20, .little); // version needed
+        try out.writer.writeInt(u16, 0, .little); // flags
+        try out.writer.writeInt(u16, 0, .little); // method: store
+        try out.writer.writeInt(u16, 0, .little); // mod time
+        try out.writer.writeInt(u16, 0, .little); // mod date
+        try out.writer.writeInt(u32, crc, .little);
+        try out.writer.writeInt(u32, @intCast(entry.content.len), .little);
+        try out.writer.writeInt(u32, @intCast(entry.content.len), .little);
+        try out.writer.writeInt(u16, @intCast(entry.name.len), .little);
+        try out.writer.writeInt(u16, 0, .little); // extra len
+        try out.writer.writeAll(entry.name);
+        try out.writer.writeAll(entry.content);
 
         try central.append(std.testing.allocator, .{
             .name = entry.name,
@@ -191,41 +175,41 @@ fn writeFixtureJar(path: []const u8, entries: []const FixtureEntry) !void {
         });
     }
 
-    const central_offset: u32 = @intCast(out.items.len);
+    const central_offset: u32 = @intCast(out.written().len);
     for (central.items) |entry| {
-        try out.writer(std.testing.allocator).writeInt(u32, 0x02014b50, .little);
-        try out.writer(std.testing.allocator).writeInt(u16, 20, .little); // made by
-        try out.writer(std.testing.allocator).writeInt(u16, 20, .little); // version needed
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // flags
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // method
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // time
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // date
-        try out.writer(std.testing.allocator).writeInt(u32, entry.crc, .little);
-        try out.writer(std.testing.allocator).writeInt(u32, entry.size, .little);
-        try out.writer(std.testing.allocator).writeInt(u32, entry.size, .little);
-        try out.writer(std.testing.allocator).writeInt(u16, @intCast(entry.name.len), .little);
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // extra
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // comment
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // disk
-        try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // internal attrs
-        try out.writer(std.testing.allocator).writeInt(u32, 0, .little); // external attrs
-        try out.writer(std.testing.allocator).writeInt(u32, entry.offset, .little);
-        try out.appendSlice(std.testing.allocator, entry.name);
+        try out.writer.writeInt(u32, 0x02014b50, .little);
+        try out.writer.writeInt(u16, 20, .little); // made by
+        try out.writer.writeInt(u16, 20, .little); // version needed
+        try out.writer.writeInt(u16, 0, .little); // flags
+        try out.writer.writeInt(u16, 0, .little); // method
+        try out.writer.writeInt(u16, 0, .little); // time
+        try out.writer.writeInt(u16, 0, .little); // date
+        try out.writer.writeInt(u32, entry.crc, .little);
+        try out.writer.writeInt(u32, entry.size, .little);
+        try out.writer.writeInt(u32, entry.size, .little);
+        try out.writer.writeInt(u16, @intCast(entry.name.len), .little);
+        try out.writer.writeInt(u16, 0, .little); // extra
+        try out.writer.writeInt(u16, 0, .little); // comment
+        try out.writer.writeInt(u16, 0, .little); // disk
+        try out.writer.writeInt(u16, 0, .little); // internal attrs
+        try out.writer.writeInt(u32, 0, .little); // external attrs
+        try out.writer.writeInt(u32, entry.offset, .little);
+        try out.writer.writeAll(entry.name);
     }
-    const central_size: u32 = @intCast(out.items.len - central_offset);
+    const central_size: u32 = @intCast(out.written().len - central_offset);
 
-    try out.writer(std.testing.allocator).writeInt(u32, 0x06054b50, .little);
-    try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // disk
-    try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // central dir disk
-    try out.writer(std.testing.allocator).writeInt(u16, @intCast(central.items.len), .little);
-    try out.writer(std.testing.allocator).writeInt(u16, @intCast(central.items.len), .little);
-    try out.writer(std.testing.allocator).writeInt(u32, central_size, .little);
-    try out.writer(std.testing.allocator).writeInt(u32, central_offset, .little);
-    try out.writer(std.testing.allocator).writeInt(u16, 0, .little); // comment len
+    try out.writer.writeInt(u32, 0x06054b50, .little);
+    try out.writer.writeInt(u16, 0, .little); // disk
+    try out.writer.writeInt(u16, 0, .little); // central dir disk
+    try out.writer.writeInt(u16, @intCast(central.items.len), .little);
+    try out.writer.writeInt(u16, @intCast(central.items.len), .little);
+    try out.writer.writeInt(u32, central_size, .little);
+    try out.writer.writeInt(u32, central_offset, .little);
+    try out.writer.writeInt(u16, 0, .little); // comment len
 
-    const file = try std.fs.createFileAbsolute(path, .{});
+    const file = try io_fs.createFileAbsolute(path, .{});
     defer file.close();
-    try file.writeAll(out.items);
+    try file.writeAll(out.written());
 }
 
 test "wipeAndExtract unpacks archive-relative paths and wipes stale files" {
@@ -233,17 +217,17 @@ test "wipeAndExtract unpacks archive-relative paths and wipes stale files" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root = try tmp.dir.realpathAlloc(a, ".");
+    const root = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(root);
 
     const natives = try std.fs.path.join(a, &.{ root, "natives" });
     defer a.free(natives);
 
     // A leftover from a previous version must not survive.
-    try std.fs.cwd().makePath(natives);
+    try io_fs.cwd().makePath(natives);
     const stale = try std.fs.path.join(a, &.{ natives, "stale.dll" });
     defer a.free(stale);
-    try std.fs.cwd().writeFile(.{ .sub_path = stale, .data = "old" });
+    try io_fs.cwd().writeFile(.{ .sub_path = stale, .data = "old" });
 
     const jar = try std.fs.path.join(a, &.{ root, "fixture.jar" });
     defer a.free(jar);
@@ -257,7 +241,7 @@ test "wipeAndExtract unpacks archive-relative paths and wipes stale files" {
     try std.testing.expectEqual(@as(usize, 1), result.jars);
     try std.testing.expectEqual(@as(usize, 2), result.files);
 
-    var dir = try std.fs.cwd().openDir(natives, .{});
+    var dir = try io_fs.cwd().openDir(natives, .{});
     defer dir.close();
 
     const dll = try dir.readFileAlloc(a, "lwjgl.dll", 1024);
@@ -268,7 +252,7 @@ test "wipeAndExtract unpacks archive-relative paths and wipes stale files" {
     defer a.free(manifest);
     try std.testing.expectEqualStrings("Manifest-Version: 1.0\n", manifest);
 
-    try std.testing.expectError(error.FileNotFound, dir.access("stale.dll", .{}));
+    try std.testing.expectError(error.FileNotFound, dir.statFile("stale.dll"));
 }
 
 test "wipeAndExtract reports a missing jar" {
@@ -276,7 +260,7 @@ test "wipeAndExtract reports a missing jar" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const root = try tmp.dir.realpathAlloc(a, ".");
+    const root = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(root);
     const natives = try std.fs.path.join(a, &.{ root, "natives" });
     defer a.free(natives);
@@ -290,11 +274,11 @@ test "listJars filters and sorts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.writeFile(.{ .sub_path = "b.jar", .data = "" });
-    try tmp.dir.writeFile(.{ .sub_path = "a.jar", .data = "" });
-    try tmp.dir.writeFile(.{ .sub_path = "notes.txt", .data = "" });
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "b.jar", .data = "" });
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "a.jar", .data = "" });
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "notes.txt", .data = "" });
 
-    const dir_path = try tmp.dir.realpathAlloc(a, ".");
+    const dir_path = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(dir_path);
 
     var names = try listJars(a, dir_path);    defer {

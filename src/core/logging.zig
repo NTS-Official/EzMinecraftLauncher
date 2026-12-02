@@ -11,6 +11,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const io_fs = @import("io_fs.zig");
+const core_io = @import("io.zig");
 
 pub const Level = enum(u8) {
     debug = 0,
@@ -28,8 +30,8 @@ pub const Level = enum(u8) {
     }
 
     pub fn parse(text: []const u8) ?Level {
-        inline for (std.meta.fields(Level)) |field| {
-            if (std.ascii.eqlIgnoreCase(text, field.name)) return @enumFromInt(field.value);
+        inline for (@typeInfo(Level).@"enum".field_names) |name| {
+            if (std.ascii.eqlIgnoreCase(text, name)) return @field(Level, name);
         }
         return null;
     }
@@ -54,14 +56,15 @@ const line_capacity = 2048;
 
 pub const Logger = struct {
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex = .{},
+    mutex: core_io.Mutex = .{},
     dir: []const u8,
     path: []const u8,
-    file: ?std.fs.File = null,
+    file: ?io_fs.File = null,
+    file_size: u64 = 0,
     min_level: Level = .info,
     max_bytes: usize = default_max_bytes,
     keep_files: usize = default_keep_files,
-    listeners: std.ArrayListUnmanaged(Listener) = .{},
+    listeners: std.ArrayListUnmanaged(Listener) = .empty,
 
     /// Create `dir` if needed, rotate oversized logs, then open the log file in
     /// append mode. A failure to open the file is not fatal: logging continues
@@ -70,7 +73,7 @@ pub const Logger = struct {
         const owned_dir = try allocator.dupe(u8, dir);
         errdefer allocator.free(owned_dir);
 
-        try std.fs.cwd().makePath(owned_dir);
+        try io_fs.cwd().makePath(owned_dir);
 
         const path = try std.fs.path.join(allocator, &.{ owned_dir, "launcher.log" });
         errdefer allocator.free(path);
@@ -83,10 +86,12 @@ pub const Logger = struct {
         };
 
         logger.rotateIfNeeded();
-        logger.file = std.fs.cwd().openFile(path, .{ .mode = .write_only }) catch blk: {
-            break :blk std.fs.cwd().createFile(path, .{ .truncate = false }) catch null;
+        logger.file = io_fs.cwd().openFile(path, .{ .mode = .read_write }) catch blk: {
+            break :blk io_fs.cwd().createFile(path, .{ .truncate = false }) catch null;
         };
-        if (logger.file) |file| try file.seekFromEnd(0);
+        const existing_stat = io_fs.cwd().statFile(path) catch null;
+        logger.file_size = if (existing_stat) |stat| stat.size else 0;
+        if (logger.file) |file| try file.seekTo(logger.file_size);
 
         return logger;
     }
@@ -144,7 +149,7 @@ pub const Logger = struct {
             break :blk message_buf[0 .. line_capacity - 4];
         };
 
-        const now = std.time.milliTimestamp();
+        const now = std.Io.Clock.real.now(core_io.get()).toMilliseconds();
         var line_buf: [line_capacity + 128]u8 = undefined;
         const line = formatLine(&line_buf, now, level, scope, message);
 
@@ -160,10 +165,10 @@ pub const Logger = struct {
                     file.close();
                     std.debug.print("logging: file write failed: {s}\n", .{@errorName(err)});
                 };
+                if (self.file != null) self.file_size += @intCast(line.len);
             }
 
-            const size = if (self.file) |file| (file.getEndPos() catch 0) else 0;
-            if (self.max_bytes > 0 and size > self.max_bytes) self.rotateLocked();
+            if (self.max_bytes > 0 and self.file_size > self.max_bytes) self.rotateLocked();
 
             local_len = @min(self.listeners.items.len, max_listeners);
             @memcpy(local[0..local_len], self.listeners.items[0..local_len]);
@@ -200,29 +205,35 @@ pub const Logger = struct {
             defer self.allocator.free(from);
             const to = self.pathFor(index);
             defer self.allocator.free(to);
-            std.fs.cwd().rename(from, to) catch {};
+            io_fs.cwd().rename(from, to) catch |err| {
+                if (err != error.FileNotFound) std.debug.print("logging: rotate {s} -> {s} failed: {s}\n", .{ from, to, @errorName(err) });
+            };
         }
 
         const first = self.pathFor(1);
         defer self.allocator.free(first);
-        std.fs.cwd().rename(self.path, first) catch {};
+        io_fs.cwd().rename(self.path, first) catch |err| {
+            std.debug.print("logging: rotate {s} -> {s} failed: {s}\n", .{ self.path, first, @errorName(err) });
+        };
 
-        self.file = std.fs.cwd().createFile(self.path, .{ .truncate = true }) catch null;
+        self.file = io_fs.cwd().createFile(self.path, .{ .truncate = true }) catch null;
+        self.file_size = 0;
     }
 
     fn rotateIfNeeded(self: *Logger) void {
-        const size = blk: {
-            const file = std.fs.cwd().openFile(self.path, .{}) catch return;
-            defer file.close();
-            break :blk file.getEndPos() catch return;
-        };
-        if (self.max_bytes == 0 or size <= self.max_bytes) return;
+        const stat = io_fs.cwd().statFile(self.path) catch return;
+        self.file_size = stat.size;
+        if (self.max_bytes == 0 or self.file_size <= self.max_bytes) return;
         self.rotateLocked();
     }
 
-    fn pathFor(self: *Logger, index: usize) [:0]const u8 {
-        return std.fmt.allocPrintZ(self.allocator, "{s}.{d}.log", .{ self.path, index }) catch
-            self.allocator.dupeZ(u8, self.path) catch unreachable;
+    fn pathFor(self: *Logger, index: usize) []u8 {
+        const stem = if (std.mem.endsWith(u8, self.path, ".log"))
+            self.path[0 .. self.path.len - ".log".len]
+        else
+            self.path;
+        return std.fmt.allocPrint(self.allocator, "{s}.{d}.log", .{ stem, index }) catch
+            self.allocator.dupe(u8, self.path) catch unreachable;
     }
 };
 
@@ -273,7 +284,7 @@ pub fn formatTimestamp(buf: []u8, timestamp_ms: i64) []const u8 {
 
 // ------------------------------------------------------------ std.log bridge
 
-/// Set by `main` so `std.log.*` calls (capy, our modules) land in the file.
+/// Set by `main` so `std.log.*` calls (ours and the stdlib's) land in the file.
 pub var global: ?*Logger = null;
 
 pub fn stdLogFn(
@@ -308,14 +319,15 @@ pub fn exportDiagnostics(
     config_path: []const u8,
     log_path: []const u8,
 ) !void {
-    const file = try std.fs.cwd().createFile(out_path, .{ .truncate = true });
+    const file = try io_fs.cwd().createFile(out_path, .{ .truncate = true });
     defer file.close();
 
-    var buffered = std.io.bufferedWriter(file.writer());
-    const writer = buffered.writer();
+    var writer_buffer: [1024]u8 = undefined;
+    var file_writer = file.writer(&writer_buffer);
+    const writer = &file_writer.interface;
 
     try writer.print("EzMinecraftLauncher diagnostics\n", .{});
-    try writer.print("generated: {d}\n", .{std.time.milliTimestamp()});
+    try writer.print("generated: {d}\n", .{std.Io.Clock.real.now(core_io.get()).toMilliseconds()});
     try writer.print("os: {s}\n", .{@tagName(builtin.os.tag)});
     if (builtin.os.tag == .windows) {
         try writer.print("windows version range: 0x{x}..0x{x}\n", .{
@@ -328,7 +340,7 @@ pub fn exportDiagnostics(
     try writer.print("builtin mode: {s}\n\n", .{@tagName(builtin.mode)});
 
     try writer.print("== config ({s}) ==\n", .{config_path});
-    if (std.fs.cwd().openFile(config_path, .{})) |config_file| {
+    if (io_fs.cwd().openFile(config_path, .{})) |config_file| {
         defer config_file.close();
         const data = try config_file.readToEndAlloc(allocator, 1024 * 1024);
         defer allocator.free(data);
@@ -338,19 +350,18 @@ pub fn exportDiagnostics(
     }
 
     try writer.print("\n== log tail ({s}) ==\n", .{log_path});
-    if (std.fs.cwd().openFile(log_path, .{})) |log_file| {
+    if (io_fs.cwd().openFile(log_path, .{})) |log_file| {
         defer log_file.close();
         const size = try log_file.getEndPos();
         const tail_len: u64 = @min(size, 128 * 1024);
-        try log_file.seekTo(size - tail_len);
-        const data = try log_file.readToEndAlloc(allocator, 128 * 1024);
+        const data = try log_file.readRangeAlloc(allocator, size - tail_len, 128 * 1024);
         defer allocator.free(data);
         try writer.writeAll(data);
     } else |err| {
         try writer.print("(unreadable: {s})\n", .{@errorName(err)});
     }
 
-    try buffered.flush();
+    try file_writer.end();
 }
 
 // --------------------------------------------------------------------- tests
@@ -393,7 +404,7 @@ test "logger writes lines, filters by level and notifies listeners" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(a, ".");
+    const dir = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(dir);
 
     var logger = try Logger.init(a, dir, .info);
@@ -410,7 +421,7 @@ test "logger writes lines, filters by level and notifies listeners" {
     try testing.expect(!collector.saw_debug);
     try testing.expectEqualStrings("visible 2", collector.last_message[0..collector.last_len]);
 
-    const data = try std.fs.cwd().readFileAlloc(a, logger.path, 8192);
+    const data = try io_fs.cwd().readFileAlloc(a, logger.path, 8192);
     defer a.free(data);
     try testing.expect(std.mem.indexOf(u8, data, "INFO  [test] visible 2") != null);
     try testing.expect(std.mem.indexOf(u8, data, "invisible 1") == null);
@@ -420,7 +431,7 @@ test "rotation keeps the previous file as launcher.1.log" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(a, ".");
+    const dir = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(dir);
 
     var logger = try Logger.init(a, dir, .info);
@@ -431,10 +442,9 @@ test "rotation keeps the previous file as launcher.1.log" {
     var i: usize = 0;
     while (i < 40) : (i += 1) logger.log(.info, "rot", "line {d} padding padding", .{i});
     logger.flush();
-
-    const first = try std.fmt.allocPrint(a, "{s}.1.log", .{logger.path});
+    const first = logger.pathFor(1);
     defer a.free(first);
-    const stat = try std.fs.cwd().statFile(first);
+    const stat = try io_fs.cwd().statFile(first);
     try testing.expect(stat.size > 0);
 }
 
@@ -442,12 +452,12 @@ test "diagnostics bundle contains config and log tail" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(a, ".");
+    const dir = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(dir);
 
     const config_path = try std.fs.path.join(a, &.{ dir, "config.json" });
     defer a.free(config_path);
-    try std.fs.cwd().writeFile(.{ .sub_path = config_path, .data = "{\"username\":\"Diag\"}" });
+    try io_fs.cwd().writeFile(.{ .sub_path = config_path, .data = "{\"username\":\"Diag\"}" });
 
     var logger = try Logger.init(a, dir, .info);
     defer logger.deinit();
@@ -458,7 +468,7 @@ test "diagnostics bundle contains config and log tail" {
     defer a.free(out_path);
     try exportDiagnostics(a, out_path, config_path, logger.path);
 
-    const data = try std.fs.cwd().readFileAlloc(a, out_path, 256 * 1024);
+    const data = try io_fs.cwd().readFileAlloc(a, out_path, 256 * 1024);
     defer a.free(data);
     try testing.expect(std.mem.indexOf(u8, data, "\"Diag\"") != null);
     try testing.expect(std.mem.indexOf(u8, data, "diagnostic marker") != null);

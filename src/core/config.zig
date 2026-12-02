@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const paths = @import("paths.zig");
+const io_fs = @import("io_fs.zig");
 
 /// Bumped whenever the on-disk meaning of a field changes; `migrate` is the
 /// single place that knows how to move older files forward.
@@ -88,7 +89,7 @@ pub fn configPath(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
 
 /// Load the config at `path`, falling back to defaults when it does not exist.
 pub fn load(allocator: std.mem.Allocator, path: []const u8) !Config {
-    const file = std.fs.cwd().openFile(path, .{}) catch |err| switch (err) {
+    const file = io_fs.cwd().openFile(path, .{}) catch |err| switch (err) {
         error.FileNotFound => {
             const defaults = try Config.defaults(allocator);
             return defaults;
@@ -143,32 +144,30 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !Config {
 /// disk before it replaces the real one, so readers never observe a partial
 /// document.
 pub fn save(allocator: std.mem.Allocator, config: Config, path: []const u8) !void {
-    var buffer = std.ArrayListUnmanaged(u8){};
-    defer buffer.deinit(allocator);
-
-    try std.json.stringify(config, .{ .whitespace = .indent_2 }, buffer.writer(allocator));
-    try buffer.append(allocator, '\n');
+    const json = try std.json.Stringify.valueAlloc(allocator, config, .{ .whitespace = .indent_2 });
+    defer allocator.free(json);
 
     if (std.fs.path.dirname(path)) |dir| {
-        try std.fs.cwd().makePath(dir);
+        try io_fs.cwd().makePath(dir);
     }
 
     const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
     defer allocator.free(tmp_path);
 
     {
-        const file = try std.fs.cwd().createFile(tmp_path, .{ .truncate = true });
+        const file = try io_fs.cwd().createFile(tmp_path, .{ .truncate = true });
         defer file.close();
-        try file.writeAll(buffer.items);
+        try file.writeAll(json);
+        try file.writeAll("\n");
         try file.sync();
     }
 
-    std.fs.cwd().rename(tmp_path, path) catch |err| switch (err) {
-        error.PathAlreadyExists, error.AccessDenied => {
+    io_fs.cwd().rename(tmp_path, path) catch |err| switch (err) {
+        error.AccessDenied => {
             // Windows refuses to replace an existing file with rename in some
             // configurations; delete it first and retry once.
-            std.fs.cwd().deleteFile(path) catch {};
-            try std.fs.cwd().rename(tmp_path, path);
+            io_fs.cwd().deleteFile(path) catch {};
+            try io_fs.cwd().rename(tmp_path, path);
         },
         else => return err,
     };
@@ -178,7 +177,7 @@ pub fn save(allocator: std.mem.Allocator, config: Config, path: []const u8) !voi
 
 const testing = std.testing;
 
-fn tempConfigPath(allocator: std.mem.Allocator, dir: std.fs.Dir) ![]u8 {
+fn tempConfigPath(allocator: std.mem.Allocator, dir: io_fs.Dir) ![]u8 {
     const real = try dir.realpathAlloc(allocator, ".");
     defer allocator.free(real);
     return std.fs.path.join(allocator, &.{ real, "config.json" });
@@ -199,7 +198,7 @@ test "save then load round-trips values" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const dir_path = try tmp.dir.realpathAlloc(a, ".");
+    const dir_path = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(dir_path);
     const path = try std.fs.path.join(a, &.{ dir_path, "config.json" });
     defer a.free(path);
@@ -233,7 +232,7 @@ test "missing file yields defaults" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const path = try tempConfigPath(a, tmp.dir);
+    const path = try tempConfigPath(a, io_fs.Dir.fromRaw(tmp.dir));
     defer a.free(path);
 
     var config = try load(a, path);
@@ -246,10 +245,10 @@ test "unknown fields are ignored" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const path = try tempConfigPath(a, tmp.dir);
+    const path = try tempConfigPath(a, io_fs.Dir.fromRaw(tmp.dir));
     defer a.free(path);
 
-    try tmp.dir.writeFile(.{
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{
         .sub_path = "config.json",
         .data = \\{"username":"Steve","future_field":123,"nested":{"a":[1,2,3]}}
         ,
@@ -265,10 +264,10 @@ test "corrupt file is reported, not silently accepted" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const path = try tempConfigPath(a, tmp.dir);
+    const path = try tempConfigPath(a, io_fs.Dir.fromRaw(tmp.dir));
     defer a.free(path);
 
-    try tmp.dir.writeFile(.{ .sub_path = "config.json", .data = "{ not json" });
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "config.json", .data = "{ not json" });
     try testing.expectError(LoadError.InvalidConfig, load(a, path));
 }
 
@@ -277,10 +276,10 @@ test "empty file yields defaults" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const path = try tempConfigPath(a, tmp.dir);
+    const path = try tempConfigPath(a, io_fs.Dir.fromRaw(tmp.dir));
     defer a.free(path);
 
-    try tmp.dir.writeFile(.{ .sub_path = "config.json", .data = "  \r\n\t " });
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "config.json", .data = "  \r\n\t " });
     var config = try load(a, path);
     defer config.deinit(a);
     try testing.expectEqualStrings(Config.default_username, config.username);

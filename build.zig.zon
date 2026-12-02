@@ -28,19 +28,16 @@
 
     // Tracks the earliest Zig version that the package considers to be a
     // supported use case.
-    .minimum_zig_version = "0.14.1",
+    .minimum_zig_version = "0.17.1",
 
     // This field is optional.
     // Each dependency must either provide a `url` and `hash`, or a `path`.
     // `zig build --fetch` can be used to fetch all dependencies of a package, recursively.
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
-    .dependencies = .{
-        .capy = .{
-            .url = "git+https://github.com/capy-ui/capy.git#fd77077e296a969ae258c595e75a0723183b3138",
-            .hash = "capy-0.4.1-kru7R1I2ZQRJqf62-3yxDDR7_Nx3swNCHcTGNGi-FH-W",
-        },
-    },
+    // No dependencies: the Win32/DirectX headers are translated by the build
+    // system's own `addTranslateC` step (see build.zig).
+    .dependencies = .{},
     .paths = .{
         "build.zig",
         "build.zig.zon",

@@ -4,15 +4,20 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // capy is the GUI library: it owns the window and the message pump. The
-    // launcher paints everything itself with Direct2D.
-    const capy_dep = b.dependency("capy", .{
+    // The single Win32/DirectX translation unit. Zig 0.17 removed `@cImport`,
+    // so the headers are translated ahead of time by the build system itself
+    // and the result is exposed as the `win32_c` module. Every other module
+    // imports that one module, which also keeps a single nominal set of
+    // HWND/ID2D1* types across the tree.
+    const win32_translate = b.addTranslateC(.{
+        .root_source_file = b.path("src/platform/win/win32.h"),
         .target = target,
         .optimize = optimize,
     });
+    const win32_c_mod = win32_translate.createModule();
 
     // Pure-std logic: version parsing, rules, downloads, natives, launching,
-    // configuration and logging. Kept free of capy *and* of win32 so
+    // configuration and logging. Kept free of win32 *and* of the UI so
     // `zig build test` needs no window, no GPU and no D2D import libraries.
     const emcl_mod = b.createModule(.{
         .root_source_file = b.path("src/core/root.zig"),
@@ -20,13 +25,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // win32 platform layer: the single cimport, Direct2D renderer, system
-    // integration (theme, accent, backdrop, dark title bar).
+    // Win32 platform layer: the translated headers, the Direct2D renderer, the
+    // composition host that owns the toplevel window, and system integration
+    // (theme, accent, backdrop, dark title bar).
     const platform_win32_mod = b.createModule(.{
         .root_source_file = b.path("src/platform/win/root.zig"),
         .target = target,
         .optimize = optimize,
     });
+    platform_win32_mod.addImport("win32_c", win32_c_mod);
 
     // UI layer: tokens, theme, control visuals, shell. It may import the
     // platform layer and the core, never the other way around.
@@ -37,6 +44,7 @@ pub fn build(b: *std.Build) void {
     });
     ui_mod.addImport("emcl", emcl_mod);
     ui_mod.addImport("win32", platform_win32_mod);
+    linkWin32Ui(ui_mod);
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -46,13 +54,10 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("emcl", emcl_mod);
     exe_mod.addImport("ui", ui_mod);
     exe_mod.addImport("win32", platform_win32_mod);
-    exe_mod.addImport("capy", capy_dep.module("capy"));
 
-    // Our own manifest, emitted as *numeric* RT_MANIFEST(24)/1. See
-    // src/platform/win/resource.rc: capy's resource.rc uses the symbolic "MANIFEST"
-    // type, which Zig's resource compiler turns into a string-typed resource
-    // that Windows ignores — which in turn leaves the process on comctl32
-    // 5.82 and makes ICC_STANDARD_CLASSES fail.
+    // Our own manifest, emitted as *numeric* RT_MANIFEST(24)/1, so the process
+    // starts on comctl32 6 and ICC_STANDARD_CLASSES is available. See
+    // src/platform/win/resource.rc.
     exe_mod.addWin32ResourceFile(.{ .file = b.path("src/platform/win/resource.rc") });
 
     const exe = b.addExecutable(.{
@@ -61,22 +66,22 @@ pub fn build(b: *std.Build) void {
     });
     // Debug keeps a console so --print-command output is visible.
     exe.subsystem = switch (optimize) {
-        .Debug => .Console,
-        else => .Windows,
+        .Debug => .console,
+        else => .windows,
     };
 
-    linkWin32Ui(exe);
+    linkWin32Ui(exe_mod);
 
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
 
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
 
-    // Core tests: no win32, no capy, no window.
+    // Core tests: no win32, no window, no GPU.
     const lib_unit_tests = b.addTest(.{ .root_module = emcl_mod });
     const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
 
@@ -84,21 +89,31 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_lib_unit_tests.step);
 
     // UI tests: theme tokens, control geometry and eliding. These touch
-    // Direct2D types (through @cImport) but never create a window, so they run
-    // headlessly in CI as well.
+    // Direct2D types through the translated headers but never create a window,
+    // so they run headlessly as well.
     const ui_unit_tests = b.addTest(.{ .root_module = ui_mod });
-    linkWin32Ui(ui_unit_tests);
+    linkWin32Ui(ui_unit_tests.root_module);
     test_step.dependOn(&b.addRunArtifact(ui_unit_tests).step);
 }
 
-/// Everything that reaches win32/Direct2D through `@cImport` needs libc plus
-/// the D2D/DirectWrite/DWM import libraries.
-fn linkWin32Ui(artifact: *std.Build.Step.Compile) void {
-    artifact.linkLibC();
-    artifact.linkSystemLibrary("d2d1");
-    artifact.linkSystemLibrary("dwrite");
-    artifact.linkSystemLibrary("user32");
-    artifact.linkSystemLibrary("gdi32");
-    artifact.linkSystemLibrary("dwmapi");
-    artifact.linkSystemLibrary("advapi32");
+/// Everything that reaches win32/Direct2D needs libc plus the D2D/DirectWrite/
+/// DWM import libraries. The composition host additionally links d3d11, dxgi
+/// and dcomp.
+fn linkWin32Ui(mod: *std.Build.Module) void {
+    mod.link_libc = true;
+    inline for (.{
+        "d2d1",
+        "dwrite",
+        "d3d11",
+        "dxgi",
+        "user32",
+        "gdi32",
+        "dwmapi",
+        "shcore",
+        "advapi32",
+        "shell32",
+        "ole32",
+    }) |lib| {
+        mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
+    }
 }
