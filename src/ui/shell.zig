@@ -1210,17 +1210,26 @@ fn paint(self: *App) void {
 
     const r = &self.renderer;
 
-    // With a composition swapchain the back buffer can start transparent, which
-    // is what lets DWM's Mica show through. The tint is deliberately heavy
-    // (~86%): WinUI's Mica is a heavily desaturated wallpaper sample, so letting
-    // the blur read through at full strength washes out text contrast.
-    const mica_tint: f32 = if (self.mica) 0.86 else 1.0;
+    // With a composition swapchain the back buffer starts transparent, which is
+    // what lets DWM's Mica show through. On top of it sits only a very
+    // low-opacity scrim — white in light mode, black in dark mode — to nudge
+    // contrast while the wallpaper keeps reading through. Without Mica we fall
+    // back to the old opaque gradient.
+    const overlay = self.theme.micaOverlay();
     r.begin(if (self.mica) Color{ .r = 0, .g = 0, .b = 0, .a = 0 } else self.theme.backdropTop());
-    r.fillVerticalGradient(
-        .{ .x = 0, .y = 0, .w = size.w, .h = size.h },
-        self.theme.backdropTop().withAlpha(mica_tint),
-        self.theme.backdropBottom().withAlpha(mica_tint),
-    );
+    if (self.mica) {
+        r.fillVerticalGradient(
+            .{ .x = 0, .y = 0, .w = size.w, .h = size.h },
+            overlay.top,
+            overlay.bottom,
+        );
+    } else {
+        r.fillVerticalGradient(
+            .{ .x = 0, .y = 0, .w = size.w, .h = size.h },
+            self.theme.backdropTop(),
+            self.theme.backdropBottom(),
+        );
+    }
 
     self.paintNav(u, size.h);
     self.paintContent(u, size);
@@ -3124,6 +3133,13 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
             // "ImmersiveColorSet" fires when the user flips light/dark.
             self.theme.refresh();
             system.setDarkTitleBar(hwnd, self.theme.isDark());
+            self.invalidate();
+            return 0;
+        },
+        c.WM_DWMCOLORIZATIONCOLORCHANGED => {
+            // The user changed (or toggled auto) the accent colour: re-read the
+            // registry palette and repaint so buttons/rings follow along.
+            self.theme.refresh();
             self.invalidate();
             return 0;
         },

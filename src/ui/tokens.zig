@@ -148,13 +148,26 @@ pub const Palette = struct {
     // Surfaces
     /// Fallback opaque window colour (used when Mica is unavailable).
     window_background: Rgba,
-    /// Layer painted on top of Mica so text stays readable.
-    mica_tint: Rgba,
     /// `CardBackgroundFillColorDefault`
     card_background: Rgba,
     card_background_hover: Rgba,
-    /// `CardStrokeColorDefault`
+    /// `CardStrokeColorDefault` (flat fallback for the glass-edge stroke)
     card_stroke: Rgba,
+    /// Glass-edge stroke for *raised* surfaces (cards, buttons): the top rim
+    /// catches the top light and is bright, the other rims fall to `*_bottom`.
+    card_stroke_top: Rgba,
+    card_stroke_bottom: Rgba,
+    /// Glass-edge stroke for *recessed* surfaces (text boxes, wells): inverted
+    /// against the raised stroke because the light lands on the inner bottom
+    /// edge of a recess instead of its top.
+    recess_stroke_top: Rgba,
+    recess_stroke_bottom: Rgba,
+
+    /// Very-low-opacity scrim painted over DWM Mica. White in light mode,
+    /// black in dark mode — it nudges contrast without turning the backdrop
+    /// into a solid colour.
+    mica_overlay_top: Rgba,
+    mica_overlay_bottom: Rgba,
 
     // Controls
     control_fill: Rgba,
@@ -163,6 +176,11 @@ pub const Palette = struct {
     control_fill_disabled: Rgba,
     control_stroke: Rgba,
     control_stroke_focus: Rgba,
+    /// Gradient rim for the accent (primary) button: a bright accent-light rim
+    /// at the top easing into a darker accent-dark rim, painted over the pure
+    /// accent fill so the button reads as glass, not a flat chip.
+    accent_stroke_top: Rgba,
+    accent_stroke_bottom: Rgba,
 
     /// Subtle fills for list rows, nav items and hover states.
     subtle_hover: Rgba,
@@ -196,10 +214,18 @@ pub fn palette(mode: ThemeMode, accent_color: Rgba) Palette {
             .text_on_accent = accent.text_on_accent,
 
             .window_background = Rgba.fromHex(0x202020),
-            .mica_tint = Rgba.fromHex(0x1C1C1C).withAlpha(0xCC),
             .card_background = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0D },
             .card_background_hover = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x14 },
             .card_stroke = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x1F },
+            // Top rim lit by the window's top light, bottom rim receding.
+            .card_stroke_top = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x5C },
+            .card_stroke_bottom = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x4A },
+            // Recesses invert it: the inner bottom edge catches light.
+            .recess_stroke_top = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x66 },
+            .recess_stroke_bottom = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x2A },
+            // Black scrim over Mica: barely-there, just enough for contrast.
+            .mica_overlay_top = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x26 },
+            .mica_overlay_bottom = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x19 },
 
             .control_fill = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0F },
             .control_fill_hover = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x17 },
@@ -207,6 +233,8 @@ pub fn palette(mode: ThemeMode, accent_color: Rgba) Palette {
             .control_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0B },
             .control_stroke = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x18 },
             .control_stroke_focus = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xFF },
+            .accent_stroke_top = accent.light3,
+            .accent_stroke_bottom = accent.dark2,
 
             .subtle_hover = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0F },
             .subtle_pressed = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x08 },
@@ -232,10 +260,17 @@ pub fn palette(mode: ThemeMode, accent_color: Rgba) Palette {
             .text_on_accent = accent.text_on_accent,
 
             .window_background = Rgba.fromHex(0xF3F3F3),
-            .mica_tint = Rgba.fromHex(0xF3F3F3).withAlpha(0xD9),
             .card_background = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xB3 },
             .card_background_hover = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xCC },
             .card_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x0F },
+            .card_stroke_top = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xE6 },
+            .card_stroke_bottom = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x1E },
+            .recess_stroke_top = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x2A },
+            .recess_stroke_bottom = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xB3 },
+            // White scrim over Mica: nudges the backdrop brighter so black
+            // text keeps its contrast against a dark wallpaper sample.
+            .mica_overlay_top = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x59 },
+            .mica_overlay_bottom = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x40 },
 
             .control_fill = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xB3 },
             .control_fill_hover = Rgba{ .r = 249, .g = 249, .b = 249, .a = 0xB3 },
@@ -243,6 +278,8 @@ pub fn palette(mode: ThemeMode, accent_color: Rgba) Palette {
             .control_fill_disabled = Rgba{ .r = 249, .g = 249, .b = 249, .a = 0x4D },
             .control_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x10 },
             .control_stroke_focus = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0xFF },
+            .accent_stroke_top = accent.light3,
+            .accent_stroke_bottom = accent.dark2,
 
             .subtle_hover = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x09 },
             .subtle_pressed = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x06 },
@@ -390,7 +427,20 @@ test "cards are translucent layers, not opaque fills" {
         const p = palette(mode, default_accent);
         try testing.expect(p.card_background.a < 255);
         try testing.expect(p.card_stroke.a < 255);
-        try testing.expect(p.mica_tint.a < 255);
+        try testing.expect(p.mica_overlay_top.a < 255);
+        try testing.expect(p.mica_overlay_bottom.a < 255);
+    }
+}
+
+test "glass-edge strokes are translucent and directional" {
+    inline for (.{ ThemeMode.light, ThemeMode.dark }) |mode| {
+        const p = palette(mode, default_accent);
+        // Raised surfaces: the lit top rim is brighter than the bottom rim.
+        try testing.expect(p.card_stroke_top.luminance() > p.card_stroke_bottom.luminance());
+        // Recesses invert the highlight direction.
+        try testing.expect(p.recess_stroke_bottom.luminance() > p.recess_stroke_top.luminance());
+        try testing.expect(p.card_stroke_top.a < 255);
+        try testing.expect(p.recess_stroke_bottom.a < 255);
     }
 }
 

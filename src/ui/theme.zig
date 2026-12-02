@@ -64,6 +64,15 @@ pub const Theme = struct {
         else
             self.palette.window_background.scaled(0.95));
     }
+
+    /// Very-low-opacity scrim laid over DWM Mica: white in light mode, black
+    /// in dark mode. Returns the top and bottom stops of the vertical wash.
+    pub fn micaOverlay(self: *const Theme) struct { top: d2d.Color, bottom: d2d.Color } {
+        return .{
+            .top = color(self.palette.mica_overlay_top),
+            .bottom = color(self.palette.mica_overlay_bottom),
+        };
+    }
 };
 
 /// Token colour -> renderer colour. Tokens are 8-bit sRGB with alpha; D2D

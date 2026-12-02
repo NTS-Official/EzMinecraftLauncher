@@ -35,8 +35,11 @@ fn px(value: f32, u: f32) f32 {
 pub fn card(r: *d2d.Renderer, th: *const Theme, rect: Rect, u: f32, hovered: bool) void {
     const p = &th.palette;
     const fill = if (hovered) p.card_background_hover else p.card_background;
-    r.fillRound(rect, px(tokens.radii.card, u), theme_mod.color(fill));
-    r.strokeRound(rect, px(tokens.radii.card, u), theme_mod.color(p.card_stroke), px(1, u));
+    const radius = px(tokens.radii.card, u);
+    r.fillRound(rect, radius, theme_mod.color(fill));
+    // Glass edge: a lit top rim falling to a dark bottom rim, one gradient
+    // over the whole stroke so the corners blend like moulded glass.
+    r.strokeVerticalGradient(rect, radius, theme_mod.color(p.card_stroke_top), theme_mod.color(p.card_stroke_bottom), px(1, u));
 }
 
 pub fn divider(r: *d2d.Renderer, th: *const Theme, rect: Rect, u: f32) void {
@@ -91,6 +94,8 @@ pub fn button(
 
     var fill: Color = undefined;
     var stroke: ?Color = null;
+    // Raised controls get the gradient rim instead of a flat stroke.
+    var gradient_stroke: ?struct { top: Color, bottom: Color } = null;
     var text_color: Color = theme_mod.color(p.text_primary);
 
     switch (style) {
@@ -110,8 +115,9 @@ pub fn button(
                 p.text_disabled
             else
                 p.accent.text_on_accent);
-            // WinUI buttons carry a subtle 1px outline of the accent's light3.
-            stroke = theme_mod.color(p.accent.light2.withAlpha(0x40));
+            // Pure accent fill + a gradient rim: bright accent-light at the
+            // top, darker accent-dark at the bottom, like backlit glass.
+            gradient_stroke = .{ .top = theme_mod.color(p.accent_stroke_top), .bottom = theme_mod.color(p.accent_stroke_bottom) };
         },
         .standard => {
             fill = theme_mod.color(if (state.disabled)
@@ -123,6 +129,12 @@ pub fn button(
             else
                 p.control_fill);
             stroke = theme_mod.color(p.control_stroke);
+            // Standard buttons are raised: same top-light rim as cards, just
+            // a touch quieter than the accent rim.
+            gradient_stroke = .{
+                .top = theme_mod.color(p.card_stroke_top),
+                .bottom = theme_mod.color(p.card_stroke_bottom),
+            };
             if (state.disabled) text_color = theme_mod.color(p.text_disabled);
         },
         .subtle => {
@@ -137,7 +149,11 @@ pub fn button(
     }
 
     r.fillRound(rect, radius, fill);
-    if (stroke) |s| r.strokeRound(rect, radius, s, px(1, u));
+    if (gradient_stroke) |g| {
+        r.strokeVerticalGradient(rect, radius, g.top, g.bottom, px(1, u));
+    } else if (stroke) |s| {
+        r.strokeRound(rect, radius, s, px(1, u));
+    }
 
     if (state.focused) focusRing(r, th, rect, radius, u);
 
@@ -192,10 +208,17 @@ pub fn textBox(
 
     r.fillRound(rect, radius, theme_mod.color(fill));
 
-    // Rest and hover use the quiet stroke; focus switches to a 2px underline in
-    // the accent colour, exactly like WinUI's TextBox.
+    // A text box is a recess: the highlight direction inverts against raised
+    // controls because the light lands on the inner bottom edge of the well.
+    // Focus keeps the rim and adds the 2px accent underline, as in WinUI.
+    r.strokeVerticalGradient(
+        rect,
+        radius,
+        theme_mod.color(p.recess_stroke_top),
+        theme_mod.color(p.recess_stroke_bottom),
+        px(1, u),
+    );
     if (state.focused) {
-        r.strokeRound(rect, radius, theme_mod.color(p.control_stroke), px(1, u));
         const underline = Rect{
             .x = rect.x + px(1, u),
             .y = rect.bottom() - px(1.5, u),
@@ -203,8 +226,6 @@ pub fn textBox(
             .h = px(1.5, u),
         };
         r.fillRound(underline, px(1, u), theme_mod.color(p.accent.base));
-    } else {
-        r.strokeRound(rect, radius, theme_mod.color(p.control_stroke), px(1, u));
     }
 
     const text_rect = Rect{

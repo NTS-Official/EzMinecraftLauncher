@@ -372,6 +372,59 @@ pub const Renderer = struct {
         self.context.lpVtbl[0].Base.FillRectangle.?(rt, &r, @ptrCast(brush.?));
     }
 
+    /// Rounded-rect stroke whose colour runs from `top` to `bottom` across the
+    /// rect. This is the Fluent "glass edge": a lit top rim that falls off
+    /// toward a darker bottom rim, with the sides interpolated between. One
+    /// gradient brush covers the whole stroke, so the corners blend instead of
+    /// showing four hard lines.
+    pub fn strokeVerticalGradient(self: *Renderer, rect: Rect, radius: f32, top: Color, bottom: Color, width: f32) void {
+        if (self.target_bitmap == null) return;
+        const rt = self.target();
+        const stops = [2]c.D2D1_GRADIENT_STOP{
+            .{ .position = 0, .color = top.toD2d() },
+            .{ .position = 1, .color = bottom.toD2d() },
+        };
+
+        var collection: ?*c.ID2D1GradientStopCollection = null;
+        const hr = self.context.lpVtbl[0].Base.CreateGradientStopCollection.?(
+            rt,
+            &stops,
+            2,
+            c.D2D1_GAMMA_2_2,
+            c.D2D1_EXTEND_MODE_CLAMP,
+            &collection,
+        );
+        if (hr < 0 or collection == null) return;
+        defer _ = collection.?.lpVtbl[0].Base.Base.Release.?(@ptrCast(collection.?));
+
+        var brush: ?*c.ID2D1LinearGradientBrush = null;
+        const props = c.D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES{
+            .startPoint = .{ .x = rect.x, .y = rect.y },
+            .endPoint = .{ .x = rect.x, .y = rect.bottom() },
+        };
+        const hr2 = self.context.lpVtbl[0].Base.CreateLinearGradientBrush.?(
+            rt,
+            &props,
+            null,
+            collection.?,
+            &brush,
+        );
+        if (hr2 < 0 or brush == null) return;
+        defer _ = brush.?.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(brush.?));
+
+        const shape = c.D2D1_ROUNDED_RECT{
+            .rect = .{
+                .left = rect.x + width / 2,
+                .top = rect.y + width / 2,
+                .right = rect.right() - width / 2,
+                .bottom = rect.bottom() - width / 2,
+            },
+            .radiusX = radius,
+            .radiusY = radius,
+        };
+        self.context.lpVtbl[0].Base.DrawRoundedRectangle.?(@ptrCast(rt), &shape, @ptrCast(brush.?), width, null);
+    }
+
     pub fn line(self: *Renderer, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) void {
         const b = self.brush orelse return;
         self.setColor(color);
