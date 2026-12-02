@@ -430,6 +430,10 @@ fn shutdown(self: *App) void {
     logging.global = null;
     self.logger.deinit();
     if (self.has_renderer) self.renderer.deinit();
+    if (self.has_composition) {
+        self.composition.deinit();
+        self.has_composition = false;
+    }
     mcl.instances.Store.freeList(self.allocator, self.instances);
     if (self.runtimes.len > 0) java_mod.freeRuntimes(self.allocator, self.runtimes);
     if (self.java_line.len > 0) self.allocator.free(self.java_line);
@@ -443,8 +447,10 @@ fn shutdown(self: *App) void {
     self.config.deinit(self.allocator);
     self.allocator.free(self.config_path);
     self.allocator.free(self.launcher_dir);
-    self.allocator.destroy(self);
     g_app = null;
+    // The App allocation itself is released by `run` after this returns: other
+    // deferred teardown in `run` still needs to read `self`, and freeing it here
+    // turned window close into a use-after-free.
 }
 
 fn setConfigString(self: *App, field: *[]const u8, value: []const u8) void {
@@ -2918,12 +2924,12 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
     };
     self.composition = composition;
     self.has_composition = true;
-    defer {
-        if (self.has_composition) {
-            self.composition.deinit();
-            self.has_composition = false;
-        }
-    }
+    // Only the error path unwinds here: a normal exit tears the composition down
+    // inside `shutdown`, while `self` is still alive.
+    errdefer if (self.has_composition) {
+        self.composition.deinit();
+        self.has_composition = false;
+    };
 
     self.mica = system.applyBackdrop(self.hwnd, .mica);
     system.setCorners(self.hwnd, .round);
@@ -2957,6 +2963,7 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
         self.logger.log(.warn, "java", "窗口已关闭，但 Java 下载仍在进行，启动器将留在后台", .{});
     } else {
         self.shutdown();
+        allocator.destroy(self);
     }
 }
 
@@ -3135,8 +3142,16 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
             self.invalidate();
             return 0;
         },
+        c.WM_CLOSE => {
+            // DefWindowProcW would destroy the window and leave the pump
+            // spinning on a dead HWND, so ask the loop to stop instead; `run`
+            // owns teardown once `pump` returns.
+            c.PostQuitMessage(0);
+            return 0;
+        },
         c.WM_NCDESTROY => {
             g_app = null;
+            c.PostQuitMessage(0);
             return c.DefWindowProcW(hwnd, msg, wparam, lparam);
         },
         else => {},
