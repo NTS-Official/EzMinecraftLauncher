@@ -39,7 +39,7 @@ pub fn card(r: *d2d.Renderer, th: *const Theme, rect: Rect, u: f32, hovered: boo
     r.fillRound(rect, radius, theme_mod.color(fill));
     // Glass edge: a lit top rim falling to a dark bottom rim, one gradient
     // over the whole stroke so the corners blend like moulded glass.
-    r.strokeVerticalGradient(rect, radius, theme_mod.color(p.card_stroke_top), theme_mod.color(p.card_stroke_bottom), px(1, u));
+    r.strokeVerticalGradient(rect, radius, theme_mod.color(p.card_stroke_top), theme_mod.color(p.card_stroke_bottom), 1);
 }
 
 pub fn divider(r: *d2d.Renderer, th: *const Theme, rect: Rect, u: f32) void {
@@ -150,12 +150,12 @@ pub fn button(
 
     r.fillRound(rect, radius, fill);
     if (gradient_stroke) |g| {
-        r.strokeVerticalGradient(rect, radius, g.top, g.bottom, px(1, u));
+        r.strokeVerticalGradient(rect, radius, g.top, g.bottom, 1);
     } else if (stroke) |s| {
-        r.strokeRound(rect, radius, s, px(1, u));
+        r.strokeRound(rect, radius, s, 1);
     }
 
-    if (state.focused) focusRing(r, th, rect, radius, u);
+    if (state.focused) focusRing(r, th, rect, radius);
 
     label(
         r,
@@ -169,11 +169,12 @@ pub fn button(
     );
 }
 
-/// WinUI focus visual: a two-pixel ring just inside the control.
-pub fn focusRing(r: *d2d.Renderer, th: *const Theme, rect: Rect, radius: f32, u: f32) void {
+/// WinUI focus visual: a two-pixel ring just inside the control. The ring is
+/// drawn in physical pixels, so it stays crisp at any DPI.
+pub fn focusRing(r: *d2d.Renderer, th: *const Theme, rect: Rect, radius: f32) void {
     const p = &th.palette;
-    r.strokeRound(rect.inset(px(1, u)), radius, theme_mod.color(p.focus_outer), px(2, u));
-    r.strokeRound(rect.inset(px(2.5, u)), radius, theme_mod.color(p.focus_inner), px(1, u));
+    r.strokeRound(rect.inset(1), radius, theme_mod.color(p.focus_outer), 2);
+    r.strokeRound(rect.inset(2.5), radius, theme_mod.color(p.focus_inner), 1);
 }
 
 // --------------------------------------------------------------------- text box
@@ -216,7 +217,7 @@ pub fn textBox(
         radius,
         theme_mod.color(p.recess_stroke_top),
         theme_mod.color(p.recess_stroke_bottom),
-        px(1, u),
+        1,
     );
     if (state.focused) {
         const underline = Rect{
@@ -383,7 +384,7 @@ pub fn toggleSwitch(r: *d2d.Renderer, th: *const Theme, rect: Rect, on: bool, st
         p.control_fill;
 
     r.fillRound(track, radius, theme_mod.color(track_color));
-    if (!on) r.strokeRound(track, radius, theme_mod.color(p.control_stroke), px(1, u));
+    if (!on) r.strokeRound(track, radius, theme_mod.color(p.control_stroke), 1);
 
     const knob_color = if (state.disabled)
         theme_mod.color(p.text_disabled)
@@ -400,7 +401,7 @@ pub fn toggleSwitch(r: *d2d.Renderer, th: *const Theme, rect: Rect, on: bool, st
         knob_color,
     );
 
-    if (state.focused) focusRing(r, th, track, radius, u);
+    if (state.focused) focusRing(r, th, track, radius);
 }
 
 // -------------------------------------------------------------------- info bar
@@ -419,7 +420,7 @@ pub fn infoBar(r: *d2d.Renderer, th: *const Theme, rect: Rect, kind: InfoKind, t
     };
 
     r.fillRound(rect, radius, theme_mod.color(kind_color.withAlpha(if (th.isDark()) 0x1A else 0x14)));
-    r.strokeRound(rect, radius, theme_mod.color(kind_color.withAlpha(0x40)), px(1, u));
+    r.strokeRound(rect, radius, theme_mod.color(kind_color.withAlpha(0x40)), 1);
 
     // 3px severity stripe on the leading edge.
     r.fillRound(

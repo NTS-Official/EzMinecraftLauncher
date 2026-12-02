@@ -315,20 +315,32 @@ pub const Renderer = struct {
         self.context.lpVtbl[0].Base.FillRoundedRectangle.?(self.target(), &shape, @ptrCast(b));
     }
 
+    /// A hairline stroke must land on whole device pixels: our renderer runs
+    /// in physical-pixel units, but layout still produces fractional 1.5-step
+    /// coordinates at 150% DPI, and D2D antialiases a misaligned 1.5px stroke
+    /// into two ~50% edges — a soft 2px blur instead of a crisp 1px line.
+    /// Snap the geometry and the width so `width == 1` really covers one pixel.
+    fn snapStroke(rect: Rect, radius: f32, width: f32) c.D2D1_ROUNDED_RECT {
+        const w = @max(@round(width), 1.0);
+        const h = w / 2;
+        return .{
+            .rect = .{
+                .left = @round(rect.x) + h,
+                .top = @round(rect.y) + h,
+                .right = @round(rect.right()) - h,
+                .bottom = @round(rect.bottom()) - h,
+            },
+            .radiusX = @max(@round(radius), 0),
+            .radiusY = @max(@round(radius), 0),
+        };
+    }
+
     pub fn strokeRound(self: *Renderer, rect: Rect, radius: f32, color: Color, width: f32) void {
         const b = self.brush orelse return;
-        const shape = c.D2D1_ROUNDED_RECT{
-            .rect = .{
-                .left = rect.x + width / 2,
-                .top = rect.y + width / 2,
-                .right = rect.right() - width / 2,
-                .bottom = rect.bottom() - width / 2,
-            },
-            .radiusX = radius,
-            .radiusY = radius,
-        };
+        const shape = snapStroke(rect, radius, width);
+        const w = @max(@round(width), 1.0);
         self.setColor(color);
-        self.context.lpVtbl[0].Base.DrawRoundedRectangle.?(self.target(), &shape, @ptrCast(b), width, null);
+        self.context.lpVtbl[0].Base.DrawRoundedRectangle.?(self.target(), &shape, @ptrCast(b), w, null);
     }
 
     /// Vertical two-stop gradient inside `rect`, used for the Mica-like page
@@ -412,17 +424,9 @@ pub const Renderer = struct {
         if (hr2 < 0 or brush == null) return;
         defer _ = brush.?.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(brush.?));
 
-        const shape = c.D2D1_ROUNDED_RECT{
-            .rect = .{
-                .left = rect.x + width / 2,
-                .top = rect.y + width / 2,
-                .right = rect.right() - width / 2,
-                .bottom = rect.bottom() - width / 2,
-            },
-            .radiusX = radius,
-            .radiusY = radius,
-        };
-        self.context.lpVtbl[0].Base.DrawRoundedRectangle.?(@ptrCast(rt), &shape, @ptrCast(brush.?), width, null);
+        const shape = snapStroke(rect, radius, width);
+        const w = @max(@round(width), 1.0);
+        self.context.lpVtbl[0].Base.DrawRoundedRectangle.?(@ptrCast(rt), &shape, @ptrCast(brush.?), w, null);
     }
 
     pub fn line(self: *Renderer, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) void {
