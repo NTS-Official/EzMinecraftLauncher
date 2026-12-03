@@ -66,6 +66,8 @@ pub fn build(b: *std.Build) void {
         .name = "EzMinecraftLauncher",
         .root_module = exe_mod,
     });
+    // LLVM can cause speed issues, turn it off.
+    exe.use_llvm = false;
     // Debug keeps a console so --print-command output is visible.
     exe.subsystem = switch (optimize) {
         .Debug => .console,
