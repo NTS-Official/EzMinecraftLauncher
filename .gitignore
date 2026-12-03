@@ -1,6 +1,7 @@
 # Zig build artifacts
 .zig-cache/
 zig-out/
+/zig-pkg
 *.pdb
 *.obj
 
@@ -8,14 +9,13 @@ zig-out/
 shots/
 err.txt
 out.txt
-d2d_smoke
-d2d_smoke.exe
-d2d_smoke.pdb
 
 # Third-party reference checkout (Prism Launcher sources, read-only study material)
 reference/
 
 # Local verification helpers (screenshots, window driving) — not part of the product
 tools/
-/zig-pkg
 .tmp/
+
+# Agent
+/.graphflow
