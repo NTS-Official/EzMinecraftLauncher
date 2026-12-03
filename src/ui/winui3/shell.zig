@@ -3442,7 +3442,7 @@ pub const App = struct {
 
         if (stage != self.last_stage and stage != .idle) {
             self.last_stage = stage;
-            self.logger.log(.info, "stage", "{s}", .{stage.label()});
+            self.logger.log(.info, "stage", "{s}", .{l10n.stageText(self.lang, stage)});
         }
 
         if (event_serial != self.last_event_serial) {
