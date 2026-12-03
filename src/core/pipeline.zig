@@ -18,6 +18,7 @@ const java_mod = @import("java.zig");
 const launch = @import("launch.zig");
 const natives = @import("natives.zig");
 const paths = @import("paths.zig");
+const scheduler_mod = @import("scheduler.zig");
 const version_mod = @import("version.zig");
 
 pub const Error = error{
@@ -55,13 +56,67 @@ pub const Stage = enum {
     }
 };
 
+/// A short text payload carried by an event. The pipeline copies the text it
+/// wants shown, so the event stays valid after the arena is released and after
+/// the worker returns — no dangling slices cross the thread boundary.
+pub const Str = struct {
+    buf: [96]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn init(text: []const u8) Str {
+        var value = Str{};
+        const n = @min(text.len, value.buf.len);
+        @memcpy(value.buf[0..n], text[0..n]);
+        value.len = @intCast(n);
+        return value;
+    }
+
+    pub fn slice(self: *const Str) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Everything the pipeline wants the user to read, as data. The core never
+/// formats user-facing sentences: the UI and the CLI turn these into text in
+/// the user's language (`l10n.eventText` for the shell).
+pub const Event = union(enum) {
+    reading_version: Str,
+    checking_local,
+    need_download: struct { files: usize, mib: u64 },
+    verifying_assets: Str,
+    verify_skipped: Str,
+    extracting_libs,
+    assembling_args,
+    game_running: struct { pid: u32 },
+    command_ready: struct { bytes: usize },
+    game_exited: struct { code: i32 },
+    assets_missing: struct { missing: usize, total: usize },
+    assets_failed: struct { failed: usize, total: usize },
+    launched: Str,
+    failed: Str,
+
+    pub fn text(self: *const Event) Str {
+        return switch (self.*) {
+            .reading_version => |s| s,
+            .verifying_assets => |s| s,
+            .verify_skipped => |s| s,
+            .launched => |s| s,
+            .failed => |s| s,
+            .checking_local, .need_download, .extracting_libs, .assembling_args, .game_running, .command_ready, .game_exited, .assets_missing, .assets_failed => .{},
+        };
+    }
+};
+
 /// Shared between the UI thread and the worker. Every field is read or written
 /// under `mutex`.
 pub const Progress = struct {
     mutex: core_io.Mutex = .{},
     stage: Stage = .idle,
-    message_buf: [512]u8 = undefined,
-    message_len: usize = 0,
+    /// Latest user-facing event; `null` until the pipeline publishes one.
+    event: ?Event = null,
+    /// Monotonic counter bumped on every published event, so the UI can tell a
+    /// repeat of the same text apart from a fresh one without comparing words.
+    event_serial: u32 = 0,
     /// Overall byte progress across the current download batch.
     done: u64 = 0,
     total: u64 = 0,
@@ -79,15 +134,10 @@ pub const Progress = struct {
     /// left no code behind.
     exit_code: i32 = -1,
 
-    pub fn message(self: *const Progress) []const u8 {
-        return self.message_buf[0..self.message_len];
-    }
-
-    pub fn setMessage(self: *Progress, comptime fmt: []const u8, fmt_args: anytype) void {
-        const text = std.fmt.bufPrint(&self.message_buf, fmt, fmt_args) catch blk: {
-            break :blk self.message_buf[0..];
-        };
-        self.message_len = text.len;
+    /// Publish an event. The caller must hold `mutex`.
+    pub fn publish(self: *Progress, event: Event) void {
+        self.event = event;
+        self.event_serial +%= 1;
     }
 
     pub fn requestCancel(self: *Progress) void {
@@ -100,7 +150,8 @@ pub const Progress = struct {
 
     pub fn reset(self: *Progress) void {
         self.stage = .idle;
-        self.message_len = 0;
+        self.event = null;
+        self.event_serial +%= 1;
         self.done = 0;
         self.total = 0;
         self.finished = false;
@@ -174,8 +225,16 @@ fn progressHelper(userdata: ?*anyopaque, done: u64, total: u64) void {
 
 /// Runs the full prepare-and-launch sequence on the calling thread.
 ///
-/// Everything it allocates is owned by `arena`; the returned `Outcome` holds
-/// its own copies so it stays valid for the caller's lifetime.
+/// The `arena` argument is the **LaunchArena**: every temporary the launch
+/// needs (version JSON, parsed structures, the missing-asset list, download
+/// task strings, argument expansion) is allocated there and released in one
+/// block when the caller deinits it — which every call site already does by
+/// backing `arena` with a dedicated `ArenaAllocator` whose `deinit` is
+/// deferred immediately after `run` returns. Nothing leaks into a
+/// longer-lived allocator, and the memory of a finished launch is dropped
+/// wholesale (useful exactly when the game process keeps running). The
+/// returned `Outcome` holds its own copies from `allocator` so it stays valid
+/// for the caller's lifetime.
 pub fn run(
     arena: std.mem.Allocator,
     allocator: std.mem.Allocator,
@@ -184,7 +243,7 @@ pub fn run(
     progress: *Progress,
 ) !Outcome {
     progress.mutex.lock();
-    progress.setMessage("读取版本 {s}", .{options.version_id});
+    progress.publish(.{ .reading_version = .init(options.version_id) });
     progress.stage = .reading;
     progress.mutex.unlock();
 
@@ -207,7 +266,7 @@ pub fn run(
 
     // ---- figure out what is missing --------------------------------------
     progress.mutex.lock();
-    progress.setMessage("检查本地文件", .{});
+    progress.publish(.checking_local);
     progress.stage = .verifying;
     progress.mutex.unlock();
 
@@ -218,7 +277,7 @@ pub fn run(
 
     var classpath_entries = std.ArrayListUnmanaged([]const u8).empty;
     var native_jars = std.ArrayListUnmanaged([]const u8).empty;
-    var download_jobs = std.ArrayListUnmanaged(Job).empty;
+    var download_tasks = std.ArrayListUnmanaged(scheduler_mod.DownloadTask).empty;
 
     var total_bytes: u64 = 0;
 
@@ -241,11 +300,13 @@ pub fn run(
         const present = download.fileHasSize(arena, full, lib.size) catch false;
         if (!present) {
             const url = lib.url orelse continue;
-            try download_jobs.append(arena, .{
+            try download_tasks.append(arena, .{
                 .url = try arena.dupe(u8, url),
-                .dest = try arena.dupe(u8, full),
-                .sha1 = if (lib.sha1) |s| try arena.dupe(u8, s) else null,
-                .size = lib.size,
+                .dest_path = try arena.dupe(u8, full),
+                .expected_sha1 = if (lib.sha1) |s| assets_mod.decodeHexSha1(s) else null,
+                .expected_size = lib.size,
+                .required = true,
+                .tag = "library",
             });
             total_bytes += lib.size orelse 0;
         }
@@ -256,11 +317,13 @@ pub fn run(
     const client_present = download.fileHasSize(arena, client_jar, version.client_size) catch false;
     if (!client_present) {
         const url = version.client_url orelse return Error.NoClientJar;
-        try download_jobs.append(arena, .{
+        try download_tasks.append(arena, .{
             .url = try arena.dupe(u8, url),
-            .dest = try arena.dupe(u8, client_jar),
-            .sha1 = if (version.client_sha1) |s| try arena.dupe(u8, s) else null,
-            .size = version.client_size,
+            .dest_path = try arena.dupe(u8, client_jar),
+            .expected_sha1 = if (version.client_sha1) |s| assets_mod.decodeHexSha1(s) else null,
+            .expected_size = version.client_size,
+            .required = true,
+            .tag = "client",
         });
         total_bytes += version.client_size orelse 0;
     }
@@ -274,31 +337,47 @@ pub fn run(
     progress.stage = .downloading;
     progress.done = 0;
     progress.total = total_bytes;
-    progress.setMessage("需要下载 {d} 个文件（{d} MiB）", .{
-        download_jobs.items.len,
-        total_bytes / (1024 * 1024),
-    });
+    progress.publish(.{ .need_download = .{
+        .files = download_tasks.items.len,
+        .mib = total_bytes / (1024 * 1024),
+    } });
     progress.mutex.unlock();
 
     var ctx = ProgressCtx{ .progress = progress };
     var downloaded: usize = 0;
     var downloaded_bytes: u64 = 0;
 
-    for (download_jobs.items) |job| {
-        if (progress.isCancelled()) return Error.Cancelled;
-        try download.ensureFile(
+    // One transport (and therefore one WinHTTP session with HTTP/2 and per-host
+    // connection reuse) serves both batches: libraries/client.jar now, asset
+    // objects during verifyAssets.
+    var transport_slot: ?scheduler_mod.HttpTransport = null;
+    defer if (transport_slot) |t| t.deinit(allocator);
+
+    if (download_tasks.items.len > 0) {
+        const batch = scheduler_mod.run(
             allocator,
-            job.url,
-            job.dest,
-            job.sha1,
-            job.size,
-            progressHelper,
-            &ctx,
-            cancelHelper,
-            progress,
-        );
-        downloaded += 1;
-        downloaded_bytes += job.size orelse 0;
+            download_tasks.items,
+            try ensureTransport(allocator, &transport_slot),
+            .{
+                .on_progress = progressHelper,
+                .progress_userdata = &ctx,
+                .is_cancelled = cancelHelper,
+                .cancel_userdata = progress,
+            },
+        ) catch |err| switch (err) {
+            scheduler_mod.Error.Cancelled => return Error.Cancelled,
+            else => return err,
+        };
+        if (batch.failed_required > 0) {
+            // A required failure blocks the launch, exactly as the old serial
+            // loop's first error did.
+            if (batch.first_failure) |failure| {
+                if (std.mem.eql(u8, failure.task.tag, "client")) return Error.NoClientJar;
+            }
+            return Error.NoLibraries;
+        }
+        downloaded = batch.succeeded;
+        downloaded_bytes = batch.succeeded_bytes;
     }
 
     // ---- log config -------------------------------------------------------
@@ -319,15 +398,15 @@ pub fn run(
     var assets_missing: usize = 0;
     if (options.check_assets) {
         progress.mutex.lock();
-        progress.setMessage("校验资源 {s}", .{version.asset_index_id});
+        progress.publish(.{ .verifying_assets = .init(version.asset_index_id) });
         progress.stage = .assets;
         progress.done = 0;
         progress.total = 0;
         progress.mutex.unlock();
 
-        const result = verifyAssets(arena, allocator, dirs, progress, version) catch |err| blk: {
+        const result = verifyAssets(arena, allocator, dirs, progress, version, &transport_slot) catch |err| blk: {
             progress.mutex.lock();
-            progress.setMessage("跳过资源校验: {s}", .{@errorName(err)});
+            progress.publish(.{ .verify_skipped = .init(@errorName(err)) });
             progress.mutex.unlock();
             break :blk AssetsResult{};
         };
@@ -349,7 +428,7 @@ pub fn run(
 
     if (native_jars.items.len > 0) {
         progress.mutex.lock();
-        progress.setMessage("解压本地库", .{});
+        progress.publish(.extracting_libs);
         progress.stage = .extracting;
         progress.mutex.unlock();
 
@@ -366,7 +445,7 @@ pub fn run(
 
     // ---- build the command ------------------------------------------------
     progress.mutex.lock();
-    progress.setMessage("组装启动参数", .{});
+    progress.publish(.assembling_args);
     progress.stage = .launching;
     progress.mutex.unlock();
 
@@ -466,7 +545,7 @@ pub fn run(
         progress.mutex.lock();
         progress.game_pid = pid;
         progress.stage = .running;
-        progress.setMessage("游戏运行中（PID {d}）", .{pid});
+        progress.publish(.{ .game_running = .{ .pid = pid } });
         progress.mutex.unlock();
 
         // The exit code is the only crash signal a launcher gets for free: the
@@ -487,9 +566,9 @@ pub fn run(
     progress.mutex.lock();
     progress.stage = .done;
     if (options.dry_run) {
-        progress.setMessage("已生成启动命令", .{});
+        progress.publish(.{ .command_ready = .{ .bytes = rendered.len } });
     } else {
-        progress.setMessage("游戏已退出（退出码 {d}）", .{progress.exit_code});
+        progress.publish(.{ .game_exited = .{ .code = progress.exit_code } });
     }
     progress.mutex.unlock();
 
@@ -503,24 +582,31 @@ pub fn run(
     };
 }
 
-const Job = struct {
-    url: []const u8,
-    dest: []const u8,
-    sha1: ?[]const u8,
-    size: ?u64,
-};
-
 const AssetsResult = struct {
     total: usize = 0,
     missing: usize = 0,
 };
+
+/// Lazily builds the shared transport once, reused across both download
+/// batches (required files first, asset objects during verifyAssets).
+fn ensureTransport(
+    allocator: std.mem.Allocator,
+    slot: *?scheduler_mod.HttpTransport,
+) !scheduler_mod.HttpTransport {
+    if (slot.*) |t| return t;
+    slot.* = try scheduler_mod.defaultTransport(allocator);
+    return slot.*.?;
+}
 
 /// Base URL for the asset content-addressed store.
 const assets_base_url = "https://resources.download.minecraft.net";
 
 /// Checks the asset bundle against its index and downloads what is absent.
 ///
-/// Only the modern layout is supported: objects live at
+/// The index itself is verified against its published SHA-1 first: a stale or
+/// truncated `assets/indexes/<id>.json` is re-downloaded (and re-verified on
+/// the next launch) instead of silently driving thousands of bogus object
+/// checks. Only the modern layout is supported: objects live at
 /// `assets/objects/<hh>/<hash>`, which is true for every 26.x index. The legacy
 /// `virtual` and `map_to_resources` layouts are reported but not reconstructed,
 /// matching the scope of this demo.
@@ -530,13 +616,43 @@ fn verifyAssets(
     dirs: *const paths.GameDirs,
     progress: *Progress,
     version: version_mod.Version,
+    transport_slot: *?scheduler_mod.HttpTransport,
 ) !AssetsResult {
     const index_path = try dirs.assetIndexJson(version.asset_index_id);
     defer dirs.allocator.free(index_path);
 
-    const json_bytes = io_fs.cwd().readFileAlloc(arena, index_path, 64 * 1024 * 1024) catch |err| switch (err) {
-        error.FileNotFound => blk: {
-            // A launcher-provisioned install may lack the index; fetch it once.
+    // ---- index presence + integrity ---------------------------------------
+    if (version.asset_index_sha1) |sha1_hex| {
+        const intact = blk: {
+            const local = io_fs.cwd().readFileAlloc(arena, index_path, 64 * 1024 * 1024) catch break :blk false;
+            var digest: [20]u8 = undefined;
+            std.crypto.hash.Sha1.hash(local, &digest, .{});
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            break :blk std.ascii.eqlIgnoreCase(&hex, sha1_hex);
+        };
+        if (!intact) {
+            const url = version.asset_index_url orelse return error.NoAssetIndex;
+            // Always-download path (not `ensureFile`, which would trust a
+            // size match and keep the corrupt file).
+            download.downloadToFile(
+                arena,
+                url,
+                index_path,
+                sha1_hex,
+                version.asset_index_size,
+                null,
+                null,
+                cancelHelper,
+                progress,
+            ) catch return error.NoAssetIndex;
+        }
+    } else {
+        // No published checksum: fall back to the old fetch-if-missing rule.
+        const exists = if (io_fs.cwd().statFile(index_path)) |_| true else |err| switch (err) {
+            error.FileNotFound => false,
+            else => return err,
+        };
+        if (!exists) {
             const url = version.asset_index_url orelse return error.NoAssetIndex;
             download.ensureFile(
                 arena,
@@ -549,71 +665,72 @@ fn verifyAssets(
                 cancelHelper,
                 progress,
             ) catch return error.NoAssetIndex;
-            break :blk try io_fs.cwd().readFileAlloc(arena, index_path, 64 * 1024 * 1024);
-        },
+        }
+    }
+
+    const json_bytes = io_fs.cwd().readFileAlloc(arena, index_path, 64 * 1024 * 1024) catch |err| switch (err) {
+        error.FileNotFound => return error.NoAssetIndex,
         else => return err,
     };
 
     const index = try assets_mod.parse(arena, json_bytes);
 
-    // Open (or create) the objects directory; a fresh install has none yet.
+    // A fresh install has no objects directory yet.
     io_fs.cwd().makePath(dirs.assets_objects) catch {};
-    var objects_dir = io_fs.cwd().openDir(dirs.assets_objects, .{}) catch return error.NoAssetObjects;
-    defer objects_dir.close();
 
-    var missing = try assets_mod.collectMissing(arena, index, objects_dir);
-    defer missing.deinit(arena);
+    // One sweep per referenced bucket instead of one statFile per object.
+    const missing = try assets_mod.collectMissing(arena, index, dirs.assets_objects);
+    defer arena.free(missing);
 
     const result = AssetsResult{
         .total = index.objects.len,
-        .missing = missing.items.len,
+        .missing = missing.len,
     };
 
-    if (missing.items.len == 0) return result;
+    if (missing.len == 0) return result;
 
     progress.mutex.lock();
-    progress.setMessage("资源缺少 {d}/{d} 个对象", .{ missing.items.len, index.objects.len });
+    progress.publish(.{ .assets_missing = .{ .missing = missing.len, .total = index.objects.len } });
     progress.total = 0;
-    for (missing.items) |m| progress.total +|= m.size;
+    for (missing) |m| progress.total +|= m.size;
     progress.mutex.unlock();
 
     var ctx = ProgressCtx{ .progress = progress };
-    var failures: usize = 0;
 
-    for (missing.items) |m| {
-        if (progress.isCancelled()) return Error.Cancelled;
-
-        const url = try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{
-            assets_base_url,
-            m.hash[0..2],
-            m.hash,
+    var tasks = std.ArrayListUnmanaged(scheduler_mod.DownloadTask).empty;
+    for (missing) |entry| {
+        var rel_buf: [43]u8 = undefined;
+        const rel = entry.relPath(&rel_buf);
+        try tasks.append(arena, .{
+            .url = try std.fmt.allocPrint(arena, "{s}/{s}", .{ assets_base_url, rel }),
+            .dest_path = try std.fs.path.join(arena, &.{ dirs.assets_objects, rel }),
+            .expected_sha1 = entry.hash,
+            .expected_size = entry.size,
+            .required = false,
+            .tag = "asset",
         });
-        defer arena.free(url);
-
-        const dest = try dirs.assetObject(m.hash);
-        defer dirs.allocator.free(dest);
-
-        // A single unreachable object must not abort the launch: the game runs
-        // with placeholders, exactly as Prism does for optional resources.
-        download.ensureFile(
-            allocator,
-            url,
-            dest,
-            m.hash,
-            m.size,
-            progressHelper,
-            &ctx,
-            cancelHelper,
-            progress,
-        ) catch |err| switch (err) {
-            download.Error.Cancelled => return Error.Cancelled,
-            else => failures += 1,
-        };
     }
 
-    if (failures > 0) {
+    // A single unreachable object must not abort the launch: the game runs
+    // with placeholders, exactly as Prism does for optional resources.
+    const batch = scheduler_mod.run(
+        allocator,
+        tasks.items,
+        try ensureTransport(allocator, transport_slot),
+        .{
+            .on_progress = progressHelper,
+            .progress_userdata = &ctx,
+            .is_cancelled = cancelHelper,
+            .cancel_userdata = progress,
+        },
+    ) catch |err| switch (err) {
+        scheduler_mod.Error.Cancelled => return Error.Cancelled,
+        else => return err,
+    };
+
+    if (batch.failed > 0) {
         progress.mutex.lock();
-        progress.setMessage("资源下载失败 {d}/{d} 个对象", .{ failures, missing.items.len });
+        progress.publish(.{ .assets_failed = .{ .failed = batch.failed, .total = missing.len } });
         progress.mutex.unlock();
     }
 

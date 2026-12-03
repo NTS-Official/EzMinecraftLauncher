@@ -1,13 +1,19 @@
 //! HTTP fetching and file downloads.
 //!
 //! Uses `std.http.Client` directly with a streaming `std.Io.Writer` that hands
-//! response chunks straight to the `.part` file: bytes are hashed and reported
-//! as they arrive, so a multi-megabyte jar never has to sit in memory.
+//! response chunks straight to the `.tmp` file: bytes are hashed and reported
+//! as they arrive, so a multi-megabyte jar never has to sit in memory. The
+//! temporary file is moved into place atomically (Windows:
+//! `MoveFileExW(REPLACE_EXISTING)`, without per-file disk flushes) only after
+//! the checksum matches, so an interrupted download never leaves a file that
+//! looks complete.
 
 const std = @import("std");
 const jsonz = @import("jsonz");
 const io_fs = @import("io_fs.zig");
 const core_io = @import("io.zig");
+const win_fs = @import("win_fs.zig");
+const assets_mod = @import("assets.zig");
 
 pub const Error = error{
     Cancelled,
@@ -139,10 +145,13 @@ pub fn fileHasSize(allocator: std.mem.Allocator, path: []const u8, size: ?u64) !
 
 /// Streams `url` into `dest_path`, verifying the SHA-1 when one is supplied.
 ///
-/// The body is written to `<dest_path>.part` and only renamed into place once
-/// the checksum matches, so an interrupted download never leaves a file that
-/// looks complete. Returns `error.Cancelled` and removes the partial file when
-/// `is_cancelled` reports true.
+/// The body is written to `<dest_path>.tmp` while being fed to a streaming
+/// SHA-1; the file is closed, verified (size, then checksum) and only then
+/// moved over the destination atomically — deliberately without a per-file
+/// `fsync`/`MOVEFILE_WRITE_THROUGH`, which would serialize a batch of
+/// thousands of small asset files. Any failure removes the `.tmp` leftover
+/// and leaves an existing destination file untouched. Returns
+/// `error.Cancelled` when `is_cancelled` reports true mid-download.
 pub fn downloadToFile(
     allocator: std.mem.Allocator,
     url: []const u8,
@@ -157,14 +166,14 @@ pub fn downloadToFile(
     var client = std.http.Client{ .allocator = allocator, .io = core_io.get() };
     defer client.deinit();
 
-    const part_path = try std.fmt.allocPrint(allocator, "{s}.part", .{dest_path});
-    defer allocator.free(part_path);
-    if (std.fs.path.dirname(part_path)) |parent| try io_fs.cwd().makePath(parent);
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{dest_path});
+    defer allocator.free(tmp_path);
+    if (std.fs.path.dirname(tmp_path)) |parent| try io_fs.cwd().makePath(parent);
 
-    var file = try io_fs.cwd().createFile(part_path, .{ .truncate = true });
+    var file = try io_fs.cwd().createFile(tmp_path, .{ .truncate = true });
     var file_open = true;
     defer if (file_open) file.close();
-    errdefer io_fs.cwd().deleteFile(part_path) catch {};
+    errdefer io_fs.cwd().deleteFile(tmp_path) catch {};
 
     var hasher = std.crypto.hash.Sha1.init(.{});
     var done: u64 = 0;
@@ -189,28 +198,62 @@ pub fn downloadToFile(
     };
     if (result.status != .ok) return Error.HttpStatus;
 
+    const expected_digest: ?[20]u8 = if (expected_sha1) |hex|
+        assets_mod.decodeHexSha1(hex) orelse return Error.ChecksumMismatch
+    else
+        null;
+
+    try verifyAndPublish(
+        &file,
+        &file_open,
+        tmp_path,
+        dest_path,
+        &hasher,
+        done,
+        expected_digest,
+        expected_size,
+    );
+}
+
+/// Shared tail of every download: verify the streamed size and SHA-1, close
+/// the temporary file (an open handle would make the Windows move fail with a
+/// sharing violation) and move it over the destination atomically. Deliberately
+/// no `fsync`/`MOVEFILE_WRITE_THROUGH`: atomicity comes from the rename, and
+/// per-file flushes would drag a 5000-file asset batch.
+pub fn verifyAndPublish(
+    file: *io_fs.File,
+    file_open: *bool,
+    tmp_path: []const u8,
+    dest_path: []const u8,
+    hasher: *std.crypto.hash.Sha1,
+    bytes_written: u64,
+    expected_digest: ?[20]u8,
+    expected_size: ?u64,
+) !void {
     if (expected_size) |size| {
-        if (done != size) return Error.ShortRead;
+        if (bytes_written != size) {
+            // Close before returning so the caller's errdefer can delete the
+            // tmp file even on Windows (deletion needs the handle released).
+            file.close();
+            file_open.* = false;
+            return Error.ShortRead;
+        }
     }
 
-    if (expected_sha1) |expected| {
-        var digest: [20]u8 = undefined;
-        hasher.final(&digest);
-        const hex = std.fmt.bytesToHex(digest, .lower);
-        if (!std.ascii.eqlIgnoreCase(&hex, expected)) return Error.ChecksumMismatch;
+    var digest: [20]u8 = undefined;
+    hasher.final(&digest);
+    if (expected_digest) |expected| {
+        if (!std.mem.eql(u8, &digest, &expected)) {
+            file.close();
+            file_open.* = false;
+            return Error.ChecksumMismatch;
+        }
     }
 
-    try file.sync();
     file.close();
-    file_open = false;
+    file_open.* = false;
 
-    io_fs.cwd().rename(part_path, dest_path) catch |err| switch (err) {
-        error.AccessDenied => {
-            io_fs.cwd().deleteFile(dest_path) catch {};
-            try io_fs.cwd().rename(part_path, dest_path);
-        },
-        else => return err,
-    };
+    try win_fs.moveReplace(tmp_path, dest_path);
 }
 
 /// Downloads only when the destination is absent or the wrong size, reporting
@@ -299,4 +342,122 @@ test "sha1 hex formatting matches the standard test vector" {
     var hex: [40]u8 = undefined;
     hexToString(&digest, &hex);
     try std.testing.expectEqualStrings("a9993e364706816aba3e25717850c26c9cd0d89d", &hex);
+}
+
+// -- atomic finalization (verifyAndPublish) --------------------------------
+
+const finalization = struct {
+    /// Runtime SHA-1 of "abc" — computing this at comptime blows the
+    /// evaluation branch quota inside the standard library's block function.
+    fn digestAbc() [20]u8 {
+        var d: [20]u8 = undefined;
+        std.crypto.hash.Sha1.hash("abc", &d, .{});
+        return d;
+    }
+
+    fn writeTmp(tmp: *std.testing.TmpDir, name: []const u8, data: []const u8) !void {
+        try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = name, .data = data });
+    }
+};
+
+test "verifyAndPublish replaces an existing destination on a matching checksum" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = io_fs.Dir.fromRaw(tmp.dir);
+
+    // MoveFileExW resolves relative paths against the process directory, not
+    // the tmp handle, so the finalization paths must be absolute here.
+    const root = try dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const tmp_path = try std.fs.path.join(a, &.{ root, "target.bin.tmp" });
+    defer a.free(tmp_path);
+    const dest_path = try std.fs.path.join(a, &.{ root, "target.bin" });
+    defer a.free(dest_path);
+
+    // An old file at the destination that must be replaced wholesale.
+    try dir.writeFile(.{ .sub_path = "target.bin", .data = "stale" });
+    try finalization.writeTmp(&tmp, "target.bin.tmp", "abc");
+
+    var hasher = std.crypto.hash.Sha1.init(.{});
+    hasher.update("abc");
+    var file = try dir.openFile("target.bin.tmp", .{ .mode = .read_write });
+    var file_open = true;
+
+    try verifyAndPublish(
+        &file,
+        &file_open,
+        tmp_path,
+        dest_path,
+        &hasher,
+        3,
+        finalization.digestAbc(),
+        3,
+    );
+
+    try std.testing.expect(!file_open);
+    // tmp consumed, destination replaced.
+    try std.testing.expectError(error.FileNotFound, dir.statFile("target.bin.tmp"));
+    const data = try dir.readFileAlloc(a, "target.bin", 64);
+    defer a.free(data);
+    try std.testing.expectEqualStrings("abc", data);
+}
+
+test "verifyAndPublish cleans up the tmp file and spares the destination on a bad checksum" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = io_fs.Dir.fromRaw(tmp.dir);
+
+    try dir.writeFile(.{ .sub_path = "target.bin", .data = "original" });
+    try finalization.writeTmp(&tmp, "target.bin.tmp", "xyz");
+
+    var hasher = std.crypto.hash.Sha1.init(.{});
+    hasher.update("xyz");
+    var file = try dir.openFile("target.bin.tmp", .{ .mode = .read_write });
+    var file_open = true;
+
+    const wrong = finalization.digestAbc();
+    try std.testing.expectError(Error.ChecksumMismatch, verifyAndPublish(
+        &file,
+        &file_open,
+        "target.bin.tmp",
+        "target.bin",
+        &hasher,
+        3,
+        wrong,
+        3,
+    ));
+
+    // The verification failed before any rename: destination untouched, tmp
+    // handle already released for the caller's errdefer cleanup.
+    const data = try dir.readFileAlloc(a, "target.bin", 64);
+    defer a.free(data);
+    try std.testing.expectEqualStrings("original", data);
+    try std.testing.expectEqual(@as(u64, 3), (try dir.statFile("target.bin.tmp")).size);
+    try std.testing.expect(!file_open);
+}
+
+test "verifyAndPublish rejects a short read" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = io_fs.Dir.fromRaw(tmp.dir);
+    try finalization.writeTmp(&tmp, "short.bin.tmp", "ab");
+
+    var hasher = std.crypto.hash.Sha1.init(.{});
+    hasher.update("ab");
+    var file = try dir.openFile("short.bin.tmp", .{ .mode = .read_write });
+    var file_open = true;
+
+    try std.testing.expectError(Error.ShortRead, verifyAndPublish(
+        &file,
+        &file_open,
+        "short.bin.tmp",
+        "short.bin",
+        &hasher,
+        2,
+        finalization.digestAbc(),
+        3,
+    ));
+    try std.testing.expect(!file_open);
 }

@@ -87,8 +87,36 @@ pub fn fromPath(allocator: std.mem.Allocator, exe_path: []const u8) !Java {
 
 const Candidate = struct {
     path: []const u8,
+    identity: []u8,
     major: u32,
 };
+
+/// Returns the canonical installation directory for an executable when the
+/// filesystem can resolve it; otherwise falls back to a normalized path.
+fn installationIdentity(allocator: std.mem.Allocator, exe_path: []const u8) std.mem.Allocator.Error![]u8 {
+    const resolved = std.Io.Dir.cwd().realPathFileAlloc(core_io.get(), exe_path, allocator) catch {
+        const fallback = try std.fs.path.resolveAlloc(allocator, &.{exe_path});
+        defer allocator.free(fallback);
+        const fallback_dir = std.fs.path.dirname(fallback) orelse fallback;
+        return allocator.dupe(u8, fallback_dir);
+    };
+    defer allocator.free(resolved);
+    const dir = std.fs.path.dirname(resolved) orelse resolved;
+    return allocator.dupe(u8, dir);
+}
+
+/// Compares physical installation directories (resolving aliases when possible).
+pub fn sameInstallation(
+    allocator: std.mem.Allocator,
+    left_exe_path: []const u8,
+    right_exe_path: []const u8,
+) std.mem.Allocator.Error!bool {
+    const left = try installationIdentity(allocator, left_exe_path);
+    defer allocator.free(left);
+    const right = try installationIdentity(allocator, right_exe_path);
+    defer allocator.free(right);
+    return std.ascii.eqlIgnoreCase(left, right);
+}
 
 fn addCandidate(
     allocator: std.mem.Allocator,
@@ -96,13 +124,21 @@ fn addCandidate(
     exe_path: []const u8,
 ) !void {
     if (list.items.len >= 32) return;
+    const identity = try installationIdentity(allocator, exe_path);
+    errdefer allocator.free(identity);
     for (list.items) |existing| {
-        if (std.ascii.eqlIgnoreCase(existing.path, exe_path)) return;
+        if (std.ascii.eqlIgnoreCase(existing.identity, identity)) {
+            allocator.free(identity);
+            return;
+        }
     }
-    const major = probeVersion(allocator, exe_path) orelse return;
+    const major = probeVersion(allocator, exe_path) orelse {
+        allocator.free(identity);
+        return;
+    };
     const owned = try allocator.dupe(u8, exe_path);
     errdefer allocator.free(owned);
-    try list.append(allocator, .{ .path = owned, .major = major });
+    try list.append(allocator, .{ .path = owned, .identity = identity, .major = major });
 }
 
 /// Appends `<dir>/bin/javaw.exe`, `<dir>/bin/java.exe`, and one level of
@@ -237,7 +273,10 @@ pub fn freeRuntimes(allocator: std.mem.Allocator, runtimes: []Runtime) void {
 pub fn scan(allocator: std.mem.Allocator) ![]Runtime {
     var candidates = std.ArrayListUnmanaged(Candidate).empty;
     defer {
-        for (candidates.items) |candidate| allocator.free(candidate.path);
+        for (candidates.items) |candidate| {
+            allocator.free(candidate.path);
+            allocator.free(candidate.identity);
+        }
         candidates.deinit(allocator);
     }
     try collectCandidates(allocator, &candidates);
@@ -249,11 +288,9 @@ pub fn scan(allocator: std.mem.Allocator) ![]Runtime {
     defer unique.deinit(allocator);
     for (candidates.items) |candidate| {
         if (candidate.major == 0) continue;
-        const dir = std.fs.path.dirname(candidate.path) orelse candidate.path;
         var duplicate = false;
         for (unique.items) |existing| {
-            const existing_dir = std.fs.path.dirname(existing.path) orelse existing.path;
-            if (std.ascii.eqlIgnoreCase(existing_dir, dir)) {
+            if (std.ascii.eqlIgnoreCase(existing.identity, candidate.identity)) {
                 duplicate = true;
                 break;
             }
@@ -284,7 +321,10 @@ pub fn scan(allocator: std.mem.Allocator) ![]Runtime {
 pub fn find(allocator: std.mem.Allocator, required_major: ?u32) !Java {
     var candidates = std.ArrayListUnmanaged(Candidate).empty;
     defer {
-        for (candidates.items) |candidate| allocator.free(candidate.path);
+        for (candidates.items) |candidate| {
+            allocator.free(candidate.path);
+            allocator.free(candidate.identity);
+        }
         candidates.deinit(allocator);
     }
     try collectCandidates(allocator, &candidates);
@@ -355,4 +395,57 @@ test "probeVersion reads bounded release metadata without launching java" {
     const exe_path = try std.fs.path.join(allocator, &.{ home, "bin", "java.exe" });
     defer allocator.free(exe_path);
     try std.testing.expectEqual(@as(?u32, 22), probeVersion(allocator, exe_path));
+}
+
+test "candidate collection deduplicates installation aliases but keeps distinct installs" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = io_fs.Dir.fromRaw(tmp.dir);
+    try dir.makePath("jdk/bin");
+    try dir.makePath("other/bin");
+
+    for ([_][]const u8{ "jdk", "other" }) |home| {
+        const release_path = try std.fs.path.join(allocator, &.{ home, "release" });
+        defer allocator.free(release_path);
+        var release = try dir.createFile(release_path, .{ .truncate = true });
+        defer release.close();
+        try release.writeAll("JAVA_VERSION=21.0.1\n");
+    }
+
+    for ([_][]const u8{ "jdk/bin/java.exe", "jdk/bin/javaw.exe", "other/bin/java.exe" }) |relative_path| {
+        var executable = try dir.createFile(relative_path, .{ .truncate = true });
+        defer executable.close();
+        try executable.writeAll("not executed");
+    }
+
+    const jdk_home = try dir.realpathAlloc(allocator, "jdk");
+    defer allocator.free(jdk_home);
+    const other_home = try dir.realpathAlloc(allocator, "other");
+    defer allocator.free(other_home);
+    const java_path = try std.fs.path.join(allocator, &.{ jdk_home, "bin", "java.exe" });
+    defer allocator.free(java_path);
+    const javaw_path = try std.fs.path.join(allocator, &.{ jdk_home, "bin", "javaw.exe" });
+    defer allocator.free(javaw_path);
+    const alias_path = try std.fs.path.join(allocator, &.{ jdk_home, "bin", "..", "bin", "java.exe" });
+    defer allocator.free(alias_path);
+    const other_java_path = try std.fs.path.join(allocator, &.{ other_home, "bin", "java.exe" });
+    defer allocator.free(other_java_path);
+
+    var candidates = std.ArrayListUnmanaged(Candidate).empty;
+    defer {
+        for (candidates.items) |candidate| {
+            allocator.free(candidate.path);
+            allocator.free(candidate.identity);
+        }
+        candidates.deinit(allocator);
+    }
+    try addCandidate(allocator, &candidates, java_path);
+    try addCandidate(allocator, &candidates, javaw_path);
+    try addCandidate(allocator, &candidates, alias_path);
+    try std.testing.expectEqual(@as(usize, 1), candidates.items.len);
+    try addCandidate(allocator, &candidates, other_java_path);
+    try std.testing.expectEqual(@as(usize, 2), candidates.items.len);
+    try std.testing.expect(try sameInstallation(allocator, java_path, alias_path));
+    try std.testing.expect(!(try sameInstallation(allocator, java_path, other_java_path)));
 }

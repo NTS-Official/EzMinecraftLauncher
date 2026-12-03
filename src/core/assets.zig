@@ -5,12 +5,21 @@
 //! logical path -> {hash, size}, and every object lives at
 //! `assets/objects/<hash[0..2]>/<hash>`.
 //!
+//! Designed for the 5000-object modern hot path:
+//!   - parsing is a streaming `std.json.Scanner` walk; the logical path keys
+//!     are consumed and discarded without ever being copied or stored, so an
+//!     index costs 24 bytes per object and nothing else.
+//!   - completeness checking is one directory sweep per `00`..`ff` bucket
+//!     (a single `FindFirstFileExW` call each on Windows) instead of one
+//!     `statFile` per object.
+//!
 //! The `virtual` / `map_to_resources` keys are parsed (so we can report them)
 //! but reconstruction is out of scope: no 26.x index sets either flag.
 
 const std = @import("std");
-const jsonz = @import("jsonz");
+const builtin = @import("builtin");
 const io_fs = @import("io_fs.zig");
+const win_fs = @import("win_fs.zig");
 
 pub const Error = error{
     NotAnObject,
@@ -18,15 +27,44 @@ pub const Error = error{
     WrongType,
 };
 
-pub const Object = struct {
-    /// Logical path inside the resource pack, e.g. "minecraft/sounds/..."
-    path: []const u8,
-    hash: []const u8,
-    size: u64,
+/// One content-addressed asset: 24 bytes, no strings attached.
+pub const AssetEntry = struct {
+    /// Raw SHA-1 of the file content, as decoded from the index's 40 hex
+    /// characters.
+    hash: [20]u8,
+    size: u32,
+
+    /// The hash as 40 lowercase hex characters; `buf` must be exactly 40 long.
+    pub fn hexHash(self: AssetEntry, buf: *[40]u8) []const u8 {
+        const hex = "0123456789abcdef";
+        for (self.hash, 0..) |byte, i| {
+            buf[i * 2] = hex[byte >> 4];
+            buf[i * 2 + 1] = hex[byte & 0x0f];
+        }
+        return buf[0..40];
+    }
+
+    /// `"xx/<40 hex>"` — the object's location relative to `assets/objects`,
+    /// using `/` separators so the same string doubles as the tail of the
+    /// download URL. `buf` must be at least 43 long.
+    pub fn relPath(self: AssetEntry, buf: *[43]u8) []const u8 {
+        _ = self.hexHash(buf[3..43]);
+        const hex_first = self.hash[0];
+        buf[0] = "0123456789abcdef"[hex_first >> 4];
+        buf[1] = "0123456789abcdef"[hex_first & 0x0f];
+        buf[2] = '/';
+        return buf[0..43];
+    }
 };
 
+comptime {
+    // The whole point of the compact layout: 20 hash bytes + 4 size bytes,
+    // no padding, nothing else.
+    std.debug.assert(@sizeOf(AssetEntry) == 24);
+}
+
 pub const Index = struct {
-    objects: []const Object = &.{},
+    objects: []const AssetEntry = &.{},
     /// Legacy indexes only; informational for the demo.
     is_virtual: bool = false,
     map_to_resources: bool = false,
@@ -38,194 +76,554 @@ pub const Index = struct {
     }
 };
 
-fn field(obj: jsonz.dom.Node, key: []const u8) ?jsonz.dom.Node {
-    return obj.get(key);
+/// Decodes a 40-character hex SHA-1 string into its 20 raw bytes.
+pub fn decodeHexSha1(text: []const u8) ?[20]u8 {
+    if (text.len != 40) return null;
+    var out: [20]u8 = undefined;
+    for (0..20) |i| {
+        const hi = hexNibble(text[i * 2]) orelse return null;
+        const lo = hexNibble(text[i * 2 + 1]) orelse return null;
+        out[i] = (hi << 4) | lo;
+    }
+    return out;
 }
 
-fn asBool(obj: jsonz.dom.Node, key: []const u8) bool {
-    const value = field(obj, key) orelse return false;
-    return value.asBool() orelse false;
-}
-
-/// Parses an asset index. All returned memory lives in `arena`.
-pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Index {
-    var document = try jsonz.dom.parse(arena, json_bytes, .{});
-    defer document.deinit();
-    const root = document.root();
-
-    const objects_value = field(root, "objects") orelse return Error.MissingField;
-    if (!objects_value.isObject()) return Error.NotAnObject;
-
-    var objects = std.ArrayListUnmanaged(Object).empty;
-    errdefer {
-        for (objects.items) |object| {
-            arena.free(object.path);
-            arena.free(object.hash);
-        }
-        objects.deinit(arena);
-    }
-
-    var it = objects_value.objectIterator() catch return Error.NotAnObject;
-    while (it.next()) |entry| {
-        const hash_node = field(entry.value, "hash") orelse return Error.MissingField;
-        const hash = hash_node.asString() orelse return Error.MissingField;
-        const size_node = field(entry.value, "size") orelse return Error.MissingField;
-        const size = if (size_node.asNumber(.u64)) |value|
-            value
-        else if (size_node.asNumber(.i64)) |value|
-            if (value >= 0) @as(u64, @intCast(value)) else return Error.WrongType
-        else
-            return Error.WrongType;
-        if (hash.len < 2) return Error.WrongType;
-
-        const owned_path = try arena.dupe(u8, entry.key);
-        errdefer arena.free(owned_path);
-        const owned_hash = try arena.dupe(u8, hash);
-        errdefer arena.free(owned_hash);
-        try objects.append(arena, .{
-            .path = owned_path,
-            .hash = owned_hash,
-            .size = size,
-        });
-    }
-
-    return .{
-        .objects = try objects.toOwnedSlice(arena),
-        .is_virtual = asBool(root, "virtual"),
-        .map_to_resources = asBool(root, "map_to_resources"),
+fn hexNibble(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
     };
 }
 
-pub const Missing = struct {
-    hash: []const u8,
-    size: u64,
-};
+// ---------------------------------------------------------------------------
+// Streaming parse
+// ---------------------------------------------------------------------------
 
-/// Scans the index and returns every object whose file is absent or whose size
-/// disagrees with the index (a truncated download is as bad as a missing one).
-/// Caller owns the returned list.
-pub fn collectMissing(
-    allocator: std.mem.Allocator,
-    index: Index,
-    objects_dir: io_fs.Dir,
-) !std.ArrayListUnmanaged(Missing) {
-    var missing = std.ArrayListUnmanaged(Missing).empty;
-    errdefer missing.deinit(allocator);
+fn readBool(scanner: *std.json.Scanner) Error!bool {
+    switch (scanner.peekNextTokenType() catch return Error.WrongType) {
+        .true => {
+            _ = scanner.next() catch return Error.WrongType;
+            return true;
+        },
+        .false => {
+            _ = scanner.next() catch return Error.WrongType;
+            return false;
+        },
+        // Lenient, like the old DOM path: a non-bool counts as false, but the
+        // stray value still has to be consumed.
+        else => {
+            scanner.skipValue() catch return Error.WrongType;
+            return false;
+        },
+    }
+}
 
-    for (index.objects) |object| {
-        const relative = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ object.hash[0..2], object.hash });
-        defer allocator.free(relative);
+/// Reads an object key. Returns `null` at `.object_end` (end of the object),
+/// the key text otherwise. Unescaped strings are slices into the input buffer;
+/// escaped strings are arena-owned (freed by the caller if it cares).
+fn readKey(arena: std.mem.Allocator, scanner: *std.json.Scanner) Error![]const u8 {
+    const token = scanner.nextAllocMax(arena, .alloc_if_needed, 65536) catch return Error.WrongType;
+    return switch (token) {
+        .string, .partial_string => |s| s,
+        .allocated_string => |s| s,
+        else => Error.WrongType,
+    };
+}
 
-        const stat = objects_dir.statFile(relative) catch |err| switch (err) {
-            error.FileNotFound => {
-                try missing.append(allocator, .{ .hash = object.hash, .size = object.size });
-                continue;
+/// Parses the `"objects"` map: `"<logical path>": { "hash": "...", "size": n }`.
+/// Logical path keys are consumed and discarded — the modern hot path never
+/// needs them, and skipping the copy is what keeps an index at 24 bytes per
+/// object instead of kilobytes of path strings.
+fn parseObjects(
+    arena: std.mem.Allocator,
+    scanner: *std.json.Scanner,
+    objects: *std.ArrayListUnmanaged(AssetEntry),
+) Error!void {
+    switch (scanner.next() catch return Error.NotAnObject) {
+        .object_begin => {},
+        else => return Error.NotAnObject,
+    }
+
+    while (true) {
+        // The key is the object's logical path; we never store it.
+        const token = scanner.nextAllocMax(arena, .alloc_if_needed, 65536) catch return Error.WrongType;
+        switch (token) {
+            .object_end => return,
+            .string, .partial_string, .allocated_string => {},
+            else => return Error.WrongType,
+        }
+        switch (scanner.peekNextTokenType() catch return Error.WrongType) {
+            .object_begin => {
+                _ = scanner.next() catch return Error.WrongType; // consume object_begin
+                try parseEntry(arena, scanner, objects);
             },
-            else => return err,
-        };
-        if (stat.size != object.size) {
-            try missing.append(allocator, .{ .hash = object.hash, .size = object.size });
+            // A malformed entry (scalar, array, null) is skipped, not fatal.
+            else => {
+                scanner.skipValue() catch return Error.WrongType;
+            },
+        }
+    }
+}
+
+/// Consumes one object entry's fields (the opening brace is already consumed)
+/// up to and including its `.object_end`. Entries whose hash or size is
+/// invalid are dropped: a bad index line must not take the whole game's assets
+/// down with it.
+fn parseEntry(
+    arena: std.mem.Allocator,
+    scanner: *std.json.Scanner,
+    objects: *std.ArrayListUnmanaged(AssetEntry),
+) Error!void {
+    var entry = AssetEntry{ .hash = undefined, .size = 0 };
+    var hash_known = false;
+    var size_known = false;
+
+    while (true) {
+        const next_type = scanner.peekNextTokenType() catch return Error.WrongType;
+        if (next_type == .object_end) {
+            _ = scanner.next() catch return Error.WrongType;
+            break;
+        }
+        const key = try readKey(arena, scanner);
+        // peek the value; nothing has been consumed yet, so `skipValue` works
+        // uniformly for every non-handled branch below.
+        const value_type = scanner.peekNextTokenType() catch return Error.WrongType;
+        if (std.mem.eql(u8, key, "hash") and value_type == .string) {
+            const token = scanner.nextAllocMax(arena, .alloc_if_needed, 4096) catch return Error.WrongType;
+            const text = switch (token) {
+                .string, .partial_string => |s| s,
+                .allocated_string => |s| s,
+                else => unreachable, // peek said .string
+            };
+            if (decodeHexSha1(text)) |hash| {
+                entry.hash = hash;
+                hash_known = true;
+            } else {
+                hash_known = false;
+            }
+        } else if (std.mem.eql(u8, key, "size") and value_type == .number) {
+            const token = scanner.nextAllocMax(arena, .alloc_if_needed, 64) catch return Error.WrongType;
+            const text = switch (token) {
+                .number, .partial_number => |s| s,
+                .allocated_number => |s| s,
+                else => unreachable, // peek said .number
+            };
+            if (std.fmt.parseInt(u64, text, 10)) |value| {
+                if (value <= std.math.maxInt(u32)) {
+                    entry.size = @intCast(value);
+                    size_known = true;
+                } else {
+                    size_known = false;
+                }
+            } else |_| {
+                size_known = false;
+            }
+        } else {
+            scanner.skipValue() catch return Error.WrongType;
         }
     }
 
-    return missing;
+    if (hash_known and size_known) {
+        objects.append(arena, entry) catch return Error.WrongType;
+    }
+}
+
+/// Parses an asset index. All returned memory lives in `arena`; nothing from
+/// the JSON DOM survives — logical path keys are discarded, and each object
+/// shrinks to a 24-byte `AssetEntry`.
+pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Index {
+    var scanner = std.json.Scanner.initCompleteInput(arena, json_bytes);
+    defer scanner.deinit();
+
+    switch (scanner.next() catch return Error.NotAnObject) {
+        .object_begin => {},
+        else => return Error.NotAnObject,
+    }
+
+    var is_virtual = false;
+    var map_to_resources = false;
+    var have_objects = false;
+    var objects = std.ArrayListUnmanaged(AssetEntry).empty;
+    errdefer objects.deinit(arena);
+
+    // Root-level keys, in any order; unknown keys are skipped safely.
+    while (true) {
+        const token = scanner.nextAllocMax(arena, .alloc_if_needed, 4096) catch return Error.WrongType;
+        const key: []const u8 = switch (token) {
+            .object_end => break,
+            .string, .partial_string => |s| s,
+            .allocated_string => |s| s,
+            else => return Error.WrongType,
+        };
+
+        if (std.mem.eql(u8, key, "objects")) {
+            have_objects = true;
+            try parseObjects(arena, &scanner, &objects);
+        } else if (std.mem.eql(u8, key, "virtual")) {
+            is_virtual = try readBool(&scanner);
+        } else if (std.mem.eql(u8, key, "map_to_resources")) {
+            map_to_resources = try readBool(&scanner);
+        } else {
+            scanner.skipValue() catch return Error.WrongType;
+        }
+    }
+
+    switch (scanner.next() catch return Error.WrongType) {
+        .end_of_document => {},
+        else => return Error.WrongType,
+    }
+
+    if (!have_objects) return Error.MissingField;
+
+    return .{
+        .objects = try objects.toOwnedSlice(arena),
+        .is_virtual = is_virtual,
+        .map_to_resources = map_to_resources,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Bucket scan
+// ---------------------------------------------------------------------------
+
+pub const Missing = AssetEntry;
+
+/// Scans the index and returns every object whose file is absent or whose size
+/// disagrees with the index (a truncated download is as bad as a missing one).
+///
+/// Instead of one `statFile` per object, the scan walks at most 256 bucket
+/// directories (`00`..`ff`, only those the index references) — a single
+/// `FindFirstFileExW` sweep per bucket on Windows — and filters the index
+/// against the on-disk map with O(1) lookups. The temporary `(hash -> size)`
+/// map lives in a scratch arena that is released before returning; the caller
+/// owns only the returned slice, allocated from `allocator`.
+pub fn collectMissing(
+    allocator: std.mem.Allocator,
+    index: Index,
+    objects_root: []const u8,
+) ![]const AssetEntry {
+    var missing = std.ArrayListUnmanaged(AssetEntry).empty;
+    errdefer missing.deinit(allocator);
+
+    if (index.objects.len == 0) return missing.toOwnedSlice(allocator);
+
+    // Which buckets does the index actually reference?
+    var referenced: [256]bool = @splat(false);
+    for (index.objects) |entry| {
+        referenced[entry.hash[0]] = true;
+    }
+
+    // Temporary (hash -> on-disk size) map. It lives in its own scratch arena
+    // so the whole thing is released the moment the scan finishes.
+    var scratch_state = std.heap.ArenaAllocator.init(allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    var disk = win_fs.DiskMap.empty;
+    try disk.ensureTotalCapacity(scratch, @intCast(index.objects.len));
+    defer disk.deinit(scratch);
+
+    if (builtin.os.tag == .windows) {
+        var bucket_buf: [2048]u8 = undefined;
+        for (0..256) |bucket| {
+            if (!referenced[bucket]) continue;
+            const path = std.fmt.bufPrint(&bucket_buf, "{s}/{x:0>2}", .{ objects_root, bucket }) catch return error.NameTooLong;
+            // A missing bucket simply means every object inside it is missing.
+            win_fs.scanHexBucket(scratch, path, &disk) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+        }
+    } else {
+        try scanHexBucketPortable(allocator, objects_root, &referenced, &disk);
+    }
+
+    for (index.objects) |entry| {
+        const present_size = disk.get(entry.hash) orelse {
+            try missing.append(allocator, entry);
+            continue;
+        };
+        if (present_size != entry.size) {
+            try missing.append(allocator, entry);
+        }
+    }
+
+    return missing.toOwnedSlice(allocator);
+}
+
+/// Non-Windows fallback: standard-library directory iteration with one
+/// `statFile` per candidate file. Slower than the `FindFirstFileExW` sweep but
+/// identical in semantics.
+fn scanHexBucketPortable(
+    allocator: std.mem.Allocator,
+    objects_root: []const u8,
+    referenced: *const [256]bool,
+    disk: *win_fs.DiskMap,
+) !void {
+    var root = io_fs.cwd().openDir(objects_root, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer root.close();
+
+    var bucket_buf: [8]u8 = undefined;
+    for (0..256) |bucket| {
+        if (!referenced[bucket]) continue;
+        const bucket_name = std.fmt.bufPrint(&bucket_buf, "{x:0>2}", .{bucket}) catch unreachable;
+
+        var bucket_dir = root.openDir(bucket_name, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer bucket_dir.close();
+
+        var it = bucket_dir.iterate();
+        while (try it.next()) |entry| {
+            if (entry.kind != .file) continue;
+            const hash = win_fs.hexNameToHash(u8, entry.name) orelse continue;
+            const stat = bucket_dir.statFile(entry.name) catch continue;
+            try win_fs.recordEntry(allocator, disk, hash, stat.size);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
+const testing = std.testing;
+
 const sample_index =
     \\{
     \\  "objects": {
-    \\    "minecraft/sounds/a.ogg": { "hash": "aabbccdd", "size": 10 },
-    \\    "minecraft/sounds/b.ogg": { "hash": "eeff0011", "size": 20 }
+    \\    "minecraft/sounds/a.ogg": { "hash": "aabbccddeeff00112233445566778899aabbccdd", "size": 10 },
+    \\    "minecraft/sounds/b.ogg": { "hash": "eeff00112233445566778899aabbccddeeff0011", "size": 20 }
     \\  }
     \\}
 ;
 
-test "parse reads object paths, hashes and sizes" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+test "AssetEntry is exactly 24 bytes with no padding" {
+    try testing.expectEqual(@as(usize, 24), @sizeOf(AssetEntry));
+}
+
+test "hexHash and relPath format without heap allocation" {
+    const entry = AssetEntry{
+        .hash = decodeHexSha1("aabbccddeeff00112233445566778899aabbccdd").?,
+        .size = 7,
+    };
+
+    var hex_buf: [40]u8 = undefined;
+    try testing.expectEqualStrings("aabbccddeeff00112233445566778899aabbccdd", entry.hexHash(&hex_buf));
+
+    var rel_buf: [43]u8 = undefined;
+    try testing.expectEqualStrings("aa/aabbccddeeff00112233445566778899aabbccdd", entry.relPath(&rel_buf));
+}
+
+test "decodeHexSha1 accepts 40 hex characters only" {
+    try testing.expect(decodeHexSha1("aabbccddeeff00112233445566778899aabbccdd") != null);
+    try testing.expect(decodeHexSha1("AABBCCDDEEFF00112233445566778899AABBCCDD") != null);
+    try testing.expect(decodeHexSha1("aabbccdd") == null); // too short
+    try testing.expect(decodeHexSha1("aabbccddeeff00112233445566778899aabbcczz") == null); // not hex
+    try testing.expect(decodeHexSha1("aabbccddeeff00112233445566778899aabbccdg") == null); // 'g' is not hex
+}
+
+test "parse reads object hashes and sizes, discarding path keys" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
 
     const index = try parse(arena_state.allocator(), sample_index);
-    try std.testing.expectEqual(@as(usize, 2), index.objects.len);
-    try std.testing.expectEqual(@as(u64, 30), index.totalBytes());
-    try std.testing.expect(!index.is_virtual);
-    try std.testing.expect(!index.map_to_resources);
+    try testing.expectEqual(@as(usize, 2), index.objects.len);
+    try testing.expectEqual(@as(u64, 30), index.totalBytes());
+    try testing.expect(!index.is_virtual);
+    try testing.expect(!index.map_to_resources);
+    try testing.expectEqualStrings(
+        "aabbccddeeff00112233445566778899aabbccdd",
+        &std.fmt.bytesToHex(index.objects[0].hash, .lower),
+    );
 }
 
-test "parse reports virtual and map_to_resources flags" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+test "parse tolerates keys in any order" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    const json =
+        \\{
+        \\  "objects": { "a": { "hash": "00112233445566778899aabbccddeeff00112233", "size": 1 } },
+        \\  "virtual": true,
+        \\  "map_to_resources": true
+        \\}
+    ;
+    const index = try parse(arena_state.allocator(), json);
+    try testing.expect(index.is_virtual);
+    try testing.expect(index.map_to_resources);
+    try testing.expectEqual(@as(usize, 1), index.objects.len);
+}
+
+test "parse reports virtual and map_to_resources flags before objects" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
 
     const json =
         \\{ "virtual": true, "map_to_resources": true,
-        \\  "objects": { "a": { "hash": "00112233", "size": 1 } } }
+        \\  "objects": { "a": { "size": 1, "hash": "00112233445566778899aabbccddeeff00112233" } } }
     ;
     const index = try parse(arena_state.allocator(), json);
-    try std.testing.expect(index.is_virtual);
-    try std.testing.expect(index.map_to_resources);
+    try testing.expect(index.is_virtual);
+    try testing.expect(index.map_to_resources);
+    try testing.expectEqual(@as(u32, 1), index.objects[0].size);
 }
 
-test "parse rejects a missing objects map" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+test "parse rejects a missing or malformed objects map" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    try std.testing.expectError(Error.MissingField, parse(arena_state.allocator(), "{}"));
-    try std.testing.expectError(Error.NotAnObject, parse(arena_state.allocator(), "{\"objects\": []}"));
+    const arena = arena_state.allocator();
+
+    try testing.expectError(Error.MissingField, parse(arena, "{}"));
+    try testing.expectError(Error.NotAnObject, parse(arena, "{\"objects\": []}"));
+    try testing.expectError(Error.NotAnObject, parse(arena, "[]"));
+}
+
+test "parse skips malformed entries but keeps valid ones" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const json =
+        \\{ "objects": {
+        \\    "bad/short-hash":  { "hash": "aabb", "size": 5 },
+        \\    "bad/not-hex":     { "hash": "zzbbccddeeff00112233445566778899aabbccdd", "size": 5 },
+        \\    "bad/size-overflow": { "hash": "11223344556677889900aabbccddeeff00112233", "size": 4294967296 },
+        \\    "bad/size-not-number": { "hash": "223344556677889900aabbccddeeff00112233", "size": "big" },
+        \\    "bad/not-object":  "surprise",
+        \\    "bad/missing-size": { "hash": "33445566778899aabbccddeeff00112233445566" },
+        \\    "good/entry":      { "hash": "00112233445566778899aabbccddeeff00112233", "size": 9 },
+        \\    "unknown-key":     { "whatever": true, "hash": "112233445566778899aabbccddeeff0011223344", "size": 3 }
+        \\  } }
+    ;
+    const index = try parse(arena, json);
+    try testing.expectEqual(@as(usize, 2), index.objects.len);
+    try testing.expectEqualStrings("00112233445566778899aabbccddeeff00112233", &std.fmt.bytesToHex(index.objects[0].hash, .lower));
+    try testing.expectEqual(@as(u32, 9), index.objects[0].size);
+    try testing.expectEqualStrings("112233445566778899aabbccddeeff0011223344", &std.fmt.bytesToHex(index.objects[1].hash, .lower));
+}
+
+test "parse ignores unknown top-level fields" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    const json =
+        \\{ "language": "en", "credits": [], "objects": { "a": { "hash": "00112233445566778899aabbccddeeff00112233", "size": 1 } }, "extra": { "nested": { "deep": [1, 2, {}] } } }
+    ;
+    const index = try parse(arena_state.allocator(), json);
+    try testing.expectEqual(@as(usize, 1), index.objects.len);
 }
 
 test "collectMissing finds absent and wrong-sized objects" {
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
     // Present with the right size.
     try io_fs.Dir.fromRaw(tmp.dir).makePath("aa");
-    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "aa/aabbccdd", .data = "0123456789" });
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{
+        .sub_path = "aa/aabbccddeeff00112233445566778899aabbccdd",
+        .data = "0123456789",
+    });
     // Present but truncated.
     try io_fs.Dir.fromRaw(tmp.dir).makePath("ee");
-    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "ee/eeff0011", .data = "012" });
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{
+        .sub_path = "ee/eeff00112233445566778899aabbccddeeff0011",
+        .data = "012",
+    });
 
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const index = try parse(arena_state.allocator(), sample_index);
 
-    var missing = try collectMissing(a, index, io_fs.Dir.fromRaw(tmp.dir));
-    defer missing.deinit(a);
+    const root = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
+    defer a.free(root);
 
-    try std.testing.expectEqual(@as(usize, 1), missing.items.len);
-    try std.testing.expectEqualStrings("eeff0011", missing.items[0].hash);
-    try std.testing.expectEqual(@as(u64, 20), missing.items[0].size);
+    const missing = try collectMissing(a, index, root);
+    defer a.free(missing);
+
+    try testing.expectEqual(@as(usize, 1), missing.len);
+    try testing.expectEqualStrings(
+        "eeff00112233445566778899aabbccddeeff0011",
+        &std.fmt.bytesToHex(missing[0].hash, .lower),
+    );
+    try testing.expectEqual(@as(u32, 20), missing[0].size);
 }
 
 test "collectMissing lists everything when the directory is empty" {
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const index = try parse(arena_state.allocator(), sample_index);
 
-    var missing = try collectMissing(a, index, io_fs.Dir.fromRaw(tmp.dir));
-    defer missing.deinit(a);
-    try std.testing.expectEqual(@as(usize, 2), missing.items.len);
+    const root = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
+    defer a.free(root);
+
+    const missing = try collectMissing(a, index, root);
+    defer a.free(missing);
+    try testing.expectEqual(@as(usize, 2), missing.len);
+}
+
+test "collectMissing ignores tmp files and stray names, accepts full hits" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = io_fs.Dir.fromRaw(tmp.dir);
+
+    const hash_hex = "00112233445566778899aabbccddeeff00112233";
+    const json = try std.fmt.allocPrint(
+        a,
+        "{{ \"objects\": {{ \"a\": {{ \"hash\": \"{s}\", \"size\": 5 }} }} }}",
+        .{hash_hex},
+    );
+    defer a.free(json);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const index = try parse(arena_state.allocator(), json);
+
+    try dir.makePath("00");
+    // Correct object...
+    try dir.writeFile(.{ .sub_path = "00/" ++ hash_hex, .data = "12345" });
+    // ...plus noise that must not be picked up.
+    try dir.writeFile(.{ .sub_path = "00/" ++ hash_hex ++ ".tmp", .data = "garbage" });
+    try dir.writeFile(.{ .sub_path = "00/not-hex-name", .data = "x" });
+    try dir.writeFile(.{ .sub_path = "00/short", .data = "x" });
+    try dir.makePath("00/nested-dir");
+
+    const root = try dir.realpathAlloc(a, ".");
+    defer a.free(root);
+
+    const missing = try collectMissing(a, index, root);
+    defer a.free(missing);
+    try testing.expectEqual(@as(usize, 0), missing.len);
 }
 
 test "an empty index totals zero bytes and has nothing missing" {
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const index = try parse(arena_state.allocator(), "{\"objects\": {}}");
 
-    try std.testing.expectEqual(@as(usize, 0), index.objects.len);
-    try std.testing.expectEqual(@as(u64, 0), index.totalBytes());
+    try testing.expectEqual(@as(usize, 0), index.objects.len);
+    try testing.expectEqual(@as(u64, 0), index.totalBytes());
 
-    var missing = try collectMissing(a, index, io_fs.Dir.fromRaw(tmp.dir));
-    defer missing.deinit(a);
-    try std.testing.expectEqual(@as(usize, 0), missing.items.len);
+    const root = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
+    defer a.free(root);
+
+    const missing = try collectMissing(a, index, root);
+    defer a.free(missing);
+    try testing.expectEqual(@as(usize, 0), missing.len);
 }

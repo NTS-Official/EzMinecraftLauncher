@@ -26,6 +26,11 @@ pub fn build(b: *std.Build) void {
     });
     const jsonz_dep = b.dependency("jsonz", .{ .target = target, .optimize = optimize });
     emcl_mod.addImport("jsonz", jsonz_dep.module("jsonz"));
+    // The scheduler's WinHTTP transport (Windows only; the externs are
+    // unreferenced elsewhere, so cross builds never need the import library).
+    if (target.result.os.tag == .windows) {
+        emcl_mod.linkSystemLibrary("winhttp", .{ .use_pkg_config = .no });
+    }
 
     // Win32 platform layer: the translated headers, the Direct2D renderer, the
     // composition host that owns the toplevel window, and system integration

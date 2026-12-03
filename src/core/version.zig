@@ -311,6 +311,10 @@ pub const Version = struct {
     assets: []const u8,
     asset_index_id: []const u8,
     asset_index_url: ?[]const u8 = null,
+    /// SHA-1 of the index JSON itself, as published by Mojang; used to detect
+    /// and repair a stale/corrupted local `assets/indexes/<id>.json`.
+    asset_index_sha1: ?[]const u8 = null,
+    asset_index_size: ?u64 = null,
     client_url: ?[]const u8 = null,
     client_sha1: ?[]const u8 = null,
     client_size: ?u64 = null,
@@ -457,6 +461,8 @@ pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Version {
     if (field(root, "assetIndex")) |index| {
         version.asset_index_id = str(index, "id") orelse version.assets;
         version.asset_index_url = str(index, "url");
+        version.asset_index_sha1 = str(index, "sha1");
+        version.asset_index_size = uint(index, "size");
     } else {
         version.asset_index_id = version.assets;
     }
@@ -580,6 +586,8 @@ test "parse extracts the top-level version fields" {
     try std.testing.expectEqualStrings("net.minecraft.client.main.Main", version.main_class);
     try std.testing.expectEqualStrings("34", version.assets);
     try std.testing.expectEqualStrings("34", version.asset_index_id);
+    try std.testing.expectEqualStrings("0c8f43b2", version.asset_index_sha1.?);
+    try std.testing.expectEqual(@as(u64, 1234), version.asset_index_size.?);
     try std.testing.expectEqual(@as(u32, 25), version.java_major.?);
     try std.testing.expectEqual(@as(u64, 41483720), version.client_size.?);
     try std.testing.expectEqual(@as(usize, 4), version.libraries.len);

@@ -238,6 +238,18 @@ pub fn prefersReducedMotion() bool {
     return false;
 }
 
+/// The UI language the shell starts with when the user did not pick one. Only
+/// the primary language id matters here: every Chinese variant (Simplified,
+/// Traditional, Hong Kong) reads the Simplified table for now, and everything
+/// else falls back to English.
+pub const UserLang = enum { zh_cn, en_us };
+
+pub fn userLanguage() UserLang {
+    const langid: u16 = @intCast(c.GetUserDefaultUILanguage());
+    // LANG_CHINESE = 0x04 in the low 10 bits of a LANGID.
+    return if ((langid & 0x03FF) == 0x04) .zh_cn else .en_us;
+}
+
 /// The resize-border thickness in physical pixels at `dpi`: the hidden window
 /// frame (SM_CXFRAME) plus the padded border. The frameless window uses it for
 /// both WM_NCHITTEST resize zones and the maximized WM_NCCALCSIZE inset.

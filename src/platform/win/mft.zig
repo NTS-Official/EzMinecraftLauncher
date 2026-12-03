@@ -1,4 +1,4 @@
-//! Bounded, read-only NTFS MFT search for java.exe/javaw.exe.
+//! Memory-bounded, read-only NTFS MFT search for java.exe/javaw.exe.
 //!
 //! This deliberately opens only mounted drive-letter volumes, never elevates,
 //! and never creates or changes a USN journal. Access and volume failures are
@@ -189,8 +189,8 @@ const PathResolution = union(enum) {
 /// The result owns each returned UTF-8 candidate path. `deinitResult` must be
 /// called with the same allocator. Per-volume access, unsupported-volume, and
 /// I/O conditions are reported in `result.volumes`; only allocation failure
-/// is returned as an error. Enumeration and path resolution use fixed buffers,
-/// A convenience entry point for callers that do not need cancellation.
+/// is returned as an error. Enumeration and path resolution use fixed buffers.
+/// `scan` is the convenience entry point for callers that do not need cancellation.
 pub fn scan(allocator: std.mem.Allocator) std.mem.Allocator.Error!ScanResult {
     var never_cancel: std.atomic.Value(bool) = .init(false);
     return scanWithCancel(allocator, &never_cancel);
@@ -360,6 +360,7 @@ fn enumerateVolume(
     bytes_per_record: u32,
     outcome: *VolumeOutcome,
     result: *ScanResult,
+    cancel_requested: *const std.atomic.Value(bool),
 ) std.mem.Allocator.Error!void {
     var input = MftEnumDataV0{
         .starting_file_reference_number = 0,
@@ -369,6 +370,10 @@ fn enumerateVolume(
     var batch: [ENUM_BUFFER_BYTES]u8 = undefined;
 
     while (true) {
+        if (cancel_requested.load(.acquire)) {
+            outcome.status = .cancelled;
+            return;
+        }
         var bytes_returned: DWORD = 0;
         const call_ok = DeviceIoControl(
             handle,
@@ -402,6 +407,10 @@ fn enumerateVolume(
         const next_start = readU64(&batch, 0);
         var offset: usize = @sizeOf(u64);
         while (offset < bytes_returned) {
+            if (cancel_requested.load(.acquire)) {
+                outcome.status = .cancelled;
+                return;
+            }
             const remaining = @as(usize, bytes_returned) - offset;
             if (remaining < 8) {
                 outcome.status = .malformed_data;
@@ -895,6 +904,15 @@ fn writeU64(bytes: []u8, offset: usize, value: u64) void {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "cancelled MFT scan stops before enumerating drives" {
+    var cancel_requested: std.atomic.Value(bool) = .init(true);
+    var result = try scanWithCancel(std.testing.allocator, &cancel_requested);
+    defer deinitResult(std.testing.allocator, &result);
+    try std.testing.expect(result.cancelled);
+    try std.testing.expectEqual(@as(usize, 0), result.volume_count);
+    try std.testing.expectEqual(@as(usize, 0), result.candidate_count);
 }
 
 test "USN V2 parser filters executable names and validates bounds" {

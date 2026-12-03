@@ -16,7 +16,7 @@ const io_fs = @import("io_fs.zig");
 pub const schema_version: u32 = 1;
 
 pub const Theme = enum { system, light, dark };
-pub const Language = enum { zh_cn, en_us };
+pub const Language = enum { system, zh_cn, en_us };
 pub const LogLevel = enum { debug, info, warn, err };
 
 pub const min_memory_mb: u32 = 512;
@@ -25,7 +25,7 @@ pub const max_memory_mb: u32 = 65536;
 pub const Config = struct {
     schema: u32 = schema_version,
     theme: Theme = .system,
-    language: Language = .zh_cn,
+    language: Language = .system,
 
     /// Game data directory (`.minecraft`). Empty means "use the default".
     game_root: []const u8 = "",
