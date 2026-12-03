@@ -6,6 +6,9 @@
 
 const std = @import("std");
 const mcl = @import("emcl");
+const ui = @import("ui");
+const l10n = ui.l10n;
+const win32 = @import("win32");
 
 const paths = mcl.paths;
 const pipeline = mcl.pipeline;
@@ -27,6 +30,8 @@ const Options = struct {
     /// Only meaningful with `--print-command`: actually spawn the game instead
     /// of stopping after printing the command line.
     launch: bool = false,
+    /// Console output follows the Windows UI language; assigned in main.
+    lang: l10n.Lang = .zh_cn,
 
     const Mode = enum { gui, print_command, list_versions, verify, install_java, diagnostics };
 };
@@ -56,16 +61,18 @@ pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const args = try std.process.Args.toSlice(init.minimal.args, init.arena.allocator());
 
-    const options = parseArgs(args) catch |err| switch (err) {
+    var options = parseArgs(args) catch |err| switch (err) {
         error.HelpRequested => {
-            try stdoutWrite(usage);
+            try stdoutWrite(l10n.usageText(languageForConsole()));
             return;
         },
         else => {
-            try stderrWrite(usage);
+            try stderrWrite(l10n.usageText(languageForConsole()));
             return err;
         },
     };
+
+    options.lang = languageForConsole();
 
     switch (options.mode) {
         .gui => try runGui(allocator, options),
@@ -152,6 +159,23 @@ fn openDirs(allocator: std.mem.Allocator, options: Options) !paths.GameDirs {
     return paths.GameDirs.init(allocator, root);
 }
 
+/// The pipeline publishes data, not words: the CLI renders the last event with
+/// the same localization table the GUI uses.
+fn printProgressDetail(progress: *const pipeline.Progress) void {
+    const event = progress.event orelse return;
+    var buf: [256]u8 = undefined;
+    const rendered = l10n.eventText(&buf, languageForConsole(), &event);
+    if (rendered.len > 0) std.debug.print("  {s}\n", .{rendered});
+}
+
+/// CLI output follows the user's locale; there is no settings page here.
+fn languageForConsole() l10n.Lang {
+    return switch (win32.system.userLanguage()) {
+        .zh_cn => .zh_cn,
+        .en_us => .en_us,
+    };
+}
+
 fn printCommand(allocator: std.mem.Allocator, options: Options) !void {
     var dirs = try openDirs(allocator, options);
     defer dirs.deinit();
@@ -168,8 +192,9 @@ fn printCommand(allocator: std.mem.Allocator, options: Options) !void {
         .dry_run = true,
         .check_assets = options.check_assets,
     }, &progress) catch |err| {
-        std.debug.print("准备失败: {s}\n", .{@errorName(err)});
-        if (progress.message().len > 0) std.debug.print("  {s}\n", .{progress.message()});
+        var msg_buf: [512]u8 = undefined;
+        std.debug.print("{s}\n", .{l10n.cliPrepareFailed(&msg_buf, options.lang, @errorName(err))});
+        printProgressDetail(&progress);
         return err;
     };
     defer outcome.deinit(allocator);
@@ -195,6 +220,7 @@ fn printCommand(allocator: std.mem.Allocator, options: Options) !void {
 /// 校验并修复：跑完整的准备流程（检查本地文件、补齐缺失文件、校验资源、解压本地库），
 /// 但停在启动之前。GUI 的「校验并修复」走同一条 `dry_run` 路径。
 fn verifyOnly(allocator: std.mem.Allocator, options: Options) !void {
+    var line_buf: [512]u8 = undefined;
     var dirs = try openDirs(allocator, options);
     defer dirs.deinit();
 
@@ -210,20 +236,17 @@ fn verifyOnly(allocator: std.mem.Allocator, options: Options) !void {
         .dry_run = true,
         .check_assets = options.check_assets,
     }, &progress) catch |err| {
-        std.debug.print("校验失败: {s}\n", .{@errorName(err)});
-        if (progress.message().len > 0) std.debug.print("  {s}\n", .{progress.message()});
+        var msg_buf: [512]u8 = undefined;
+        std.debug.print("{s}\n", .{l10n.cliVerifyFailed(&msg_buf, options.lang, @errorName(err))});
+        printProgressDetail(&progress);
         return err;
     };
     defer outcome.deinit(allocator);
 
-    try printStdout("版本 {s}\n", .{options.version});
-    try printStdout("java: {s} ({d})\n", .{ outcome.java.path, outcome.java.major });
-    try printStdout("下载 {d} 个文件，资源 {d} 个对象（缺失 {d}）\n", .{
-        outcome.downloaded,
-        outcome.assets_total,
-        outcome.assets_missing,
-    });
-    try printStdout("校验完成\n", .{});
+    try printStdout("{s}\n", .{l10n.cliVersion(&line_buf, options.lang, options.version)});
+    try printStdout("{s}\n", .{l10n.cliJava(&line_buf, options.lang, outcome.java.path, outcome.java.major)});
+    try printStdout("{s}\n", .{l10n.cliVerifySummary(&line_buf, options.lang, outcome.downloaded, outcome.assets_total, outcome.assets_missing)});
+    try printStdout("{s}\n", .{l10n.cliVerifyDone(&line_buf, options.lang)});
 }
 
 /// 下载 Mojang 提供的 Java 运行时。
@@ -232,50 +255,47 @@ fn verifyOnly(allocator: std.mem.Allocator, options: Options) !void {
 /// 后者会从版本 JSON 的 `javaVersion.component` 读取组件，也就是「这个版本需要哪个
 /// 运行时」的官方答案。
 fn installJava(allocator: std.mem.Allocator, options: Options) !void {
+    var line_buf: [512]u8 = undefined;
     var dirs = try openDirs(allocator, options);
     defer dirs.deinit();
 
     const launcher_dir = launcherDir(allocator) catch |err| {
-        try printStdout("无法确定启动器目录: {s}\n", .{@errorName(err)});
+        try printStdout("{s}\n", .{l10n.cliLauncherDirFailed(&line_buf, options.lang, @errorName(err))});
         return err;
     };
     defer allocator.free(launcher_dir);
 
-    const component = try resolveRuntimeComponent(allocator, options.version);
+    const component = try resolveRuntimeComponent(allocator, options.version, options.lang);
     defer allocator.free(component);
 
-    try printStdout("组件 {s}：读取运行时清单……\n", .{component});
+    try printStdout("{s}\n", .{l10n.cliComponentManifest(&line_buf, options.lang, component)});
     var plan = mcl.runtime.fetchPlan(allocator, component, .{}) catch |err| {
-        try printStdout("获取清单失败: {s}\n", .{@errorName(err)});
+        try printStdout("{s}\n", .{l10n.cliManifestFailed(&line_buf, options.lang, @errorName(err))});
         return err;
     };
     defer plan.deinit();
 
     const total_mib = @as(f64, @floatFromInt(plan.totalBytes())) / (1024.0 * 1024.0);
-    try printStdout("运行时 {s}（{s}）：{d} 个文件，{d:.1} MiB\n", .{
-        plan.component,
-        plan.version_name,
-        plan.files.len,
-        total_mib,
-    });
+    try printStdout("{s}\n", .{l10n.cliRuntimePlan(&line_buf, options.lang, plan.component, plan.version_name, plan.files.len, total_mib)});
 
-    var reporter = ProgressReporter{};
+    var reporter = ProgressReporter{ .lang = options.lang };
     const result = mcl.runtime.install(allocator, launcher_dir, &plan, .{
         .progress = ProgressReporter.onProgress,
         .ctx = &reporter,
     }) catch |err| {
-        try printStdout("\n下载失败: {s}\n", .{@errorName(err)});
+        try printStdout("{s}\n", .{l10n.cliDownloadFailed(&line_buf, options.lang, @errorName(err))});
         return err;
     };
     defer result.deinit(allocator);
 
-    try printStdout("\n安装完成: {s}\n", .{result.runtime_dir});
-    try printStdout("java: {s}\n", .{result.java_path});
-    try printStdout("可在设置页用它作为全局 Java 运行时\n", .{});
+    try printStdout("{s}\n", .{l10n.cliInstallDone(&line_buf, options.lang, result.runtime_dir)});
+    try printStdout("{s}\n", .{l10n.cliJavaOnly(&line_buf, options.lang, result.java_path)});
+    try printStdout("{s}\n", .{l10n.text(options.lang, .cli_install_hint)});
 }
 
 const ProgressReporter = struct {
     last_percent: u8 = 255,
+    lang: l10n.Lang = .zh_cn,
 
     fn onProgress(ctx: *anyopaque, done_files: usize, total_files: usize, done_bytes: u64, total_bytes: u64) void {
         const self: *ProgressReporter = @ptrCast(@alignCast(ctx));
@@ -284,14 +304,14 @@ const ProgressReporter = struct {
         self.last_percent = percent;
         var buffer: [256]u8 = undefined;
         var writer = std.Io.File.stdout().writer(mcl.io.get(), &buffer);
-        writer.interface.print("\r  {d:>3}%  {d}/{d} 个文件", .{ percent, done_files, total_files }) catch {};
+        writer.interface.print("\r{s}", .{l10n.cliProgress(&buffer, self.lang, percent, done_files, total_files)}) catch {};
         if (done_files == total_files) writer.interface.writeAll("\n") catch {};
         writer.interface.flush() catch {};
     }
 };
 
 /// `<组件名>` 直接使用；`<版本号>` 则解析该版本的 `javaVersion.component`。
-fn resolveRuntimeComponent(allocator: std.mem.Allocator, spec: []const u8) ![]u8 {
+fn resolveRuntimeComponent(allocator: std.mem.Allocator, spec: []const u8, lang: l10n.Lang) ![]u8 {
     if (std.mem.startsWith(u8, spec, "java-runtime-") or
         std.mem.startsWith(u8, spec, "jre-") or
         std.mem.eql(u8, spec, "minecraft-java-exe"))
@@ -305,7 +325,8 @@ fn resolveRuntimeComponent(allocator: std.mem.Allocator, spec: []const u8) ![]u8
     defer dirs.allocator.free(json_path);
 
     const json = mcl.io_fs.cwd().readFileAlloc(allocator, json_path, 8 * 1024 * 1024) catch |err| {
-        std.debug.print("读取 {s} 失败: {s}\n", .{ json_path, @errorName(err) });
+        var msg_buf: [512]u8 = undefined;
+        std.debug.print("{s}\n", .{l10n.cliReadFailed(&msg_buf, lang, json_path, @errorName(err))});
         return err;
     };
     defer allocator.free(json);
@@ -319,10 +340,10 @@ fn resolveRuntimeComponent(allocator: std.mem.Allocator, spec: []const u8) ![]u8
 /// 界面上的「导出诊断包」按钮走的是同一条 `logging.exportDiagnostics`，这个模式
 /// 只是让它能在没有桌面会话的情况下验证：跑一次，文件就该带着当前配置和日志。
 fn exportDiagnostics(allocator: std.mem.Allocator, options: Options) !void {
-    _ = options;
+    var line_buf: [512]u8 = undefined;
 
     const launcher_dir = launcherDir(allocator) catch |err| {
-        try printStdout("无法确定启动器目录: {s}\n", .{@errorName(err)});
+        try printStdout("{s}\n", .{l10n.cliLauncherDirFailed(&line_buf, options.lang, @errorName(err))});
         return err;
     };
     defer allocator.free(launcher_dir);
@@ -337,14 +358,15 @@ fn exportDiagnostics(allocator: std.mem.Allocator, options: Options) !void {
     try mcl.logging.exportDiagnostics(allocator, out_path, config_path, log_path);
 
     const stat = try mcl.io_fs.cwd().statFile(out_path);
-    try printStdout("诊断包: {s}（{d} 字节）\n", .{ out_path, stat.size });
-    try printStdout("包含: 系统信息、{s}、{s} 末尾 128 KiB\n", .{ config_path, log_path });
+    try printStdout("{s}\n", .{l10n.cliDiagnosticsBundle(&line_buf, options.lang, out_path, stat.size)});
+    try printStdout("{s}\n", .{l10n.cliDiagnosticsContents(&line_buf, options.lang, config_path, log_path)});
 }
 fn launcherDir(allocator: std.mem.Allocator) ![]u8 {
     return paths.launcherDataDirForSelf(allocator);
 }
 
 fn listVersions(allocator: std.mem.Allocator, options: Options) !void {
+    var line_buf: [512]u8 = undefined;
     var dirs = try openDirs(allocator, options);
     defer dirs.deinit();
 
@@ -355,15 +377,14 @@ fn listVersions(allocator: std.mem.Allocator, options: Options) !void {
     }
 
     if (ids.items.len == 0) {
-        try printStdout("在 {s} 下没有找到 26.x 版本\n", .{dirs.versions});
+        try printStdout("{s}\n", .{l10n.cliNoVersions(&line_buf, options.lang, dirs.versions)});
         return;
     }
     for (ids.items) |id| try printStdout("{s}\n", .{id});
 }
 
 fn runGui(allocator: std.mem.Allocator, options: Options) !void {
-    const shell = @import("ui/shell.zig");
-    try shell.run(allocator, .{
+    try ui.shell.run(allocator, .{
         .version = options.version,
         .username = options.username,
         .root = options.root,

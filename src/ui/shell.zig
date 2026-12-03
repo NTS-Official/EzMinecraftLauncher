@@ -16,6 +16,7 @@ const tokens = @import("tokens.zig");
 const theme_mod = @import("theme.zig");
 const widgets = @import("widgets.zig");
 const anim = @import("anim.zig");
+const l10n = @import("l10n.zig");
 const mcl = @import("emcl");
 
 const config_mod = mcl.config;
@@ -35,23 +36,23 @@ pub const Page = enum {
     settings,
     logs,
 
-    fn title(self: Page) []const u8 {
+    fn title(self: Page, lang: l10n.Lang) []const u8 {
         return switch (self) {
-            .home => "主页",
-            .versions => "版本",
-            .instances => "实例",
-            .settings => "设置",
-            .logs => "日志",
+            .home => l10n.text(lang, .nav_home),
+            .versions => l10n.text(lang, .nav_versions),
+            .instances => l10n.text(lang, .nav_instances),
+            .settings => l10n.text(lang, .nav_settings),
+            .logs => l10n.text(lang, .nav_logs),
         };
     }
 
-    fn subtitle(self: Page) []const u8 {
+    fn subtitle(self: Page, lang: l10n.Lang) []const u8 {
         return switch (self) {
-            .home => "离线模式 · Minecraft 26.x",
-            .versions => "已安装的版本：校验、修复、开新实例",
-            .instances => "管理已安装的版本与隔离目录",
-            .settings => "外观、账户、Java 与日志",
-            .logs => "启动过程与运行日志",
+            .home => l10n.text(lang, .subtitle_home),
+            .versions => l10n.text(lang, .subtitle_versions),
+            .instances => l10n.text(lang, .subtitle_instances),
+            .settings => l10n.text(lang, .subtitle_settings),
+            .logs => l10n.text(lang, .subtitle_logs),
         };
     }
 
@@ -66,6 +67,19 @@ pub const Page = enum {
         };
     }
 };
+
+/// `config.language` stores what the user picked; `.system` follows the UI
+/// language Windows itself runs in.
+fn resolveLang(request: config_mod.Language) l10n.Lang {
+    return switch (request) {
+        .system => switch (system.userLanguage()) {
+            .zh_cn => .zh_cn,
+            .en_us => .en_us,
+        },
+        .zh_cn => .zh_cn,
+        .en_us => .en_us,
+    };
+}
 
 const nav_pages = [_]Page{ .home, .versions, .instances, .logs };
 /// WinUI NavigationView pins settings to the pane footer, outside the scrollable list.
@@ -86,6 +100,7 @@ const Hit = union(enum) {
     game_root,
     memory,
     theme: theme_mod.Request,
+    language: config_mod.Language,
     check_assets,
     export_diag,
     refind_java,
@@ -278,6 +293,13 @@ pub const JavaDownload = struct {
         self.message_len = formatted.len;
     }
 
+    /// Same as `setMessage`, for text that was already localized at runtime.
+    pub fn setMessageText(self: *JavaDownload, text_value: []const u8) void {
+        const len = @min(text_value.len, self.message.len);
+        @memcpy(self.message[0..len], text_value[0..len]);
+        self.message_len = len;
+    }
+
     pub fn text(self: *const JavaDownload) []const u8 {
         return self.message[0..self.message_len];
     }
@@ -296,6 +318,7 @@ pub const JavaDownload = struct {
 /// routine Java-discovery line used on the Home and Instances pages.
 pub const MftSearch = struct {
     mutex: mcl.io.Mutex = .{},
+    cancel_requested: std.atomic.Value(bool) = .init(false),
     active: bool = false,
     finished: bool = false,
     consumed: bool = false,
@@ -308,6 +331,13 @@ pub const MftSearch = struct {
     pub fn setMessage(self: *MftSearch, comptime fmt: []const u8, args: anytype) void {
         const formatted = std.fmt.bufPrint(&self.message, fmt, args) catch return;
         self.message_len = formatted.len;
+    }
+
+    /// Same as `setMessage`, for text that was already localized at runtime.
+    pub fn setMessageText(self: *MftSearch, text_value: []const u8) void {
+        const len = @min(text_value.len, self.message.len);
+        @memcpy(self.message[0..len], text_value[0..len]);
+        self.message_len = len;
     }
 
     pub fn text(self: *const MftSearch) []const u8 {
@@ -325,10 +355,8 @@ fn appendUniqueRuntime(
     runtimes: *std.ArrayListUnmanaged(java_mod.Runtime),
     candidate: java_mod.Runtime,
 ) !bool {
-    const candidate_dir = std.fs.path.dirname(candidate.path) orelse candidate.path;
     for (runtimes.items) |existing| {
-        const existing_dir = std.fs.path.dirname(existing.path) orelse existing.path;
-        if (std.ascii.eqlIgnoreCase(existing_dir, candidate_dir)) return false;
+        if (try java_mod.sameInstallation(allocator, existing.path, candidate.path)) return false;
     }
 
     const owned_path = try allocator.dupe(u8, candidate.path);
@@ -382,9 +410,14 @@ fn mftSearchBusy(app: *App) bool {
 fn mftCaption(app: *App, buf: []u8) []const u8 {
     app.mft_search.mutex.lock();
     defer app.mft_search.mutex.unlock();
-    if (app.mft_search.active) return "正在扫描 NTFS MFT…";
-    if (app.mft_search.message_len == 0) return "可手动扫描本机 NTFS 卷；不会在启动时运行";
-    return std.fmt.bufPrint(buf, "深度搜索：{s}", .{app.mft_search.text()}) catch app.mft_search.text();
+    if (app.mft_search.active) {
+        return if (app.mft_search.cancel_requested.load(.acquire))
+            l10n.text(app.lang, .mft_stopping_batch)
+        else
+            l10n.text(app.lang, .mft_scanning);
+    }
+    if (app.mft_search.message_len == 0) return l10n.text(app.lang, .mft_idle_hint);
+    return l10n.mftCaption(buf, app.lang, app.mft_search.text());
 }
 
 fn startMftSearch(app: *App) void {
@@ -393,11 +426,12 @@ fn startMftSearch(app: *App) void {
         app.mft_search.mutex.unlock();
         return;
     }
+    app.mft_search.cancel_requested.store(false, .release);
     app.mft_search.active = true;
     app.mft_search.finished = false;
     app.mft_search.consumed = false;
     app.mft_search.ok = false;
-    app.mft_search.setMessage("正在枚举 NTFS 卷…", .{});
+    app.mft_search.setMessageText(l10n.mftStart(app.lang));
     app.mft_search.mutex.unlock();
 
     app.logger.log(.info, "java-mft", "用户启动 NTFS MFT Java 搜索", .{});
@@ -406,7 +440,8 @@ fn startMftSearch(app: *App) void {
         app.mft_search.active = false;
         app.mft_search.finished = true;
         app.mft_search.ok = false;
-        app.mft_search.setMessage("无法启动搜索线程：{s}", .{@errorName(err)});
+        var mft_buf: [192]u8 = undefined;
+        app.mft_search.setMessageText(l10n.mftThreadFail(&mft_buf, app.lang, @errorName(err)));
         app.mft_search.mutex.unlock();
         app.invalidate();
         return;
@@ -415,14 +450,25 @@ fn startMftSearch(app: *App) void {
     app.invalidate();
 }
 
+fn requestMftSearchCancel(app: *App) void {
+    if (!mftSearchBusy(app)) return;
+    app.mft_search.cancel_requested.store(true, .release);
+    app.mft_search.mutex.lock();
+    app.mft_search.setMessageText(l10n.text(app.lang, .mft_stop_requested));
+    app.mft_search.mutex.unlock();
+    app.logger.log(.info, "java-mft", "用户请求停止 NTFS MFT Java 搜索", .{});
+    app.invalidate();
+}
+
 fn mftSearchWorkerMain(app: *App) void {
-    const result = mft.scan(app.allocator) catch |err| {
+    const result = mft.scanWithCancel(app.allocator, &app.mft_search.cancel_requested) catch |err| {
         app.mft_search.mutex.lock();
         defer app.mft_search.mutex.unlock();
         app.mft_search.active = false;
         app.mft_search.finished = true;
         app.mft_search.ok = false;
-        app.mft_search.setMessage("MFT 搜索失败：{s}", .{@errorName(err)});
+        var mft_buf: [192]u8 = undefined;
+        app.mft_search.setMessageText(l10n.mftFailed(&mft_buf, app.lang, @errorName(err)));
         return;
     };
 
@@ -433,7 +479,11 @@ fn mftSearchWorkerMain(app: *App) void {
     app.mft_search.active = false;
     app.mft_search.finished = true;
     app.mft_search.ok = true;
-    app.mft_search.setMessage("扫描完成，正在读取 release 元数据…", .{});
+    if (result.cancelled) {
+        app.mft_search.setMessageText(l10n.text(app.lang, .mft_stopped_reading));
+    } else {
+        app.mft_search.setMessageText(l10n.text(app.lang, .mft_done_reading));
+    }
 }
 
 fn logMftVolumeOutcomes(app: *App, result: *const mft.ScanResult) void {
@@ -446,6 +496,7 @@ fn logMftVolumeOutcomes(app: *App, result: *const mft.ScanResult) void {
             .partial, .candidate_limit_reached => app.logger.log(.warn, "java-mft", "卷 {c}: 部分扫描（{s}），未解析候选 {d}", .{ outcome.drive_letter, @tagName(outcome.status), outcome.unresolved_candidates }),
             .access_denied, .io_error, .malformed_data, .unsupported_record_version, .unavailable => app.logger.log(.warn, "java-mft", "卷 {c}: {s}，Win32 {d}", .{ outcome.drive_letter, @tagName(outcome.status), outcome.win32_error }),
             .unsupported_volume, .journal_unavailable => app.logger.log(.info, "java-mft", "卷 {c}: {s}", .{ outcome.drive_letter, @tagName(outcome.status) }),
+            .cancelled => app.logger.log(.info, "java-mft", "卷 {c}: 已停止枚举", .{outcome.drive_letter}),
             .not_scanned => {},
         }
     }
@@ -490,23 +541,31 @@ fn pollMftSearch(app: *App) void {
     logMftVolumeOutcomes(app, &result);
     const stats = mergeMftRuntimes(app, &result) catch |err| {
         app.mft_search.mutex.lock();
-        app.mft_search.setMessage("解析候选 Java 失败：{s}", .{@errorName(err)});
+        var mft_buf: [192]u8 = undefined;
+        app.mft_search.setMessageText(l10n.mftProbeFailed(&mft_buf, app.lang, @errorName(err)));
         app.mft_search.mutex.unlock();
         app.logger.log(.err, "java-mft", "整理搜索结果失败：{s}", .{@errorName(err)});
         app.invalidate();
         return;
     };
 
-    app.mft_search.mutex.lock();
-    app.mft_search.setMessage("完成：新增 {d} 个 Java（识别 {d}），候选 {d} 个，扫描 {d} 个卷{s}", .{
+    const completion = if (result.cancelled) l10n.text(app.lang, .mft_stopped) else l10n.text(app.lang, .mft_done);
+    var summary_buf: [256]u8 = undefined;
+    const summary = l10n.mftSummary(
+        &summary_buf,
+        app.lang,
+        completion,
         stats.added,
         stats.discovered,
         result.candidate_count,
         result.volume_count,
-        if (result.candidate_limit_reached) "；已达候选上限" else "",
-    });
+        if (result.candidate_limit_reached) l10n.text(app.lang, .mft_limit_note) else "",
+    );
+    app.mft_search.mutex.lock();
+    app.mft_search.setMessageText(summary);
     app.mft_search.mutex.unlock();
-    app.logger.log(.info, "java-mft", "MFT 搜索完成：新增 {d} 个 Java，识别 {d}，扫描 {d} 个卷", .{
+    app.logger.log(.info, "java-mft", "MFT 搜索{s}：新增 {d} 个 Java，识别 {d}，扫描 {d} 个卷", .{
+        if (result.cancelled) "已停止" else "完成",
         stats.added,
         stats.discovered,
         result.volume_count,
@@ -526,6 +585,9 @@ pub const App = struct {
     theme: Theme,
     page: Page = .home,
     hwnd: c.HWND = null,
+    /// Resolved UI language: `config.language` with `.system` mapped through
+    /// the platform's user default UI language at startup.
+    lang: l10n.Lang = .zh_cn,
 
     // Window chrome (WinUI Gallery style): a custom top bar replaces the
     // system caption, and the hamburger collapses the nav pane to icons.
@@ -621,7 +683,7 @@ pub const App = struct {
     /// first launch ran without an instance).
     running_instance: usize = std.math.maxInt(usize),
     last_stage: pipeline.Stage = .idle,
-    last_message_len: usize = 0,
+    last_event_serial: u32 = 0,
     detail_buf: [512]u8 = undefined,
     detail_len: usize = 0,
 
@@ -774,7 +836,7 @@ pub const App = struct {
                 if (index < self.version_ids.items.len) return self.version_ids.items[index];
             },
             .java, .instance_java => {
-                if (index == 0) return "跟随全局";
+                if (index == 0) return l10n.text(self.lang, .follow_global);
                 const i = index - 1;
                 if (i < self.runtimes.len) return self.runtimeShortLabel(i);
             },
@@ -938,6 +1000,7 @@ pub const App = struct {
 
     fn shutdown(self: *App) void {
         if (self.mft_worker) |thread| {
+            self.mft_search.cancel_requested.store(true, .release);
             thread.join();
             self.mft_worker = null;
         }
@@ -987,6 +1050,8 @@ pub const App = struct {
             .light => .light,
             .dark => .dark,
         };
+        // `self.config.language` already holds the request (`.system` included);
+        // only `self.lang` is resolved, so there is nothing to write back here.
         self.setConfigString(&self.config.game_root, self.dirs.root);
         self.config.memory_mb = self.memory.toInt() orelse self.config.memory_mb;
         self.config.log_level = @fromBackingInt(@intCast(@min(self.log_level, 3)));
@@ -1112,7 +1177,7 @@ pub const App = struct {
         // 主页 launch button works out of the box.
         if (self.instances.len == 0 and self.version_ids.items.len > 0) {
             const seed_version = self.preferredVersionId();
-            var created = store.create(self.allocator, "默认实例", seed_version) catch |err| {
+            var created = store.create(self.allocator, l10n.text(self.lang, .default_instance_name), seed_version) catch |err| {
                 self.logger.log(.warn, "instances", "创建默认实例失败: {s}", .{@errorName(err)});
                 return;
             };
@@ -1153,12 +1218,13 @@ pub const App = struct {
         }
         self.allocator.free(inst.name);
         inst.name = self.allocator.dupe(u8, name) catch {
-            inst.name = self.allocator.dupe(u8, "实例") catch return;
+            inst.name = self.allocator.dupe(u8, l10n.text(self.lang, .default_instance_fallback)) catch return;
             return;
         };
         store.save(self.allocator, inst) catch |err| {
             self.logger.log(.err, "instances", "重命名失败: {s}", .{@errorName(err)});
-            self.setDetail("重命名失败: {s}", .{@errorName(err)});
+            var detail_buf: [512]u8 = undefined;
+            self.setDetailText(l10n.detailRenameFailed(&detail_buf, self.lang, @errorName(err)));
             return;
         };
         self.logger.log(.info, "instances", "实例 {s} 改名为 {s}", .{ inst.id, inst.name });
@@ -1188,12 +1254,13 @@ pub const App = struct {
         const store = if (self.store) |*s| s else return;
         const version_id = self.version.slice();
         if (version_id.len == 0) {
-            self.setDetail("先输入版本号，例如 26.3", .{});
+            self.setDetailText(l10n.text(self.lang, .detail_need_version));
             return;
         }
         var created = store.create(self.allocator, version_id, version_id) catch |err| {
             self.logger.log(.err, "instances", "创建实例失败: {s}", .{@errorName(err)});
-            self.setDetail("创建实例失败: {s}", .{@errorName(err)});
+            var detail_buf: [512]u8 = undefined;
+            self.setDetailText(l10n.detailCreateFailed(&detail_buf, self.lang, @errorName(err)));
             return;
         };
         defer created.deinit(self.allocator);
@@ -1313,7 +1380,8 @@ pub const App = struct {
         defer self.allocator.free(id_copy);
         store.remove(self.allocator, id_copy) catch |err| {
             self.logger.log(.err, "instances", "删除实例失败: {s}", .{@errorName(err)});
-            self.setDetail("删除实例失败: {s}", .{@errorName(err)});
+            var detail_buf: [512]u8 = undefined;
+            self.setDetailText(l10n.detailDeleteFailed(&detail_buf, self.lang, @errorName(err)));
             return;
         };
         self.logger.log(.info, "instances", "已删除实例 {s}", .{id_copy});
@@ -1332,12 +1400,14 @@ pub const App = struct {
         const store = if (self.store) |*s| s else return;
         const inst = self.selectedInstance() orelse return;
 
-        const name = std.fmt.allocPrint(self.allocator, "{s} 副本", .{inst.name}) catch return;
+        var name_buf: [192]u8 = undefined;
+        const name = self.allocator.dupe(u8, l10n.instanceCopy(&name_buf, self.lang, inst.name)) catch return;
         defer self.allocator.free(name);
 
         var copy = store.duplicate(self.allocator, inst.id, name) catch |err| {
             self.logger.log(.err, "instances", "复制实例失败: {s}", .{@errorName(err)});
-            self.setDetail("复制实例失败: {s}", .{@errorName(err)});
+            var detail_buf: [512]u8 = undefined;
+            self.setDetailText(l10n.detailDuplicateFailed(&detail_buf, self.lang, @errorName(err)));
             return;
         };
         defer copy.deinit(self.allocator);
@@ -1418,12 +1488,12 @@ pub const App = struct {
         // Version first: the path is what gets elided, so the important part must
         // survive truncation.
         const required = self.requiredJavaMajor() orelse 0;
-        self.java_line = if (required > 0 and runtime.major < required)
-            std.fmt.allocPrint(self.allocator, "Java {d}（低于 {s} 需要的 {d}）· {s}", .{
-                runtime.major, self.version.slice(), required, runtime.path,
-            }) catch ""
+        var java_buf: [192]u8 = undefined;
+        const line = if (required > 0 and runtime.major < required)
+            l10n.javaBehind(&java_buf, self.lang, runtime.major, self.version.slice(), required, runtime.path)
         else
-            std.fmt.allocPrint(self.allocator, "Java {d} · {s}", .{ runtime.major, runtime.path }) catch "";
+            l10n.javaLine(&java_buf, runtime.major, runtime.path);
+        self.java_line = self.allocator.dupe(u8, line) catch "";
         self.logger.log(.info, "java", "使用 Java {d}: {s}", .{ runtime.major, runtime.path });
     }
 
@@ -1433,7 +1503,8 @@ pub const App = struct {
     fn detectJava(self: *App) !void {
         if (self.java_line.len > 0) self.allocator.free(self.java_line);
         var java = java_mod.find(self.allocator, self.requiredJavaMajor()) catch |err| {
-            self.java_line = try std.fmt.allocPrint(self.allocator, "未找到可用的 Java（{s}）", .{@errorName(err)});
+            var java_buf: [192]u8 = undefined;
+            self.java_line = try self.allocator.dupe(u8, l10n.javaMissing(&java_buf, self.lang, @errorName(err)));
             self.java_major = 0;
             return;
         };
@@ -1460,7 +1531,8 @@ pub const App = struct {
         // Nothing enumerable on disk: fall back to PATH / JAVA_HOME / MCL_JAVA.
         if (self.java_line.len > 0) self.allocator.free(self.java_line);
         var java = java_mod.find(self.allocator, self.requiredJavaMajor()) catch |err| {
-            self.java_line = try std.fmt.allocPrint(self.allocator, "未找到可用的 Java（{s}）", .{@errorName(err)});
+            var java_buf: [192]u8 = undefined;
+            self.java_line = try self.allocator.dupe(u8, l10n.javaMissing(&java_buf, self.lang, @errorName(err)));
             self.java_major = 0;
             return;
         };
@@ -1507,12 +1579,14 @@ pub const App = struct {
             const percent: u32 = if (self.java_download.total_bytes == 0) 0 else @intCast(
                 @min(self.java_download.done_bytes * 100 / self.java_download.total_bytes, 100),
             );
-            return std.fmt.bufPrint(buf, "正在下载 {s}：{d}% · {d}/{d} 个文件", .{
+            return l10n.javaProgress(
+                buf,
+                self.lang,
                 self.java_download.component,
                 percent,
                 self.java_download.done_files,
                 self.java_download.total_files,
-            }) catch self.java_download.text();
+            );
         }
         return self.java_line;
     }
@@ -1594,7 +1668,8 @@ pub const App = struct {
             self.java_download.active = false;
             self.java_download.finished = true;
             self.java_download.ok = false;
-            self.java_download.setMessage("获取清单失败: {s}", .{@errorName(err)});
+            var java_err_buf: [192]u8 = undefined;
+            self.java_download.setMessageText(l10n.javaManifestFail(&java_err_buf, self.lang, @errorName(err)));
             return;
         };
         defer plan.deinit();
@@ -1615,7 +1690,8 @@ pub const App = struct {
             self.java_download.active = false;
             self.java_download.finished = true;
             self.java_download.ok = false;
-            self.java_download.setMessage("下载失败: {s}", .{@errorName(err)});
+            var java_err_buf: [192]u8 = undefined;
+            self.java_download.setMessageText(l10n.javaDownloadFail(&java_err_buf, self.lang, @errorName(err)));
             return;
         };
         defer result.deinit(allocator);
@@ -1628,7 +1704,7 @@ pub const App = struct {
         const path = result.java_path;
         self.java_download.java_path_len = @min(path.len, self.java_download.java_path.len);
         @memcpy(self.java_download.java_path[0..self.java_download.java_path_len], path[0..self.java_download.java_path_len]);
-        self.java_download.setMessage("安装完成", .{});
+        self.java_download.setMessageText(l10n.text(self.lang, .java_install_done));
     }
 
     fn onJavaInstallProgress(ctx: *anyopaque, done_files: usize, total_files: usize, done_bytes: u64, total_bytes: u64) void {
@@ -1925,7 +2001,7 @@ pub const App = struct {
                 .pressed = sameHit(self.pressed, .{ .nav = page }),
                 .text_alpha = label_alpha,
             };
-            widgets.navItem(r, &self.theme, rect, page.icon(), if (show_labels) page.title() else "", state, u);
+            widgets.navItem(r, &self.theme, rect, page.icon(), if (show_labels) page.title(self.lang) else "", state, u);
             self.pushHit(rect, .{ .nav = page });
             y += tokens.sizes.nav_item_height * u + 2 * u;
         }
@@ -1944,13 +2020,13 @@ pub const App = struct {
             .text_alpha = label_alpha,
             .icon_spin = self.gearSpinFraction(now),
         };
-        widgets.navItem(r, &self.theme, footer_rect, footer_page.icon(), if (show_labels) footer_page.title() else "", footer_state, u);
+        widgets.navItem(r, &self.theme, footer_rect, footer_page.icon(), if (show_labels) footer_page.title(self.lang) else "", footer_state, u);
         self.pushHit(footer_rect, .{ .nav = footer_page });
 
         if (show_labels) {
             // Footer: installed version count, above the settings row.
             var footer_buf: [64]u8 = undefined;
-            const footer = std.fmt.bufPrint(&footer_buf, "已安装 {d} 个 26.x 版本", .{self.version_ids.items.len}) catch "";
+            const footer = l10n.footerInstalled(&footer_buf, self.lang, self.version_ids.items.len);
             widgets.label(
                 r,
                 &self.theme,
@@ -1994,7 +2070,7 @@ pub const App = struct {
             r,
             &self.theme,
             .{ .x = content.x, .y = content.y + 4 * u, .w = content.w * 0.5, .h = title_h },
-            self.page.title(),
+            self.page.title(self.lang),
             tokens.typography.title,
             theme_mod.color(p.text_primary),
             u,
@@ -2004,7 +2080,7 @@ pub const App = struct {
             r,
             &self.theme,
             .{ .x = content.x + content.w * 0.5, .y = content.y + 4 * u, .w = content.w * 0.5, .h = title_h },
-            self.page.subtitle(),
+            self.page.subtitle(self.lang),
             tokens.typography.body,
             theme_mod.color(p.text_tertiary),
             u,
@@ -2116,25 +2192,25 @@ pub const App = struct {
         widgets.card(r, &self.theme, launch_card, u, false);
         const inner = launch_card.inset(20 * u);
 
-        self.cardTitle(r, .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 22 * u }, "启动游戏", u);
+        self.cardTitle(r, .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 22 * u }, l10n.text(self.lang, .card_launch), u);
 
         const label_w = 76 * u;
         const field_h = tokens.sizes.control_height * u;
         var y = inner.y + 32 * u;
 
-        self.formLabel(r, .{ .x = inner.x, .y = y, .w = label_w, .h = field_h }, "用户名", u);
+        self.formLabel(r, .{ .x = inner.x, .y = y, .w = label_w, .h = field_h }, l10n.text(self.lang, .label_username), u);
         const user_rect = Rect{ .x = inner.x + label_w, .y = y, .w = inner.w - label_w, .h = field_h };
-        widgets.textBox(r, &self.theme, user_rect, self.username.slice(), "离线用户名", if (self.focus == .username and self.caret_on) self.username.caret else null, .{
+        widgets.textBox(r, &self.theme, user_rect, self.username.slice(), l10n.text(self.lang, .placeholder_username), if (self.focus == .username and self.caret_on) self.username.caret else null, .{
             .focused = self.focus == .username,
             .hovered = sameHit(self.hot, .username),
         }, u);
         self.pushHit(user_rect, .username);
         y += field_h + gap;
 
-        self.formLabel(r, .{ .x = inner.x, .y = y, .w = label_w, .h = field_h }, "游戏版本", u);
+        self.formLabel(r, .{ .x = inner.x, .y = y, .w = label_w, .h = field_h }, l10n.text(self.lang, .label_version), u);
         const version_rect = Rect{ .x = inner.x + label_w, .y = y, .w = inner.w - label_w, .h = field_h };
         const version_open = self.flyout == .version;
-        widgets.comboBox(r, &self.theme, version_rect, self.version.slice(), "选择版本", .{
+        widgets.comboBox(r, &self.theme, version_rect, self.version.slice(), l10n.text(self.lang, .placeholder_version), .{
             .hovered = sameHit(self.hot, .version) and !version_open,
             .pressed = version_open,
             .focused = version_open,
@@ -2146,7 +2222,7 @@ pub const App = struct {
         const busy = self.running and !self.progress.finished;
         const game_running = self.game_pid != 0;
         const launch_rect = Rect{ .x = inner.x, .y = y, .w = 120 * u, .h = field_h };
-        widgets.button(r, &self.theme, launch_rect, "启动游戏", .accent, .{
+        widgets.button(r, &self.theme, launch_rect, l10n.text(self.lang, .btn_launch), .accent, .{
             .hovered = sameHit(self.hot, .launch),
             .pressed = sameHit(self.pressed, .launch),
             .disabled = busy or game_running or self.username.slice().len == 0 or self.version.slice().len == 0,
@@ -2154,7 +2230,7 @@ pub const App = struct {
         self.pushHit(launch_rect, .launch);
 
         const cancel_rect = Rect{ .x = launch_rect.right() + 8 * u, .y = y, .w = 96 * u, .h = field_h };
-        widgets.button(r, &self.theme, cancel_rect, if (game_running) "结束游戏" else "取消", .standard, .{
+        widgets.button(r, &self.theme, cancel_rect, if (game_running) l10n.text(self.lang, .btn_stop_game) else l10n.text(self.lang, .btn_cancel), .standard, .{
             .hovered = sameHit(self.hot, .cancel),
             .pressed = sameHit(self.pressed, .cancel),
             .disabled = !(busy or game_running),
@@ -2193,12 +2269,12 @@ pub const App = struct {
         const env_card = Rect{ .x = body.x, .y = launch_card.bottom() + gap, .w = card_w, .h = 132 * u };
         widgets.card(r, &self.theme, env_card, u, false);
         const env = env_card.inset(20 * u);
-        self.cardTitle(r, .{ .x = env.x, .y = env.y, .w = env.w, .h = 22 * u }, "运行环境", u);
+        self.cardTitle(r, .{ .x = env.x, .y = env.y, .w = env.w, .h = 22 * u }, l10n.text(self.lang, .card_env), u);
 
         const rows = [_]struct { key: []const u8, value: []const u8 }{
-            .{ .key = "Java 版本", .value = self.java_line },
-            .{ .key = "内存", .value = self.memoryLabel() },
-            .{ .key = "游戏目录", .value = self.dirs.root },
+            .{ .key = l10n.text(self.lang, .env_java), .value = self.java_line },
+            .{ .key = l10n.text(self.lang, .env_memory), .value = self.memoryLabel() },
+            .{ .key = l10n.text(self.lang, .env_dir), .value = self.dirs.root },
         };
         var row_y = env.y + 28 * u;
         for (rows) |row| {
@@ -2227,7 +2303,7 @@ pub const App = struct {
         const list_card = Rect{ .x = body.x, .y = body.y, .w = list_w, .h = body.h };
         widgets.card(r, &self.theme, list_card, u, false);
         const list_inner = list_card.inset(12 * u);
-        self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w, .h = 22 * u }, "已安装版本", u);
+        self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w, .h = 22 * u }, l10n.text(self.lang, .card_versions), u);
 
         const rows_area = Rect{
             .x = list_inner.x,
@@ -2243,7 +2319,7 @@ pub const App = struct {
                 r,
                 &self.theme,
                 rows_area,
-                "在游戏目录下没有找到 26.x 版本",
+                l10n.text(self.lang, .versions_empty),
                 tokens.typography.body,
                 theme_mod.color(p.text_tertiary),
                 u,
@@ -2294,7 +2370,7 @@ pub const App = struct {
                 r,
                 &self.theme,
                 .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 32 * u },
-                "（没有版本）",
+                l10n.text(self.lang, .versions_none),
                 tokens.typography.subtitle,
                 theme_mod.color(p.text_primary),
                 u,
@@ -2323,11 +2399,11 @@ pub const App = struct {
         var size_buf: [64]u8 = undefined;
         const jar_size: []const u8 = if (mcl.io_fs.cwd().statFile(jar_path)) |stat| blk: {
             break :blk std.fmt.bufPrint(&size_buf, "{d:.1} MiB", .{@as(f64, @floatFromInt(stat.size)) / (1024.0 * 1024.0)}) catch "—";
-        } else |_| "未下载";
+        } else |_| l10n.text(self.lang, .status_undownloaded);
 
         const rows = [_]struct { label: []const u8, value: []const u8 }{
-            .{ .label = "目录", .value = json_path },
-            .{ .label = "客户端 jar", .value = jar_size },
+            .{ .label = l10n.text(self.lang, .prop_dir), .value = json_path },
+            .{ .label = l10n.text(self.lang, .prop_client_jar), .value = jar_size },
             .{ .label = "Java", .value = self.java_line },
         };
         var y = inner.y + 40 * u;
@@ -2361,10 +2437,10 @@ pub const App = struct {
             style: widgets.ButtonStyle,
             disabled: bool,
         }{
-            .{ .label = "启动游戏", .hit = .version_launch, .style = .accent, .disabled = busy },
-            .{ .label = "校验并修复", .hit = .version_verify, .style = .standard, .disabled = busy },
-            .{ .label = "新建实例", .hit = .version_new_instance, .style = .standard, .disabled = false },
-            .{ .label = "打开目录", .hit = .version_folder, .style = .standard, .disabled = false },
+            .{ .label = l10n.text(self.lang, .btn_launch), .hit = .version_launch, .style = .accent, .disabled = busy },
+            .{ .label = l10n.text(self.lang, .btn_verify), .hit = .version_verify, .style = .standard, .disabled = busy },
+            .{ .label = l10n.text(self.lang, .btn_new_instance), .hit = .version_new_instance, .style = .standard, .disabled = false },
+            .{ .label = l10n.text(self.lang, .btn_open_dir), .hit = .version_folder, .style = .standard, .disabled = false },
         };
         const version_gap = 8 * u;
         const action_w = (inner.w - version_gap * @as(f32, @floatFromInt(version_actions.len - 1))) / @as(f32, @floatFromInt(version_actions.len));
@@ -2393,8 +2469,8 @@ pub const App = struct {
 
         const new_w = 64 * u;
         const new_rect = Rect{ .x = list_inner.right() - new_w, .y = list_inner.y + 1 * u, .w = new_w, .h = 26 * u };
-        self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w - new_w - 8 * u, .h = 22 * u }, "实例", u);
-        widgets.button(r, &self.theme, new_rect, "新建", .standard, .{
+        self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w - new_w - 8 * u, .h = 22 * u }, l10n.text(self.lang, .card_instances), u);
+        widgets.button(r, &self.theme, new_rect, l10n.text(self.lang, .btn_new), .standard, .{
             .hovered = sameHit(self.hot, .instance_new),
             .disabled = busy or self.version.slice().len == 0,
         }, u);
@@ -2414,7 +2490,7 @@ pub const App = struct {
                 r,
                 &self.theme,
                 rows_area,
-                "还没有实例：在主页填好版本后点“新建”",
+                l10n.text(self.lang, .instances_empty),
                 tokens.typography.body,
                 theme_mod.color(p.text_tertiary),
                 u,
@@ -2444,7 +2520,7 @@ pub const App = struct {
                 var subtitle_buf: [192]u8 = undefined;
                 const subtitle = std.fmt.bufPrint(&subtitle_buf, "{s} · {s}", .{
                     inst.version_id,
-                    if (std.mem.eql(u8, inst.id, self.config.selected_instance)) "默认" else "已隔离",
+                    if (std.mem.eql(u8, inst.id, self.config.selected_instance)) l10n.text(self.lang, .badge_default) else l10n.text(self.lang, .badge_isolated),
                 }) catch "";
                 widgets.label(
                     r,
@@ -2462,7 +2538,7 @@ pub const App = struct {
                         r,
                         &self.theme,
                         .{ .x = rect.right() - 64 * u, .y = rect.y + 7 * u, .w = 52 * u, .h = 18 * u },
-                        "运行中",
+                        l10n.text(self.lang, .badge_running),
                         .attention,
                         u,
                     );
@@ -2488,7 +2564,7 @@ pub const App = struct {
             // user expects to do in place, so it should not cost a dialog.
             const name_rect = Rect{ .x = inner.x, .y = inner.y - 6 * u, .w = @min(inner.w, 380 * u), .h = 34 * u };
             const focused = self.focus == .instance_name;
-            widgets.textBox(r, &self.theme, name_rect, self.instance_name.slice(), "实例名称", if (focused) self.instance_name.caret else null, .{
+            widgets.textBox(r, &self.theme, name_rect, self.instance_name.slice(), l10n.text(self.lang, .placeholder_instance_name), if (focused) self.instance_name.caret else null, .{
                 .focused = focused,
                 .hovered = sameHit(self.hot, .instance_name),
             }, u);
@@ -2498,7 +2574,7 @@ pub const App = struct {
                 r,
                 &self.theme,
                 .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 32 * u },
-                "（没有实例）",
+                l10n.text(self.lang, .detail_none),
                 tokens.typography.subtitle,
                 theme_mod.color(p.text_primary),
                 u,
@@ -2530,14 +2606,14 @@ pub const App = struct {
                 self.memoryLabel())
         else
             self.memoryLabel();
-        const java_text = if (inst) |it| (if (it.java_path.len > 0) it.java_path else "跟随全局") else "跟随全局";
-        const check_text = if (inst) |it| (if (it.check_assets) "启动时校验" else "跳过") else "启动时校验";
+        const java_text = if (inst) |it| (if (it.java_path.len > 0) it.java_path else l10n.text(self.lang, .follow_global)) else l10n.text(self.lang, .follow_global);
+        const check_text = if (inst) |it| (if (it.check_assets) l10n.text(self.lang, .check_on) else l10n.text(self.lang, .check_off)) else l10n.text(self.lang, .check_on);
 
         var row_y = inner.y + 80 * u;
         const small_h = 22 * u;
 
         // 版本 — read-only, the instance is bound to one version id.
-        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "版本", u);
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, l10n.text(self.lang, .label_version), u);
         self.labelElided(
             r,
             .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = small_h },
@@ -2554,7 +2630,7 @@ pub const App = struct {
         if (inst != null) {
             const inst_java_open = self.flyout == .instance_java;
             const inst_java_rect = Rect{ .x = inner.x + 76 * u, .y = row_y - 5 * u, .w = inner.w - 76 * u, .h = small_h + 10 * u };
-            widgets.comboBox(r, &self.theme, inst_java_rect, java_text, "跟随全局", .{
+            widgets.comboBox(r, &self.theme, inst_java_rect, java_text, l10n.text(self.lang, .follow_global), .{
                 .hovered = sameHit(self.hot, .instance_java_pick) and !inst_java_open,
                 .pressed = inst_java_open,
                 .focused = inst_java_open,
@@ -2574,7 +2650,7 @@ pub const App = struct {
         row_y += 24 * u;
 
         // 内存 — per-instance override of the global value.
-        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "内存", u);
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, l10n.text(self.lang, .env_memory), u);
         self.labelElided(
             r,
             .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u - 72 * u, .h = small_h },
@@ -2601,7 +2677,7 @@ pub const App = struct {
         row_y += 24 * u;
 
         // 资源校验 — toggles per instance.
-        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "资源校验", u);
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, l10n.text(self.lang, .label_check), u);
         self.labelElided(
             r,
             .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u - 72 * u, .h = small_h },
@@ -2612,7 +2688,7 @@ pub const App = struct {
         );
         if (inst != null) {
             const toggle = Rect{ .x = inner.right() - 68 * u, .y = row_y, .w = 66 * u, .h = small_h };
-            widgets.button(r, &self.theme, toggle, "切换", .subtle, .{
+            widgets.button(r, &self.theme, toggle, l10n.text(self.lang, .btn_toggle), .subtle, .{
                 .hovered = sameHit(self.hot, .instance_check),
                 .disabled = busy,
             }, u);
@@ -2621,11 +2697,11 @@ pub const App = struct {
         row_y += 28 * u;
 
         // JVM 参数 — per-instance extra arguments; empty means "use the global set".
-        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = 28 * u }, "JVM 参数", u);
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = 28 * u }, l10n.text(self.lang, .label_inst_jvm), u);
         if (inst != null) {
             const jvm_rect = Rect{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = 28 * u };
             const jvm_focused = self.focus == .instance_jvm;
-            widgets.textBox(r, &self.theme, jvm_rect, self.instance_jvm.slice(), "沿用全局（例如 -XX:+UseG1GC）", if (jvm_focused) self.instance_jvm.caret else null, .{
+            widgets.textBox(r, &self.theme, jvm_rect, self.instance_jvm.slice(), l10n.text(self.lang, .placeholder_inst_jvm), if (jvm_focused) self.instance_jvm.caret else null, .{
                 .focused = jvm_focused,
                 .hovered = sameHit(self.hot, .instance_jvm),
             }, u);
@@ -2646,8 +2722,8 @@ pub const App = struct {
             style: widgets.ButtonStyle,
             disabled: bool,
         }{
-            .{ .label = "启动此实例", .hit = .instance_launch, .style = .accent, .disabled = busy or inst == null },
-            .{ .label = "校验并修复", .hit = .instance_verify, .style = .standard, .disabled = busy or inst == null },
+            .{ .label = l10n.text(self.lang, .btn_start_instance), .hit = .instance_launch, .style = .accent, .disabled = busy or inst == null },
+            .{ .label = l10n.text(self.lang, .btn_verify), .hit = .instance_verify, .style = .standard, .disabled = busy or inst == null },
         };
         const half_w = (inner.w - gap_between) / 2;
         for (primary, 0..) |action, index| {
@@ -2669,10 +2745,10 @@ pub const App = struct {
             hit: Hit,
             disabled: bool,
         }{
-            .{ .label = "打开目录", .hit = .instance_folder, .disabled = inst == null },
-            .{ .label = "复制", .hit = .instance_duplicate, .disabled = inst == null or busy },
-            .{ .label = "设为默认", .hit = .instance_default, .disabled = inst == null },
-            .{ .label = "删除", .hit = .instance_delete, .disabled = inst == null or busy },
+            .{ .label = l10n.text(self.lang, .btn_open_dir), .hit = .instance_folder, .disabled = inst == null },
+            .{ .label = l10n.text(self.lang, .btn_duplicate), .hit = .instance_duplicate, .disabled = inst == null or busy },
+            .{ .label = l10n.text(self.lang, .btn_set_default), .hit = .instance_default, .disabled = inst == null },
+            .{ .label = l10n.text(self.lang, .btn_delete), .hit = .instance_delete, .disabled = inst == null or busy },
         };
         const slot_w = (inner.w - gap_between * @as(f32, @floatFromInt(secondary.len - 1))) / @as(f32, @floatFromInt(secondary.len));
         var secondary_x = inner.x;
@@ -2701,13 +2777,29 @@ pub const App = struct {
         const look = Rect{ .x = body.x, .y = body.y, .w = left_w, .h = 156 * u };
         widgets.card(r, &self.theme, look, u, false);
         const look_inner = look.inset(20 * u);
-        self.cardTitle(r, .{ .x = look_inner.x, .y = look_inner.y, .w = look_inner.w, .h = 22 * u }, "外观", u);
+        self.cardTitle(r, .{ .x = look_inner.x, .y = look_inner.y, .w = look_inner.w, .h = 22 * u }, l10n.text(self.lang, .card_look), u);
 
-        self.formLabel(r, .{ .x = look_inner.x, .y = look_inner.y + 32 * u, .w = 76 * u, .h = 32 * u }, "主题", u);
+        // Accent preview lives in the header so the body keeps two control rows.
+        const swatch = Rect{ .x = look_inner.right() - 92 * u, .y = look_inner.y + 1 * u, .w = 20 * u, .h = 20 * u };
+        r.fillRound(swatch, 4 * u, theme_mod.color(p.accent.base));
+        var accent_buf: [32]u8 = undefined;
+        const accent_text = l10n.accentSwatch(&accent_buf, self.lang, @as(u24, @intCast((@as(u32, self.theme.accent.r) << 16) | (@as(u32, self.theme.accent.g) << 8) | self.theme.accent.b)));
+        widgets.label(
+            r,
+            &self.theme,
+            .{ .x = swatch.right() + 8 * u, .y = swatch.y, .w = 64 * u, .h = 20 * u },
+            accent_text,
+            tokens.typography.caption,
+            theme_mod.color(p.text_secondary),
+            u,
+            .left,
+        );
+
+        self.formLabel(r, .{ .x = look_inner.x, .y = look_inner.y + 32 * u, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .label_theme), u);
         const theme_requests = [_]struct { request: theme_mod.Request, label: []const u8 }{
-            .{ .request = .system, .label = "跟随系统" },
-            .{ .request = .light, .label = "浅色" },
-            .{ .request = .dark, .label = "深色" },
+            .{ .request = .system, .label = l10n.text(self.lang, .theme_system) },
+            .{ .request = .light, .label = l10n.text(self.lang, .theme_light) },
+            .{ .request = .dark, .label = l10n.text(self.lang, .theme_dark) },
         };
         var x = look_inner.x + 76 * u;
         const theme_row_w = @max(@min((look_inner.w - 76 * u - 16 * u) / 3, 110 * u), 64 * u);
@@ -2731,30 +2823,44 @@ pub const App = struct {
             x += theme_row_w + 8 * u;
         }
 
-        // accent swatch
-        const swatch = Rect{ .x = look_inner.x, .y = look_inner.y + 76 * u, .w = 24 * u, .h = 24 * u };
-        r.fillRound(swatch, 4 * u, theme_mod.color(p.accent.base));
-        var accent_buf: [32]u8 = undefined;
-        const accent_text = std.fmt.bufPrint(&accent_buf, "强调色 #{X:0>6}", .{@as(u24, @intCast((@as(u32, self.theme.accent.r) << 16) | (@as(u32, self.theme.accent.g) << 8) | self.theme.accent.b))}) catch "";
-        widgets.label(
-            r,
-            &self.theme,
-            .{ .x = swatch.right() + 10 * u, .y = swatch.y, .w = look_inner.w - 40 * u, .h = 24 * u },
-            accent_text,
-            tokens.typography.caption,
-            theme_mod.color(p.text_secondary),
-            u,
-            .left,
-        );
+        // language
+        self.formLabel(r, .{ .x = look_inner.x, .y = look_inner.y + 72 * u, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .label_language), u);
+        const language_requests = [_]struct { request: config_mod.Language, label: []const u8 }{
+            .{ .request = .system, .label = l10n.text(self.lang, .lang_system) },
+            .{ .request = .zh_cn, .label = l10n.text(self.lang, .lang_zh) },
+            .{ .request = .en_us, .label = l10n.text(self.lang, .lang_en) },
+        };
+        const language_row_w = @max(@min((look_inner.w - 76 * u - 16 * u) / 3, 110 * u), 64 * u);
+        var lang_x = look_inner.x + 76 * u;
+        for (language_requests) |entry| {
+            const rect = Rect{ .x = lang_x, .y = look_inner.y + 72 * u, .w = language_row_w, .h = 32 * u };
+            const checked = self.config.language == entry.request;
+            widgets.radio(r, &self.theme, rect, checked, .{
+                .hovered = sameHit(self.hot, .{ .language = entry.request }),
+                .pressed = sameHit(self.pressed, .{ .language = entry.request }),
+            }, u);
+            widgets.label(
+                r,
+                &self.theme,
+                .{ .x = rect.x + 28 * u, .y = rect.y, .w = rect.w - 28 * u, .h = rect.h },
+                entry.label,
+                tokens.typography.body,
+                theme_mod.color(if (checked) p.text_primary else p.text_secondary),
+                u,
+                .left,
+            );
+            self.pushHit(rect, .{ .language = entry.request });
+            lang_x += language_row_w + 8 * u;
+        }
 
         // ---- account
         const account = Rect{ .x = body.x, .y = look.bottom() + gap, .w = left_w, .h = 104 * u };
         widgets.card(r, &self.theme, account, u, false);
         const acc_inner = account.inset(20 * u);
-        self.cardTitle(r, .{ .x = acc_inner.x, .y = acc_inner.y, .w = acc_inner.w, .h = 22 * u }, "账户", u);
-        self.formLabel(r, .{ .x = acc_inner.x, .y = acc_inner.y + 30 * u, .w = 76 * u, .h = 32 * u }, "用户名", u);
+        self.cardTitle(r, .{ .x = acc_inner.x, .y = acc_inner.y, .w = acc_inner.w, .h = 22 * u }, l10n.text(self.lang, .card_account), u);
+        self.formLabel(r, .{ .x = acc_inner.x, .y = acc_inner.y + 30 * u, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .label_username), u);
         const user_rect = Rect{ .x = acc_inner.x + 76 * u, .y = acc_inner.y + 30 * u, .w = acc_inner.w - 76 * u, .h = 32 * u };
-        widgets.textBox(r, &self.theme, user_rect, self.username.slice(), "离线用户名", if (self.focus == .username and self.caret_on) self.username.caret else null, .{
+        widgets.textBox(r, &self.theme, user_rect, self.username.slice(), l10n.text(self.lang, .placeholder_username), if (self.focus == .username and self.caret_on) self.username.caret else null, .{
             .focused = self.focus == .username,
             .hovered = sameHit(self.hot, .username),
         }, u);
@@ -2764,9 +2870,9 @@ pub const App = struct {
         const game = Rect{ .x = body.x, .y = account.bottom() + gap, .w = left_w, .h = 236 * u };
         widgets.card(r, &self.theme, game, u, false);
         const game_inner = game.inset(20 * u);
-        self.cardTitle(r, .{ .x = game_inner.x, .y = game_inner.y, .w = game_inner.w, .h = 22 * u }, "游戏", u);
+        self.cardTitle(r, .{ .x = game_inner.x, .y = game_inner.y, .w = game_inner.w, .h = 22 * u }, l10n.text(self.lang, .card_game), u);
 
-        self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 30 * u, .w = 76 * u, .h = 32 * u }, "游戏目录", u);
+        self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 30 * u, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .env_dir), u);
         const root_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 30 * u, .w = game_inner.w - 76 * u, .h = 32 * u };
         widgets.textBox(r, &self.theme, root_rect, self.game_root.slice(), "…\\.minecraft", if (self.focus == .game_root and self.caret_on) self.game_root.caret else null, .{
             .focused = self.focus == .game_root,
@@ -2774,7 +2880,7 @@ pub const App = struct {
         }, u);
         self.pushHit(root_rect, .game_root);
 
-        self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 74 * u, .w = 76 * u, .h = 32 * u }, "内存 (MB)", u);
+        self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 74 * u, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .label_memory_mb), u);
         // NumberBox pattern: the text field carries two attached spin buttons.
         const mem_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 74 * u, .w = 160 * u, .h = 32 * u };
         widgets.textBox(r, &self.theme, mem_rect, self.memory.slice(), "2048", if (self.focus == .memory and self.caret_on) self.memory.caret else null, .{
@@ -2809,8 +2915,8 @@ pub const App = struct {
         self.pushHit(inc_rect, .memory_inc);
 
         const jvm_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 158 * u, .w = game_inner.w - 76 * u, .h = 32 * u };
-        self.formLabel(r, .{ .x = game_inner.x, .y = jvm_rect.y, .w = 76 * u, .h = 32 * u }, "全局 JVM", u);
-        widgets.textBox(r, &self.theme, jvm_rect, self.jvm_args.slice(), "例如 -XX:+UseG1GC", if (self.focus == .jvm_args and self.caret_on) self.jvm_args.caret else null, .{
+        self.formLabel(r, .{ .x = game_inner.x, .y = jvm_rect.y, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .label_global_jvm), u);
+        widgets.textBox(r, &self.theme, jvm_rect, self.jvm_args.slice(), l10n.text(self.lang, .placeholder_jvm), if (self.focus == .jvm_args and self.caret_on) self.jvm_args.caret else null, .{
             .focused = self.focus == .jvm_args,
             .hovered = sameHit(self.hot, .jvm_args),
         }, u);
@@ -2825,7 +2931,7 @@ pub const App = struct {
             r,
             &self.theme,
             .{ .x = check_rect.x + 28 * u, .y = check_rect.y, .w = 200 * u, .h = 28 * u },
-            "启动前校验资源文件",
+            l10n.text(self.lang, .check_verify_assets),
             tokens.typography.body,
             theme_mod.color(p.text_secondary),
             u,
@@ -2838,7 +2944,7 @@ pub const App = struct {
         const java_card = Rect{ .x = right_x, .y = body.y, .w = left_w, .h = 220 * u };
         widgets.card(r, &self.theme, java_card, u, false);
         const java_inner = java_card.inset(20 * u);
-        self.cardTitle(r, .{ .x = java_inner.x, .y = java_inner.y, .w = java_inner.w - 28 * u, .h = 22 * u }, "Java 运行时", u);
+        self.cardTitle(r, .{ .x = java_inner.x, .y = java_inner.y, .w = java_inner.w - 28 * u, .h = 22 * u }, l10n.text(self.lang, .card_java), u);
         // A determinate ring while the Mojang runtime downloads.
         const ring_busy = self.javaDownloadBusy();
         if (ring_busy) {
@@ -2873,22 +2979,30 @@ pub const App = struct {
             theme_mod.color(p.text_tertiary),
             u,
         );
-        const mft_busy = mftSearchBusy(self) or self.mft_worker != null;
+        const mft_active = mftSearchBusy(self);
+        const mft_pending = self.mft_worker != null;
+        const mft_stopping = self.mft_search.cancel_requested.load(.acquire);
         const mft_search_rect = Rect{ .x = java_inner.x, .y = java_inner.y + 100 * u, .w = 188 * u, .h = 32 * u };
-        widgets.button(r, &self.theme, mft_search_rect, if (mft_busy) "搜索中…" else "扫描全部 NTFS（MFT）", .standard, .{
+        const mft_button_label = if (mft_active)
+            (if (mft_stopping) l10n.text(self.lang, .btn_stopping) else l10n.text(self.lang, .btn_stop_scan))
+        else if (mft_pending)
+            l10n.text(self.lang, .btn_collect)
+        else
+            l10n.text(self.lang, .btn_scan_mft);
+        widgets.button(r, &self.theme, mft_search_rect, mft_button_label, .standard, .{
             .hovered = sameHit(self.hot, .java_mft_search),
-            .disabled = mft_busy,
+            .disabled = mft_pending and (!mft_active or mft_stopping),
         }, u);
         self.pushHit(mft_search_rect, .java_mft_search);
 
         const refind_rect = Rect{ .x = java_inner.right() - 120 * u, .y = java_inner.bottom() - 32 * u, .w = 120 * u, .h = 32 * u };
-        widgets.button(r, &self.theme, refind_rect, "重新检测", .standard, .{ .hovered = sameHit(self.hot, .refind_java) }, u);
+        widgets.button(r, &self.theme, refind_rect, l10n.text(self.lang, .btn_refind), .standard, .{ .hovered = sameHit(self.hot, .refind_java) }, u);
         self.pushHit(refind_rect, .refind_java);
 
         // Runtime picker: a WinUI ComboBox whose flyout lists every detected
         // runtime; the choice is persisted as config.java_path.
         const java_open = self.flyout == .java;
-        var combo_label: []const u8 = "未检测到 Java";
+        var combo_label: []const u8 = l10n.text(self.lang, .placeholder_no_java);
         if (self.runtime_index < self.runtimes.len) {
             combo_label = self.runtimeShortLabel(self.runtime_index);
         }
@@ -2898,9 +3012,9 @@ pub const App = struct {
             const busy = self.javaDownloadBusy();
             var label_buf: [32]u8 = undefined;
             const text = if (busy)
-                "下载中…"
+                l10n.text(self.lang, .btn_downloading)
             else
-                std.fmt.bufPrint(&label_buf, "下载 Java {d}", .{self.requiredJavaMajor() orelse 0}) catch "下载 Java";
+                l10n.downloadJava(&label_buf, self.lang, self.requiredJavaMajor() orelse 0);
             const download_rect = Rect{ .x = refind_rect.x - 8 * u - 116 * u, .y = refind_rect.y, .w = 116 * u, .h = 32 * u };
             widgets.button(r, &self.theme, download_rect, text, .accent, .{
                 .hovered = sameHit(self.hot, .java_download),
@@ -2910,7 +3024,7 @@ pub const App = struct {
             combo_right = download_rect.x - 8 * u;
         }
         const java_combo_rect = Rect{ .x = java_inner.x, .y = refind_rect.y, .w = combo_right - java_inner.x, .h = 32 * u };
-        widgets.comboBox(r, &self.theme, java_combo_rect, combo_label, "选择运行时", .{
+        widgets.comboBox(r, &self.theme, java_combo_rect, combo_label, l10n.text(self.lang, .placeholder_pick_runtime), .{
             .hovered = sameHit(self.hot, .java_pick) and !java_open,
             .pressed = java_open,
             .focused = java_open,
@@ -2923,14 +3037,14 @@ pub const App = struct {
         const diag = Rect{ .x = right_x, .y = java_card.bottom() + gap, .w = left_w, .h = 172 * u };
         widgets.card(r, &self.theme, diag, u, false);
         const diag_inner = diag.inset(20 * u);
-        self.cardTitle(r, .{ .x = diag_inner.x, .y = diag_inner.y, .w = diag_inner.w, .h = 22 * u }, "日志与诊断", u);
+        self.cardTitle(r, .{ .x = diag_inner.x, .y = diag_inner.y, .w = diag_inner.w, .h = 22 * u }, l10n.text(self.lang, .card_diag), u);
 
-        self.formLabel(r, .{ .x = diag_inner.x, .y = diag_inner.y + 32 * u, .w = 76 * u, .h = 32 * u }, "级别", u);
+        self.formLabel(r, .{ .x = diag_inner.x, .y = diag_inner.y + 32 * u, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .label_level), u);
         const levels = [_]struct { index: u8, label: []const u8 }{
-            .{ .index = 0, .label = "调试" },
-            .{ .index = 1, .label = "信息" },
-            .{ .index = 2, .label = "警告" },
-            .{ .index = 3, .label = "错误" },
+            .{ .index = 0, .label = l10n.text(self.lang, .level_debug) },
+            .{ .index = 1, .label = l10n.text(self.lang, .level_info) },
+            .{ .index = 2, .label = l10n.text(self.lang, .level_warn) },
+            .{ .index = 3, .label = l10n.text(self.lang, .level_err) },
         };
         var lx = diag_inner.x + 76 * u;
         const level_row_w = @max(@min((diag_inner.w - 76 * u - 18 * u) / 4, 80 * u), 56 * u);
@@ -2955,7 +3069,7 @@ pub const App = struct {
         }
 
         const export_rect = Rect{ .x = diag_inner.x, .y = diag_inner.bottom() - 32 * u, .w = 140 * u, .h = 32 * u };
-        widgets.button(r, &self.theme, export_rect, "导出诊断包", .standard, .{ .hovered = sameHit(self.hot, .export_diag) }, u);
+        widgets.button(r, &self.theme, export_rect, l10n.text(self.lang, .btn_export_diag), .standard, .{ .hovered = sameHit(self.hot, .export_diag) }, u);
         self.pushHit(export_rect, .export_diag);
 
         self.labelPathElided(
@@ -3087,7 +3201,7 @@ pub const App = struct {
         // Toolbar
         const bar_h = 32 * u;
         const clear_rect = Rect{ .x = inner.x, .y = inner.y, .w = 88 * u, .h = bar_h };
-        widgets.button(r, &self.theme, clear_rect, "清空", .standard, .{ .hovered = sameHit(self.hot, .log_clear) }, u);
+        widgets.button(r, &self.theme, clear_rect, l10n.text(self.lang, .btn_clear), .standard, .{ .hovered = sameHit(self.hot, .log_clear) }, u);
         self.pushHit(clear_rect, .log_clear);
 
         const auto_rect = Rect{ .x = clear_rect.right() + 10 * u, .y = inner.y, .w = 130 * u, .h = bar_h };
@@ -3097,7 +3211,7 @@ pub const App = struct {
             r,
             &self.theme,
             .{ .x = auto_rect.x + 50 * u, .y = auto_rect.y, .w = 120 * u, .h = bar_h },
-            "自动滚动",
+            l10n.text(self.lang, .label_autoscroll),
             tokens.typography.body,
             theme_mod.color(p.text_secondary),
             u,
@@ -3107,7 +3221,7 @@ pub const App = struct {
         self.pushHit(.{ .x = auto_rect.x + 50 * u, .y = auto_rect.y, .w = 120 * u, .h = bar_h }, .log_autoscroll);
 
         var count_buf: [64]u8 = undefined;
-        const count_text = std.fmt.bufPrint(&count_buf, "{d} 行 · 滚轮查看", .{self.logCount()}) catch "";
+        const count_text = l10n.logCount(&count_buf, self.lang, self.logCount());
         widgets.label(
             r,
             &self.theme,
@@ -3168,11 +3282,11 @@ pub const App = struct {
     // ------------------------------------------------------------------- launching
 
     fn statusText(self: *App) []const u8 {
-        if (self.running and !self.progress.finished) return self.progress.stage.label();
+        if (self.running and !self.progress.finished) return l10n.stageText(self.lang, self.progress.stage);
         if (self.progress.finished) {
-            return if (self.progress.ok) "已完成" else "失败";
+            return if (self.progress.ok) l10n.text(self.lang, .status_done) else l10n.text(self.lang, .status_failed);
         }
-        return "就绪";
+        return l10n.text(self.lang, .status_ready);
     }
 
     fn statusColor(self: *App) tokens.Rgba {
@@ -3218,7 +3332,7 @@ pub const App = struct {
         const version_id = if (instance) |inst| inst.version_id else self.version.slice();
         if (version_id.len == 0) {
             self.logger.log(.warn, "launch", "版本号为空", .{});
-            self.setDetail("请输入版本号，例如 26.3", .{});
+            self.setDetailText(l10n.text(self.lang, .detail_need_version));
             return;
         }
 
@@ -3228,7 +3342,8 @@ pub const App = struct {
             defer self.dirs.allocator.free(path);
             var file = mcl.io_fs.cwd().openFile(path, .{}) catch {
                 self.logger.log(.err, "launch", "找不到版本文件: {s}", .{path});
-                self.setDetail("找不到 {s}/{s}.json", .{ self.dirs.versions, version_id });
+                var detail_buf: [512]u8 = undefined;
+                self.setDetailText(l10n.detailVersionNotFound(&detail_buf, self.lang, self.dirs.versions, version_id));
                 return;
             };
             file.close();
@@ -3273,7 +3388,7 @@ pub const App = struct {
         });
         self.running = true;
         self.last_stage = .idle;
-        self.last_message_len = 0;
+        self.last_event_serial = 0;
 
         const thread = std.Thread.spawn(.{}, workerMain, .{args}) catch |err| {
             args.deinit(self.allocator);
@@ -3317,8 +3432,8 @@ pub const App = struct {
         const ok = self.progress.ok;
         const done = self.progress.done;
         const total = self.progress.total;
-        const message_len = self.progress.message_len;
-        const message_copy = self.progress.message_buf;
+        const event = self.progress.event;
+        const event_serial = self.progress.event_serial;
         const game_pid = self.progress.game_pid;
         const exit_code = self.progress.exit_code;
         self.progress.mutex.unlock();
@@ -3330,15 +3445,19 @@ pub const App = struct {
             self.logger.log(.info, "stage", "{s}", .{stage.label()});
         }
 
-        if (message_len != self.last_message_len) {
-            self.last_message_len = message_len;
-            // Message text comes from the worker; keep a copy for the status line.
-            self.setDetail("{s}", .{message_copy[0..@min(message_len, message_copy.len)]});
+        if (event_serial != self.last_event_serial) {
+            self.last_event_serial = event_serial;
+            if (event) |value| {
+                // The pipeline publishes data; the shell owns the words.
+                var event_buf: [192]u8 = undefined;
+                self.setDetailText(l10n.eventText(&event_buf, self.lang, &value));
+            }
         } else if (total > 0 and !finished) {
             const mib = @as(f64, @floatFromInt(done)) / (1024.0 * 1024.0);
             const total_mib = @as(f64, @floatFromInt(total)) / (1024.0 * 1024.0);
             const percent = if (total == 0) 0 else done * 100 / total;
-            self.setDetail("{d:.1} / {d:.1} MiB（{d}%）", .{ mib, total_mib, percent });
+            var bytes_buf: [96]u8 = undefined;
+            self.setDetailText(l10n.bytesProgress(&bytes_buf, self.lang, mib, total_mib, percent));
         }
 
         if (finished) {
@@ -3405,12 +3524,23 @@ pub const App = struct {
         self.detail_len = text.len;
     }
 
+    /// Detail line from an already formatted (and already localized) string.
+    fn setDetailText(self: *App, text: []const u8) void {
+        const n = @min(text.len, self.detail_buf.len);
+        @memcpy(self.detail_buf[0..n], text[0..n]);
+        self.detail_len = n;
+    }
+
     // --------------------------------------------------------------------- input
 
     fn activate(self: *App, hit: Hit) void {
         switch (hit) {
             .java_mft_search => {
-                startMftSearch(self);
+                if (mftSearchBusy(self)) {
+                    requestMftSearchCancel(self);
+                } else if (self.mft_worker == null) {
+                    startMftSearch(self);
+                }
                 self.invalidate();
             },
             .back => {
@@ -3531,6 +3661,12 @@ pub const App = struct {
             .theme => |request| {
                 self.theme.setRequest(request);
                 system.setDarkTitleBar(self.hwnd, self.theme.isDark());
+                self.saveConfig();
+                self.invalidate();
+            },
+            .language => |request| {
+                self.config.language = request;
+                self.lang = resolveLang(request);
                 self.saveConfig();
                 self.invalidate();
             },
@@ -3860,6 +3996,7 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
             .light => .light,
             .dark => .dark,
         }),
+        .lang = resolveLang(loaded.language),
         .log_level = @backingInt(loaded.log_level),
         .username = TextField.init(if (options.username.len > 0) options.username else loaded.username),
         .version = TextField.init(options.version),
@@ -4004,7 +4141,7 @@ fn workerMain(args: WorkerArgs) void {
         self.logger.log(.err, "launch", "启动失败: {s}", .{name});
         self.progress.mutex.lock();
         self.progress.stage = .failed;
-        self.progress.setMessage("失败: {s}", .{name});
+        self.progress.publish(.{ .failed = mcl.pipeline.Str.init(name) });
         self.progress.finished = true;
         self.progress.ok = false;
         self.progress.mutex.unlock();
@@ -4019,7 +4156,7 @@ fn workerMain(args: WorkerArgs) void {
 
     self.progress.mutex.lock();
     self.progress.stage = .done;
-    self.progress.setMessage("已启动 {s}", .{args.version_id});
+    self.progress.publish(.{ .launched = mcl.pipeline.Str.init(args.version_id) });
     self.progress.finished = true;
     self.progress.ok = true;
     self.progress.mutex.unlock();
