@@ -166,22 +166,24 @@ pub const Composition = struct {
             // No usable GPU (some RDP sessions, VMs): survive without Mica.
             return error.D3DDeviceFailed;
         }
+        errdefer _ = d3d_device.?.lpVtbl[0].Release.?(d3d_device);
+        errdefer _ = d3d_context.?.lpVtbl[0].Release.?(d3d_context);
 
         var dxgi_device: ?*c.IDXGIDevice = null;
         const qi = d3d_device.?.lpVtbl[0].QueryInterface.?(d3d_device, &c.IID_IDXGIDevice, @ptrCast(&dxgi_device));
         if (qi < 0 or dxgi_device == null) return error.DxgiDeviceFailed;
+        errdefer _ = dxgi_device.?.lpVtbl[0].Release.?(dxgi_device);
 
-        var factory1: ?*anyopaque = null;
-        const hf = c.CreateDXGIFactory1(&c.IID_IDXGIFactory1, &factory1);
-        if (hf < 0 or factory1 == null) return error.DxgiFactoryFailed;
+        var factory1_out: ?*anyopaque = null;
+        const hf = c.CreateDXGIFactory1(&c.IID_IDXGIFactory1, &factory1_out);
+        if (hf < 0) return error.DxgiFactoryFailed;
+        const factory1: *c.IDXGIFactory1 = @ptrCast(@alignCast(factory1_out orelse return error.DxgiFactoryFailed));
+        defer _ = factory1.lpVtbl[0].Release.?(factory1);
 
         var factory2: ?*c.IDXGIFactory2 = null;
-        const qi2 = @as(*const c.IUnknown, @ptrCast(@alignCast(factory1.?))).lpVtbl[0].QueryInterface.?(
-            @ptrCast(@alignCast(factory1.?)),
-            &c.IID_IDXGIFactory2,
-            @ptrCast(&factory2),
-        );
+        const qi2 = factory1.lpVtbl[0].QueryInterface.?(factory1, &c.IID_IDXGIFactory2, @ptrCast(&factory2));
         if (qi2 < 0 or factory2 == null) return error.DxgiFactory2Failed;
+        errdefer _ = factory2.?.lpVtbl[0].Release.?(factory2);
 
         var self = Composition{
             .d3d_device = d3d_device.?,
@@ -194,12 +196,16 @@ pub const Composition = struct {
             .visual = undefined,
         };
         self.swapchain = try self.createSwapChain(@max(width, 1), @max(height, 1));
+        errdefer _ = self.swapchain.lpVtbl[0].Release.?(self.swapchain);
 
         // DirectComposition: one visual showing the swapchain, rooted in a
         // target bound to our window.
         self.device = try dcomp.createDevice(self.dxgi_device);
+        errdefer self.device.release();
         self.target = try self.device.createTargetForHwnd(hwnd, true);
+        errdefer self.target.release();
         self.visual = try self.device.createVisual();
+        errdefer self.visual.release();
         try self.visual.setContent(self.swapchain);
         try self.target.setRoot(self.visual);
         try self.device.commit();

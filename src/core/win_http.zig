@@ -31,6 +31,10 @@ const WINHTTP_PROTOCOL_FLAG_HTTP2: w.DWORD = 0x2;
 const WINHTTP_OPTION_MAX_CONNS_PER_SERVER: w.DWORD = 105;
 const WINHTTP_QUERY_STATUS_CODE: w.DWORD = 19;
 const WINHTTP_QUERY_FLAG_NUMBER: w.DWORD = 0x20000000;
+const WINHTTP_QUERY_RAW_HEADERS_CRLF: w.DWORD = 22;
+
+/// Tells `WinHttpSendRequest` that `lpszHeaders` is NUL-terminated.
+const send_request_headers_nul: w.DWORD = 0xFFFFFFFF;
 
 /// Connection / send / receive timeouts, in milliseconds. Generous enough for
 /// slow mirrors, bounded enough that a dead connection cannot stall a worker.
@@ -264,13 +268,81 @@ pub const Transport = struct {
         return handle;
     }
 
-    /// Streams one task's response body into the sink's worker buffer.
-    pub fn fetch(self: *Transport, task: *const scheduler.DownloadTask, sink: *scheduler.FileSink) !void {
-        const parsed = parseUrl(task.url) orelse return scheduler.Error.InvalidUrl;
+    /// Builds the extra request headers (Range / If-None-Match /
+    /// If-Modified-Since) into `buf` as a NUL-terminated UTF-16 CRLF block.
+    /// Returns null when nothing is to be added.
+    fn buildExtraHeaders(buf: []w.WCHAR, opts: scheduler.RequestOpts) ?[*:0]const w.WCHAR {
+        var end: usize = 0;
+        if (opts.range_start) |start| {
+            var value_buf: [48]u8 = undefined;
+            const value = std.fmt.bufPrint(&value_buf, "Range: bytes={d}-\r\n", .{start}) catch return null;
+            end = appendAscii(buf, end, value);
+        }
+        if (opts.if_none_match.len > 0) {
+            end = appendAscii(buf, end, "If-None-Match: ");
+            end = appendAscii(buf, end, opts.if_none_match);
+            end = appendAscii(buf, end, "\r\n");
+        }
+        if (opts.if_modified_since.len > 0) {
+            end = appendAscii(buf, end, "If-Modified-Since: ");
+            end = appendAscii(buf, end, opts.if_modified_since);
+            end = appendAscii(buf, end, "\r\n");
+        }
+        if (end == 0) return null;
+        if (end >= buf.len) return null;
+        buf[end] = 0;
+        return @ptrCast(buf[0..end :0].ptr);
+    }
+
+    fn appendAscii(buf: []w.WCHAR, start: usize, text: []const u8) usize {
+        var end = start;
+        for (text) |c| {
+            if (end >= buf.len) break;
+            buf[end] = c;
+            end += 1;
+        }
+        return end;
+    }
+
+    /// Queries the raw CRLF header block and parses it into `scratch`.
+    fn queryHead(req_handle: w.HANDLE, status: u16, scratch: []u8) scheduler.ResponseHead {
+        var head = scheduler.ResponseHead{ .status = status };
+        if (scratch.len == 0) return head;
+
+        var raw_buf: [4096]w.WCHAR = undefined;
+        var raw_len: w.DWORD = @sizeOf(@TypeOf(raw_buf));
+        if (!WinHttpQueryHeaders(
+            req_handle,
+            WINHTTP_QUERY_RAW_HEADERS_CRLF,
+            null,
+            @ptrCast(&raw_buf),
+            &raw_len,
+            null,
+        ).toBool()) return head;
+
+        // Find the NUL terminator: the buffer-length semantics differ between
+        // Windows versions, but the string itself is always NUL-terminated.
+        var raw_wlen: usize = 0;
+        while (raw_wlen < raw_buf.len and raw_buf[raw_wlen] != 0) raw_wlen += 1;
+        if (raw_wlen == 0) return head;
+
+        const max_utf8 = @min(scratch.len, 4 * raw_wlen);
+        const written = std.unicode.utf16LeToUtf8(scratch[0..max_utf8], raw_buf[0..raw_wlen]) catch return head;
+        head = scheduler.parseRawHeaders(scratch[0..written]);
+        head.status = status;
+        return head;
+    }
+
+    /// Streams one request's response body into the sink's worker buffer.
+    pub fn fetch(self: *Transport, req: *const scheduler.FetchRequest, sink: *scheduler.FileSink) !scheduler.ResponseHead {
+        const parsed = parseUrl(req.url) orelse return scheduler.Error.InvalidUrl;
         const conn = try self.getConnection(parsed.host, parsed.port);
 
         var path_buf: [1024]w.WCHAR = undefined;
         const path_w = win_fs.utf16Path(&path_buf, parsed.path) catch return scheduler.Error.InvalidUrl;
+
+        var header_buf: [1024]w.WCHAR = undefined;
+        const extra_headers = buildExtraHeaders(&header_buf, req.opts);
 
         // Request creation touches the shared connection handle's table, so
         // it happens under the same lock that guards connection creation.
@@ -285,16 +357,24 @@ pub const Transport = struct {
             if (parsed.https) WINHTTP_FLAG_SECURE else 0,
         );
         self.mutex.unlock();
-        const req = request orelse return scheduler.Error.Network;
-        defer _ = WinHttpCloseHandle(req);
+        const req_handle = request orelse return scheduler.Error.Network;
+        defer _ = WinHttpCloseHandle(req_handle);
 
-        if (!WinHttpSendRequest(req, null, 0, null, 0, 0, 0).toBool()) return scheduler.Error.Network;
-        if (!WinHttpReceiveResponse(req, null).toBool()) return scheduler.Error.Network;
+        if (!WinHttpSendRequest(
+            req_handle,
+            extra_headers,
+            if (extra_headers != null) send_request_headers_nul else 0,
+            null,
+            0,
+            0,
+            0,
+        ).toBool()) return scheduler.Error.Network;
+        if (!WinHttpReceiveResponse(req_handle, null).toBool()) return scheduler.Error.Network;
 
         var status: w.DWORD = 0;
         var status_len: w.DWORD = @sizeOf(w.DWORD);
         if (!WinHttpQueryHeaders(
-            req,
+            req_handle,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             null,
             @ptrCast(&status),
@@ -302,14 +382,21 @@ pub const Transport = struct {
             null,
         ).toBool()) return scheduler.Error.Network;
 
-        if (status >= 500) return scheduler.Error.HttpServer;
-        if (status != 200) return scheduler.Error.HttpStatus;
+        const head = queryHead(req_handle, @intCast(status), req.header_scratch);
+
+        if (req.on_head) |on_head| {
+            try on_head(head, req.on_head_ctx);
+        } else {
+            // Legacy semantics for callers without an on_head hook.
+            if (head.status >= 500) return scheduler.Error.HttpServer;
+            if (head.status != 200) return scheduler.Error.HttpStatus;
+        }
 
         while (true) {
             if (sink.isCancelled()) return scheduler.Error.Cancelled;
             var bytes_read: w.DWORD = 0;
             if (!WinHttpReadData(
-                req,
+                req_handle,
                 sink.scratch.ptr,
                 @intCast(sink.scratch.len),
                 &bytes_read,
@@ -317,14 +404,15 @@ pub const Transport = struct {
             if (bytes_read == 0) break;
             try sink.write(sink.scratch[0..bytes_read]);
         }
+        return head;
     }
 };
 
 // -- scheduler.HttpTransport vtable glue -----------------------------------
 
-fn fetchVtable(ptr: *anyopaque, task: *const scheduler.DownloadTask, sink: *scheduler.FileSink) anyerror!void {
+fn fetchVtable(ptr: *anyopaque, req: *const scheduler.FetchRequest, sink: *scheduler.FileSink) anyerror!scheduler.ResponseHead {
     const self: *Transport = @ptrCast(@alignCast(ptr));
-    return self.fetch(task, sink);
+    return self.fetch(req, sink);
 }
 
 fn deinitVtable(ptr: *anyopaque, allocator: std.mem.Allocator) void {

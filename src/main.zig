@@ -6,7 +6,7 @@
 
 const std = @import("std");
 const mcl = @import("emcl");
-const ui = @import("ui");
+const ui = @import("winui");
 const l10n = ui.l10n;
 const win32 = @import("win32");
 
@@ -35,26 +35,6 @@ const Options = struct {
 
     const Mode = enum { gui, print_command, list_versions, verify, install_java, diagnostics };
 };
-
-const usage =
-    \\EzMinecraftLauncher - 离线 Minecraft 启动器示例
-    \\
-    \\用法:
-    \\  EzMinecraftLauncher                         打开图形界面
-    \\  EzMinecraftLauncher --print-command <版本> [用户名]
-    \\                                              打印启动命令但不启动游戏
-    \\  EzMinecraftLauncher --list-versions         列出已安装的 26.x 版本
-    \\  EzMinecraftLauncher --verify <版本> [用户名]
-    \\                                              校验并修复版本文件，不启动游戏
-    \\
-    \\选项:
-    \\  --install-java <组件|auto> [版本]
-    \\                                              下载 Mojang 提供的 Java 运行时
-    \\  --root <目录>     覆盖 .minecraft 根目录（默认 %APPDATA%\.minecraft）
-    \\  --no-assets       跳过资源文件校验
-    \\  --help            显示本帮助
-    \\
-;
 
 pub fn main(init: std.process.Init) !void {
     mcl.io.install(init.io, init.minimal.environ);
@@ -168,12 +148,64 @@ fn printProgressDetail(progress: *const pipeline.Progress) void {
     if (rendered.len > 0) std.debug.print("  {s}\n", .{rendered});
 }
 
-/// CLI output follows the user's locale; there is no settings page here.
+/// CLI output follows the terminal locale, not the GUI settings page.
+/// Terminal conventions (LC_ALL > LC_MESSAGES > LANGUAGE > LANG, per GNU
+/// gettext) take precedence; when none is set, fall back to the Windows UI
+/// language. Each variable may be a list (`LANGUAGE=zh:en`) or carry an
+/// encoding suffix (`zh_CN.UTF-8`), so match on the leading language token.
 fn languageForConsole() l10n.Lang {
+    if (langFromConsoleEnv()) |lang| return lang;
     return switch (win32.system.userLanguage()) {
         .zh_cn => .zh_cn,
         .en_us => .en_us,
     };
+}
+
+fn langFromConsoleEnv() ?l10n.Lang {
+    const allocator = std.heap.page_allocator;
+    const vars = [_][]const u8{ "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG" };
+    for (vars) |name| {
+        const value = mcl.io.getEnvVarOwned(allocator, name) catch continue;
+        defer allocator.free(value);
+        if (value.len == 0) continue;
+        if (langFromLocale(value)) |lang| return lang;
+    }
+    return null;
+}
+
+fn langFromLocale(value: []const u8) ?l10n.Lang {
+    // Variables hold a colon-separated ordered list (`LANGUAGE=fr:zh`), where
+    // the first entry we support wins. The C/POSIX locale means "no
+    // localization" — keep looking at lower-precedence variables instead of
+    // forcing English. Match the whole token so `ca_ES` (Catalan) is not
+    // mistaken for `C.UTF-8`.
+    var rest = value;
+    while (true) {
+        const token = if (std.mem.indexOfScalar(u8, rest, ':')) |i| rest[0..i] else rest;
+        if (!(std.ascii.eqlIgnoreCase(token, "C") or
+            std.ascii.startsWithIgnoreCase(token, "C.") or
+            std.ascii.startsWithIgnoreCase(token, "POSIX")))
+        {
+            if (std.ascii.startsWithIgnoreCase(token, "zh")) return .zh_cn;
+            if (std.ascii.startsWithIgnoreCase(token, "en")) return .en_us;
+        }
+        if (token.len == rest.len) break;
+        rest = rest[token.len + 1 ..];
+    }
+    return null;
+}
+
+test "langFromLocale maps Chinese and English locale names" {
+    try std.testing.expectEqual(.zh_cn, langFromLocale("zh_CN.UTF-8"));
+    try std.testing.expectEqual(.zh_cn, langFromLocale("zh"));
+    try std.testing.expectEqual(.en_us, langFromLocale("en_US.UTF-8"));
+    try std.testing.expectEqual(.en_us, langFromLocale("en-GB"));
+    try std.testing.expectEqual(.zh_cn, langFromLocale("fr:zh:en"));
+    try std.testing.expectEqual(null, langFromLocale("C"));
+    try std.testing.expectEqual(null, langFromLocale("C.UTF-8"));
+    try std.testing.expectEqual(null, langFromLocale("POSIX"));
+    try std.testing.expectEqual(null, langFromLocale("ca_ES.UTF-8"));
+    try std.testing.expectEqual(null, langFromLocale("fr_FR.UTF-8"));
 }
 
 fn printCommand(allocator: std.mem.Allocator, options: Options) !void {

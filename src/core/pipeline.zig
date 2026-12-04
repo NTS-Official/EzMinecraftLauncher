@@ -14,8 +14,10 @@ const args_mod = @import("args.zig");
 const assets_mod = @import("assets.zig");
 const auth = @import("auth.zig");
 const download = @import("download.zig");
+const http_meta_mod = @import("http_meta.zig");
 const java_mod = @import("java.zig");
 const launch = @import("launch.zig");
+const mirror_mod = @import("mirror.zig");
 const natives = @import("natives.zig");
 const paths = @import("paths.zig");
 const scheduler_mod = @import("scheduler.zig");
@@ -40,20 +42,8 @@ pub const Stage = enum {
     done,
     failed,
 
-    pub fn label(self: Stage) []const u8 {
-        return switch (self) {
-            .idle => "就绪",
-            .reading => "读取版本信息",
-            .verifying => "检查本地文件",
-            .downloading => "下载缺失文件",
-            .assets => "校验资源文件",
-            .extracting => "解压本地库",
-            .launching => "启动游戏",
-            .running => "游戏运行中",
-            .done => "已启动",
-            .failed => "失败",
-        };
-    }
+    // Display text for a stage belongs to the UI/CLI layer (`l10n.stageText`).
+    // The core publishes the enum as data and intentionally owns no words.
 };
 
 /// A short text payload carried by an event. The pipeline copies the text it
@@ -186,6 +176,10 @@ pub const Options = struct {
     extra_jvm_args: []const u8 = "",
     /// Explicit java executable; `null` asks `java.find` to pick one.
     java_path: ?[]const u8 = null,
+    /// Multi-source routing: mirrors (in priority order) and the routing mode.
+    /// The default is official-only direct connections; pass a config with
+    /// mirror bases to enable "mirror first → official fallback".
+    mirror: mirror_mod.MirrorConfig = .{},
 };
 
 pub const Outcome = struct {
@@ -353,6 +347,19 @@ pub fn run(
     var transport_slot: ?scheduler_mod.HttpTransport = null;
     defer if (transport_slot) |t| t.deinit(allocator);
 
+    // Multi-source routing + host health. Both live for the whole launch so
+    // cooldowns learned during the libraries batch carry over to assets.
+    var health = mirror_mod.HostHealthTable{};
+    var router = mirror_mod.MirrorRouter.init(options.mirror, &health);
+
+    // Metadata sidecar cache for conditional GETs (assetIndex without a
+    // published SHA-1). Lives in the regenerable `<root>/cache/` directory.
+    const meta_cache_path = try std.fs.path.join(arena, &.{ dirs.root, "cache", "http_meta.bin" });
+    var meta_cache = http_meta_mod.Cache.load(allocator, meta_cache_path);
+    defer meta_cache.deinit();
+    // Persist only when something changed; a failure here is never fatal.
+    defer if (meta_cache.dirty) meta_cache.save(meta_cache_path) catch {};
+
     if (download_tasks.items.len > 0) {
         const batch = scheduler_mod.run(
             allocator,
@@ -363,6 +370,7 @@ pub fn run(
                 .progress_userdata = &ctx,
                 .is_cancelled = cancelHelper,
                 .cancel_userdata = progress,
+                .router = &router,
             },
         ) catch |err| switch (err) {
             scheduler_mod.Error.Cancelled => return Error.Cancelled,
@@ -404,7 +412,7 @@ pub fn run(
         progress.total = 0;
         progress.mutex.unlock();
 
-        const result = verifyAssets(arena, allocator, dirs, progress, version, &transport_slot) catch |err| blk: {
+        const result = verifyAssets(arena, allocator, dirs, progress, version, &transport_slot, &router, &meta_cache) catch |err| blk: {
             progress.mutex.lock();
             progress.publish(.{ .verify_skipped = .init(@errorName(err)) });
             progress.mutex.unlock();
@@ -617,6 +625,8 @@ fn verifyAssets(
     progress: *Progress,
     version: version_mod.Version,
     transport_slot: *?scheduler_mod.HttpTransport,
+    router: *mirror_mod.MirrorRouter,
+    meta_cache: *http_meta_mod.Cache,
 ) !AssetsResult {
     const index_path = try dirs.assetIndexJson(version.asset_index_id);
     defer dirs.allocator.free(index_path);
@@ -647,24 +657,42 @@ fn verifyAssets(
             ) catch return error.NoAssetIndex;
         }
     } else {
-        // No published checksum: fall back to the old fetch-if-missing rule.
+        // No published checksum: conditional-GET the index (ETag/304 via the
+        // sidecar cache), trying the mirror candidates before the official
+        // URL. A missing index stays non-fatal at this stage.
         const exists = if (io_fs.cwd().statFile(index_path)) |_| true else |err| switch (err) {
             error.FileNotFound => false,
             else => return err,
         };
-        if (!exists) {
+        if (!exists or meta_cache.find(version.asset_index_url orelse "") != null) {
             const url = version.asset_index_url orelse return error.NoAssetIndex;
-            download.ensureFile(
-                arena,
-                url,
-                index_path,
-                null,
-                null,
-                null,
-                null,
-                cancelHelper,
-                progress,
-            ) catch return error.NoAssetIndex;
+            var candidate_buf: [mirror_mod.max_candidates * 256]u8 = undefined;
+            var candidates: [mirror_mod.max_candidates][]const u8 = undefined;
+            const candidate_count = router.resolveCandidates(
+                .{ .metadata = .{ .explicit_url = url } },
+                &candidate_buf,
+                &candidates,
+            );
+            const now_sec: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(core_io.get(), .real).nanoseconds, std.time.ns_per_s));
+            var fetched = false;
+            for (candidates[0..candidate_count]) |candidate| {
+                _ = http_meta_mod.fetchCachedMetadata(
+                    arena,
+                    try ensureTransport(allocator, transport_slot),
+                    meta_cache,
+                    candidate,
+                    index_path,
+                    .{},
+                    now_sec,
+                ) catch |err| {
+                    router.recordUrlFailure(candidate, err);
+                    continue;
+                };
+                router.recordUrlSuccess(candidate);
+                fetched = true;
+                break;
+            }
+            if (!fetched) return error.NoAssetIndex;
         }
     }
 

@@ -13,6 +13,8 @@ pub const args = @import("args.zig");
 pub const assets = @import("assets.zig");
 pub const download = @import("download.zig");
 pub const scheduler = @import("scheduler.zig");
+pub const mirror = @import("mirror.zig");
+pub const http_meta = @import("http_meta.zig");
 pub const natives = @import("natives.zig");
 pub const java = @import("java.zig");
 pub const launch = @import("launch.zig");
@@ -37,6 +39,8 @@ test {
     testing.refAllDecls(assets);
     testing.refAllDecls(download);
     testing.refAllDecls(scheduler);
+    testing.refAllDecls(mirror);
+    testing.refAllDecls(http_meta);
     testing.refAllDecls(natives);
     testing.refAllDecls(java);
     testing.refAllDecls(launch);

@@ -121,6 +121,7 @@ pub const Renderer = struct {
     brush: ?*c.ID2D1SolidColorBrush = null,
     formats: [max_formats]FontFormat = undefined,
     format_count: usize = 0,
+    next_format: usize = 0,
     width: f32 = 0,
     height: f32 = 0,
     utf16_buf: [2048]u16 = undefined,
@@ -136,6 +137,7 @@ pub const Renderer = struct {
         );
         if (hr_factory < 0 or factory_ptr == null) return error.D2DFactoryFailed;
         const factory: *c.ID2D1Factory1 = @ptrCast(@alignCast(factory_ptr.?));
+        errdefer _ = factory.lpVtbl[0].Base.Base.Release.?(@ptrCast(factory));
 
         // DWriteCreateFactory hands back an IUnknown**, so the out parameter is
         // typed as such rather than the ?*anyopaque the D2D factory uses.
@@ -147,6 +149,7 @@ pub const Renderer = struct {
         );
         if (hr_dw < 0 or dwrite_unknown == null) return error.DWriteFactoryFailed;
         const dwrite: *c.IDWriteFactory = @ptrCast(@alignCast(dwrite_unknown.?));
+        errdefer _ = dwrite.lpVtbl[0].Release.?(@ptrCast(dwrite));
 
         // factory1 -> ID2D1Device -> ID2D1DeviceContext is the composition-side
         // path; ID2D1HwndRenderTarget cannot carry alpha, which is why the old
@@ -154,6 +157,7 @@ pub const Renderer = struct {
         var d2d_device: ?*c.ID2D1Device = null;
         const hr_dev = factory.lpVtbl[0].CreateDevice.?(factory, composition.dxgi_device, &d2d_device);
         if (hr_dev < 0 or d2d_device == null) return error.D2DDeviceFailed;
+        errdefer _ = d2d_device.?.lpVtbl[0].Base.Base.Release.?(@ptrCast(d2d_device.?));
 
         var context: ?*c.ID2D1DeviceContext = null;
         const hr_ctx = d2d_device.?.lpVtbl[0].CreateDeviceContext.?(
@@ -162,6 +166,7 @@ pub const Renderer = struct {
             &context,
         );
         if (hr_ctx < 0 or context == null) return error.D2DContextFailed;
+        errdefer _ = context.?.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(context.?));
         context.?.lpVtbl[0].SetUnitMode.?(context, @intCast(c.D2D1_UNIT_MODE_PIXELS));
 
         var self = Renderer{
@@ -172,6 +177,7 @@ pub const Renderer = struct {
             .dwrite = dwrite,
         };
         try self.ensureTarget();
+        errdefer self.releaseTarget();
 
         var brush: ?*c.ID2D1SolidColorBrush = null;
         const white = c.D2D1_COLOR_F{ .r = 1, .g = 1, .b = 1, .a = 1 };
@@ -591,8 +597,6 @@ pub const Renderer = struct {
             const f = self.formats[i];
             if (f.size == size and f.bold == bold and f.family == family) return f.format;
         }
-        if (self.format_count == max_formats) return self.formats[0].format;
-
         const family_name: [*c]const u16 = switch (family) {
             // Segoe UI Variable is the Windows 11 UI face; DirectWrite falls
             // back to Segoe UI when it is missing (Windows 10).
@@ -615,8 +619,14 @@ pub const Renderer = struct {
         );
         if (hr < 0 or format == null) return null;
         _ = format.?.lpVtbl[0].SetWordWrapping.?(format, c.DWRITE_WORD_WRAPPING_NO_WRAP);
-        self.formats[self.format_count] = .{ .size = size, .bold = bold, .family = family, .format = format.? };
-        self.format_count += 1;
+        const slot = if (self.format_count < max_formats) self.format_count else self.next_format;
+        if (self.format_count < max_formats) {
+            self.format_count += 1;
+        } else {
+            _ = self.formats[slot].format.lpVtbl[0].Release.?(@ptrCast(self.formats[slot].format));
+            self.next_format = (self.next_format + 1) % max_formats;
+        }
+        self.formats[slot] = .{ .size = size, .bold = bold, .family = family, .format = format.? };
         return format.?;
     }
 };

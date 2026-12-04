@@ -1009,6 +1009,10 @@ pub const App = struct {
             self.mft_search.has_result = false;
         }
         self.saveConfig();
+        freeAppResources(self);
+    }
+
+    fn freeAppResources(self: *App) void {
         logging.global = null;
         self.history.deinit(self.allocator);
         self.logger.deinit();
@@ -1030,10 +1034,6 @@ pub const App = struct {
         self.config.deinit(self.allocator);
         self.allocator.free(self.config_path);
         self.allocator.free(self.launcher_dir);
-        g_app = null;
-        // The App allocation itself is released by `run` after this returns: other
-        // deferred teardown in `run` still needs to read `self`, and freeing it here
-        // turned window close into a use-after-free.
     }
 
     fn setConfigString(self: *App, field: *[]const u8, value: []const u8) void {
@@ -3965,20 +3965,21 @@ pub const App = struct {
     // ------------------------------------------------------------------- window
 
 };
-pub fn run(allocator: std.mem.Allocator, options: Options) !void {
-    var self = try allocator.create(App);
-    errdefer allocator.destroy(self);
-
+fn initApp(self: *App, allocator: std.mem.Allocator, options: Options) !void {
     const launcher_dir = try App.launcherDir(allocator);
     errdefer allocator.free(launcher_dir);
 
-    const logger = try logging.Logger.init(allocator, launcher_dir, .info);
+    var logger = try logging.Logger.init(allocator, launcher_dir, .info);
+    errdefer logger.deinit();
 
     const config_path = try config_mod.configPath(allocator, launcher_dir);
-    const loaded = config_mod.load(allocator, config_path) catch |err| blk: {
+    errdefer allocator.free(config_path);
+    var loaded = config_mod.load(allocator, config_path) catch |err| blk: {
         std.debug.print("config load failed: {s}\n", .{@errorName(err)});
         break :blk try config_mod.Config.defaults(allocator);
     };
+
+    errdefer loaded.deinit(allocator);
 
     const root = if (options.root) |root| root else if (loaded.game_root.len > 0) loaded.game_root else try paths.defaultRoot(allocator);
     defer if (options.root == null and loaded.game_root.len == 0) allocator.free(root);
@@ -4006,13 +4007,21 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
         .instance_jvm = TextField.init(""),
         .jvm_args = TextField.init(loaded.jvm_args),
     };
+}
+
+pub fn run(allocator: std.mem.Allocator, options: Options) !void {
+    const self = try allocator.create(App);
+    errdefer allocator.destroy(self);
+    try initApp(self, allocator, options);
+    errdefer self.freeAppResources();
+
     try self.resetMemoryField();
 
-    logging.global = &self.logger;
     try self.logger.addListener(.{ .ctx = self, .on_record = onLogRecord });
+    logging.global = &self.logger;
 
     // Installed versions (26.x only: this launcher deliberately scopes itself).
-    if (dirs.listVersions(allocator, "26.")) |ids| {
+    if (self.dirs.listVersions(allocator, "26.")) |ids| {
         self.version_ids = ids;
     } else |err| {
         std.debug.print("listVersions failed: {s}\n", .{@errorName(err)});
@@ -4048,21 +4057,15 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
     // Doing it after `resizeToDesignSize` would leave the system caption up.
     host.installWindowProc(&windowProc);
     g_app = self;
+    defer g_app = null;
 
     // The composition target must exist before any paint: it builds the D3D11
     // device, the swapchain and the DComp visual tree.
-    const composition = host.Composition.init(self.hwnd, @intFromFloat(App.design_width), @intFromFloat(App.design_height)) catch |err| {
+    self.composition = host.Composition.init(self.hwnd, @intFromFloat(App.design_width), @intFromFloat(App.design_height)) catch |err| {
         self.logger.log(.err, "app", "创建合成窗口失败: {s}", .{@errorName(err)});
         return err;
     };
-    self.composition = composition;
     self.has_composition = true;
-    // Only the error path unwinds here: a normal exit tears the composition down
-    // inside `shutdown`, while `self` is still alive.
-    errdefer if (self.has_composition) {
-        self.composition.deinit();
-        self.has_composition = false;
-    };
 
     self.mica = system.applyBackdrop(self.hwnd, .mica);
     system.setCorners(self.hwnd, .round);

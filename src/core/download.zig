@@ -28,6 +28,40 @@ pub const ProgressFn = *const fn (userdata: ?*anyopaque, done: u64, total: u64) 
 
 pub const CancelFn = *const fn (userdata: ?*anyopaque) bool;
 
+/// Files at or above this size use the resumable `.part` path; everything
+/// smaller keeps the cheaper `.tmp` full-body flow.
+pub const resume_threshold_bytes: u64 = 1024 * 1024;
+
+/// Size of `path` on disk, or `null` when it does not exist.
+pub fn partSize(path: []const u8) ?u64 {
+    const stat = io_fs.cwd().statFile(path) catch return null;
+    return stat.size;
+}
+
+/// Sequentially feeds the file's entire content into `hasher` — the SHA-1
+/// "warm-up" for resumable downloads: the local prefix is hashed once, and
+/// the resumed network bytes continue into the same state machine, so the
+/// finished file never needs a second full read.
+///
+/// `read_chunk` is the caller's reusable buffer (the worker's 64 KiB). The
+/// file is read through a separate handle with its own 4 KiB interface
+/// buffer, leaving the caller's write handle position untouched.
+pub fn warmupSha1(path: []const u8, hasher: *std.crypto.hash.Sha1, read_chunk: []u8) !u64 {
+    var file = try io_fs.cwd().openFile(path, .{});
+    defer file.close();
+
+    var io_buf: [4096]u8 = undefined;
+    var file_reader = file.reader(&io_buf);
+    var total: u64 = 0;
+    while (true) {
+        const n = file_reader.interface.readSliceShort(read_chunk) catch return error.Unexpected;
+        if (n == 0) break;
+        hasher.update(read_chunk[0..n]);
+        total += n;
+    }
+    return total;
+}
+
 const StreamContext = struct {
     file: io_fs.File,
     hasher: *std.crypto.hash.Sha1,

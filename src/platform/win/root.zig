@@ -5,6 +5,9 @@
 pub const win32 = @import("win32.zig");
 pub const dcomp = @import("dcomp.zig");
 pub const host = @import("host.zig");
-pub const d2d = @import("d2d.zig");
+pub const d2d = if (@import("platform_options").hybrid)
+    @import("hybrid_painter.zig")
+else
+    @import("d2d.zig");
 pub const system = @import("system.zig");
 pub const mft = @import("mft.zig");
