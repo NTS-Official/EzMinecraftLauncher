@@ -306,11 +306,16 @@ pub const indicator = struct {
         else
             critical + (1.0 - critical) * curve.indicator_shrink.at((p - pivot) / (1.0 - pivot));
 
-        // Offset steps at the pivot, and CenterPoint flips with it, so the
-        // visible top stays continuous across the step (see the height
-        // formula below).
+        // WinUI keys CenterPoint.Y to 0 when the bar moves down (from < to) and
+        // to the full height when it moves up, so the leading edge grows first:
+        // down pins the top edge, up pins the bottom edge. Offset steps at the
+        // pivot at the same time, which keeps the pinned edge continuous.
+        const moving_down = to_px > from_px;
         const position: f32 = if (p < pivot) from_px else to_px;
-        const center: f32 = if (p < pivot) 0.0 else height;
+        const center: f32 = if (p < pivot)
+            (if (moving_down) 0.0 else height)
+        else
+            (if (moving_down) height else 0.0);
         const settle = if (p < pivot) 0.0 else curve.indicator_shrink.at((p - pivot) / (1.0 - pivot));
         const alpha: f32 = if (!outgoing) 1.0 else 1.0 - settle;
         return .{
@@ -628,6 +633,27 @@ test "indicator spans the distance at the pivot and fades while contracting" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), done.alpha, 0.001);
     // The incoming bar never fades.
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), indicator.bar(-80, 0, false, 400).alpha, 0.001);
+}
+
+test "indicator leads with the destination-facing edge" {
+    // Downward (from < to): CenterPoint stays 0, so the top edge is pinned at
+    // the old row while the bottom edge stretches toward the destination.
+    const down = indicator.bar(0, 80, true, 150);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), down.top, 0.001);
+    try std.testing.expect(down.top + down.height > 16.0);
+    // Upward (from > to): CenterPoint starts at the bar height, so the bottom
+    // edge is pinned at the old bottom while the top edge stretches up.
+    const up = indicator.bar(80, 0, true, 150);
+    try std.testing.expectApproxEqAbs(@as(f32, 96.0), up.top + up.height, 0.01);
+    try std.testing.expect(up.top < 80.0);
+    // At the pivot the two keyframe sets meet: the stretched bar covers the
+    // old row through the destination row on both directions.
+    const down_pivot = indicator.bar(0, 80, true, 200);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), down_pivot.top, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 96.0), down_pivot.top + down_pivot.height, 0.01);
+    const up_pivot = indicator.bar(80, 0, true, 200);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), up_pivot.top, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 96.0), up_pivot.top + up_pivot.height, 0.01);
 }
 
 test "page entrance hides the incoming page for 150ms then fades it in" {

@@ -69,6 +69,9 @@ if (track.running(elapsed_ms)) { ... }
 `indicator.bar(from_px, to_px, outgoing, elapsed_ms)` 返回一帧
 `Bar{ top, height, alpha }`：同一套参数分别算“旧的离场条”和“新的入场条”，
 调用侧叠画两个圆角矩形即可。位移过程 = 先拉伸、再收缩，位置在 200ms 处阶跃。
+拉伸方向跟随目标：向下移动时顶边钉在旧行、底边先伸到新行底部；向上移动时
+底边钉在旧行底部、顶边先伸到新行顶部（等价 WinUI 把 `CenterPoint.Y` 取
+`0` 或 `dimension`），因此上下切换的拉伸手感一致。
 
 `anim.page`（Frame 页面切换）
 
