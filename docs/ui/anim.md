@@ -73,6 +73,12 @@ if (track.running(elapsed_ms)) { ... }
 底边钉在旧行底部、顶边先伸到新行顶部（等价 WinUI 把 `CenterPoint.Y` 取
 `0` 或 `dimension`），因此上下切换的拉伸手感一致。
 
+`bar` 的 `from_px` / `to_px` 是**条顶边的 DIP 坐标**：离场条从旧行飞到新行，
+入场条从新行飞到旧行（两者同一公式，只有透明度关键帧不同）。外壳的
+`navPillTargetY` 返回行中心像素，所以 `shell.zig` 进入动画时把中心除以
+UI 比例换成 DIP，绘制两帧条时再减去 `indicator.height / 2`；静止条同样按
+`anchor - height / 2` 定位，保证飞行起止与静止位置重合。
+
 `anim.page`（Frame 页面切换）
 
 - `duration_ms = 450`；`forward_in` / `forward_out` / `back_in` / `back_out`
@@ -99,7 +105,10 @@ if (track.running(elapsed_ms)) { ... }
 `pressLength(elapsed)`（150ms）、`releaseLength(pressed_from, elapsed)`（317ms）。
 
 `anim.icon.gear`：按下转到 -20°（150ms），松开旋转到 360°（650ms）；
-`pressAngle(elapsed)` / `spinAngle(elapsed)` 返回角度（度）。
+`pressAngle(elapsed)` / `spinAngle(elapsed)` 返回角度（度）。外壳把它当两段
+状态机用：按下时记 `gear_press_start_ms` 取 `pressAngle`；松开（触发页面切换）
+后从 `gear_spin_start_ms` 起取 `spinAngle`，650ms 后归零，届时下一次按压
+重新从 0 起算。
 
 ## 减少动态效果
 

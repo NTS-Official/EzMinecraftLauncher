@@ -2,6 +2,23 @@
 
 进度记录：每轮更改完成后在此追加一节（日期、内容、验证）。
 
+## 2026-12-10 DPI 感知清单、指示条 DIP 几何与齿轮按压
+
+- `build.zig`：固定 `exe.use_llvm = true`。自托管（`-fno-llvm`）后端会静默跳过
+  `addWin32ResourceFile`，exe 中缺失 RT_MANIFEST，进程按 DPI 不感知运行，
+  Windows 位图拉伸窗口，150% 缩放下界面发虚。
+- `src/platform/win/app.manifest`：`assemblyIdentity` 版本补成四段 `0.1.0.0`；
+  三段版本会让 SxS 拒绝加载，进程报并行配置错误后直接退出。
+- `src/ui/winui3/shell.zig`：指示条锚点从像素换成 DIP 中心，绘制时扣除
+  8 DIP 半高，飞行与静止都对齐行中心；齿轮改为按下 `-20°`、松开 `360°`
+  的状态机（`gear_pressed` / `gear_press_start_ms` / `gear_spin_start_ms`、
+  `beginGearPress` / `beginGearSpin`）。
+- 文档：`docs/win/platform.md` 记录构建后端与资源嵌入限制，`docs/ui/anim.md`
+  补充指示条单位与齿轮状态机，`docs/history/ui-animation.md` 记录修正过程。
+- 验证：`zig fmt --check`、`zig build`、`zig build test`（44/44）、
+  `zig build -Dhybrid=true -Doptimize=Debug` 全部通过；启动日志确认
+  `DPI=144 scale=1.50`（修复前为 96/1.00）；视觉核对待维护者运行确认。
+
 ## 2026-12-10 UI 动效按 WinUI 源码 1:1 复刻
 
 - `src/platform/win/d2d.zig`、`src/platform/win/hybrid_painter.zig`：新增 `Point`、

@@ -18,3 +18,15 @@ Win32 平台层——唯一允许接触 Win32/D3D/D2D 的地方，全部通过
 
 `resource.rc` 以 RT_MANIFEST（类型 24）嵌入 `app.manifest`
 （Common Controls 6 + PerMonitorV2 DPI + UTF-8 代码页）。
+
+## 构建后端与资源
+
+资源嵌入依赖 LLVM 后端：自托管（`-fno-llvm`）后端会静默跳过
+`addWin32ResourceFile`，exe 中不会出现 `.rsrc` 节与 RT_MANIFEST，进程按
+DPI 不感知运行，Windows 会对窗口做位图拉伸（界面发虚、失去 ClearType /
+抗锯齿观感）。因此 `build.zig` 固定 `exe.use_llvm = true`。
+
+修改 `app.manifest` 后需同时更新 `resource.rc` 的时间戳：resinator 不把
+manifest 计入构建依赖，否则 exe 仍携带旧资源。`assemblyIdentity/@version`
+必须是四段数字（如 `0.1.0.0`），三段版本会让 SxS 拒绝加载，进程以
+“并行配置错误”退出。

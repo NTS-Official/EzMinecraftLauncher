@@ -40,6 +40,19 @@
   `anim.Mode`，`WM_SETTINGCHANGE` 时刷新；`motionMs` 把时长归零，
   `Track.sample` 在 `.reduced` 下直接返回终点，动效一帧到位。
 
+## 修正：DPI 感知与指示条单位
+
+- exe 缺失 RT_MANIFEST 的根因是 Debug 构建走自托管后端，该路径不处理
+  `addWin32ResourceFile`；恢复 LLVM 后端后资源随 exe 输出，窗口 DPI 从
+  96 变为 144，界面不再被位图拉伸。
+- manifest 的 `assemblyIdentity/@version` 补成四段，否则进程在 SxS 阶段
+  报并行配置错误并退出。
+- 指示条此前把行中心像素直接当成条顶边传入 `indicator.bar`，飞行过程中
+  整体低 8 DIP；改为“DIP 中心 + 半高偏移”后与行中心严格对齐，静止与飞行
+  两段位置连续。
+- 齿轮由单条连续补间改为按下/旋转两段状态机，松开触发页面切换时一次性
+  转满 360°，符合 AnimatedSettingsVisualSource 的状态切换语义。
+
 ## 验证
 
 - `zig fmt --check`、`zig build`、`zig build test`、`zig build -Dhybrid=true` 均通过。
