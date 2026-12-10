@@ -20,8 +20,8 @@
 //! an empty cache. `save` is atomic (`<path>.tmp` + `MoveFileExW`).
 
 const std = @import("std");
-const io_fs = @import("io_fs.zig");
-const win_fs = @import("win_fs.zig");
+const io_fs = @import("../base/io_fs.zig");
+const win_fs = @import("../base/win_fs.zig");
 const scheduler = @import("scheduler.zig");
 
 pub const magic = [4]u8{ 'H', 'M', 'C', '1' };

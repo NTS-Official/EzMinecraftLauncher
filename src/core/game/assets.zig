@@ -18,8 +18,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const io_fs = @import("io_fs.zig");
-const win_fs = @import("win_fs.zig");
+const io_fs = @import("../base/io_fs.zig");
+const win_fs = @import("../base/win_fs.zig");
 
 pub const Error = error{
     NotAnObject,

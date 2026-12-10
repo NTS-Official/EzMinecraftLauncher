@@ -6,8 +6,8 @@
 //! metadata without launching it, and choose a suitable runtime.
 
 const std = @import("std");
-const io_fs = @import("io_fs.zig");
-const core_io = @import("io.zig");
+const io_fs = @import("../base/io_fs.zig");
+const core_io = @import("../base/io.zig");
 
 pub const Error = error{
     NoJavaFound,

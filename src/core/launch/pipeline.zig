@@ -6,22 +6,22 @@
 //! a mutex-guarded `Progress` the UI can poll.
 
 const std = @import("std");
-const io_fs = @import("io_fs.zig");
-const core_io = @import("io.zig");
+const io_fs = @import("../base/io_fs.zig");
+const core_io = @import("../base/io.zig");
 const builtin = @import("builtin");
 
 const args_mod = @import("args.zig");
-const assets_mod = @import("assets.zig");
-const auth = @import("auth.zig");
-const download = @import("download.zig");
-const http_meta_mod = @import("http_meta.zig");
-const java_mod = @import("java.zig");
+const assets_mod = @import("../game/assets.zig");
+const auth = @import("../auth/auth.zig");
+const download = @import("../net/download.zig");
+const http_meta_mod = @import("../net/http_meta.zig");
+const java_mod = @import("../java/java.zig");
 const launch = @import("launch.zig");
-const mirror_mod = @import("mirror.zig");
-const natives = @import("natives.zig");
-const paths = @import("paths.zig");
-const scheduler_mod = @import("scheduler.zig");
-const version_mod = @import("version.zig");
+const mirror_mod = @import("../net/mirror.zig");
+const natives = @import("../game/natives.zig");
+const paths = @import("../storage/paths.zig");
+const scheduler_mod = @import("../net/scheduler.zig");
+const version_mod = @import("../game/version.zig");
 
 pub const Error = error{
     Cancelled,

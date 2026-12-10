@@ -14,7 +14,7 @@
 //! not a host fault, and must not blacklist the whole mirror.
 
 const std = @import("std");
-const core_io = @import("io.zig");
+const core_io = @import("../base/io.zig");
 
 pub const max_candidates = 4;
 
@@ -424,7 +424,7 @@ pub const MirrorRouter = struct {
         base: []const u8,
         path: []const u8,
     ) ?[]const u8 {
-        return self.format(used, buf_pool, &.{base, path});
+        return self.format(used, buf_pool, &.{ base, path });
     }
 };
 

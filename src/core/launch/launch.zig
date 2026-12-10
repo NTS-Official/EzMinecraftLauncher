@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const args = @import("args.zig");
-const core_io = @import("io.zig");
+const core_io = @import("../base/io.zig");
 
 pub const Error = error{
     EmptyClasspath,
@@ -147,7 +147,7 @@ test "build keeps jvm args before the main class and game args after" {
 
 test "render quotes arguments containing spaces" {
     const a = std.testing.allocator;
-    const jvm = [_][]const u8{ "-Djava.library.path=C:\\my dir\\natives" };
+    const jvm = [_][]const u8{"-Djava.library.path=C:\\my dir\\natives"};
     var command = try build(a, "java", &jvm, "Main", &.{});
     defer command.deinit();
 

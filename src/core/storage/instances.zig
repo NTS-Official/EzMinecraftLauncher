@@ -15,8 +15,8 @@
 
 const std = @import("std");
 const jsonz = @import("jsonz");
-const io_fs = @import("io_fs.zig");
-const core_io = @import("io.zig");
+const io_fs = @import("../base/io_fs.zig");
+const core_io = @import("../base/io.zig");
 
 pub const schema_version: u32 = 1;
 

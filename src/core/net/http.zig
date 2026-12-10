@@ -6,8 +6,8 @@
 //! when empty), which is why no CA file is shipped with the launcher.
 
 const std = @import("std");
-const io_fs = @import("io_fs.zig");
-const core_io = @import("io.zig");
+const io_fs = @import("../base/io_fs.zig");
+const core_io = @import("../base/io.zig");
 
 pub const default_timeout_ms = 30 * 1000;
 

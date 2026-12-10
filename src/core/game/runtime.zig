@@ -16,8 +16,8 @@
 
 const std = @import("std");
 const jsonz = @import("jsonz");
-const io_fs = @import("io_fs.zig");
-const http = @import("http.zig");
+const io_fs = @import("../base/io_fs.zig");
+const http = @import("../net/http.zig");
 
 pub const all_manifest_url = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
 

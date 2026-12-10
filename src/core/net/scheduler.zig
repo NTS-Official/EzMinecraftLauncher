@@ -23,12 +23,12 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const io_fs = @import("io_fs.zig");
-const core_io = @import("io.zig");
+const io_fs = @import("../base/io_fs.zig");
+const core_io = @import("../base/io.zig");
 const download = @import("download.zig");
-const assets = @import("assets.zig");
+const assets = @import("../game/assets.zig");
 const mirror_mod = @import("mirror.zig");
-const win_fs = @import("win_fs.zig");
+const win_fs = @import("../base/win_fs.zig");
 const win_http = @import("win_http.zig");
 
 pub const Error = error{

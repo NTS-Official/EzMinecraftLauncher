@@ -11,7 +11,7 @@
 //! (`applyJnilibHack` is gated on Java >= 8) and is deliberately omitted.
 
 const std = @import("std");
-const io_fs = @import("io_fs.zig");
+const io_fs = @import("../base/io_fs.zig");
 
 pub const Error = error{
     MissingJar,
@@ -281,7 +281,8 @@ test "listJars filters and sorts" {
     const dir_path = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(dir_path);
 
-    var names = try listJars(a, dir_path);    defer {
+    var names = try listJars(a, dir_path);
+    defer {
         for (names.items) |name| a.free(name);
         names.deinit(a);
     }

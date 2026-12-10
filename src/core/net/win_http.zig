@@ -11,8 +11,8 @@
 //! needs; none of them is referenced on non-Windows targets.
 
 const std = @import("std");
-const core_io = @import("io.zig");
-const win_fs = @import("win_fs.zig");
+const core_io = @import("../base/io.zig");
+const win_fs = @import("../base/win_fs.zig");
 const scheduler = @import("scheduler.zig");
 
 const w = std.os.windows;

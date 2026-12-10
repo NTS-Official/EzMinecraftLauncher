@@ -9,7 +9,7 @@
 const std = @import("std");
 const jsonz = @import("jsonz");
 const paths = @import("paths.zig");
-const io_fs = @import("io_fs.zig");
+const io_fs = @import("../base/io_fs.zig");
 
 /// Bumped whenever the on-disk meaning of a field changes; `migrate` is the
 /// single place that knows how to move older files forward.

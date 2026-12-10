@@ -141,7 +141,7 @@ pub const Logger = struct {
         comptime fmt: []const u8,
         args: anytype,
     ) void {
-        if (@intFromEnum(level) < @intFromEnum(self.min_level)) return;
+        if (@backingInt(level) < @backingInt(self.min_level)) return;
 
         var message_buf: [line_capacity]u8 = undefined;
         const message = std.fmt.bufPrint(&message_buf, fmt, args) catch blk: {
@@ -273,7 +273,7 @@ pub fn formatTimestamp(buf: []u8, timestamp_ms: i64) []const u8 {
 
     return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}", .{
         year_day.year,
-        @intFromEnum(month_day.month),
+        @backingInt(month_day.month),
         @as(u16, month_day.day_index) + 1,
         day_seconds.getHoursIntoDay(),
         day_seconds.getMinutesIntoHour(),
@@ -331,8 +331,8 @@ pub fn exportDiagnostics(
     try writer.print("os: {s}\n", .{@tagName(builtin.os.tag)});
     if (builtin.os.tag == .windows) {
         try writer.print("windows version range: 0x{x}..0x{x}\n", .{
-            @intFromEnum(builtin.os.version_range.windows.min),
-            @intFromEnum(builtin.os.version_range.windows.max),
+            @backingInt(builtin.os.version_range.windows.min),
+            @backingInt(builtin.os.version_range.windows.max),
         });
     }
     try writer.print("arch: {s}\n", .{@tagName(builtin.cpu.arch)});
