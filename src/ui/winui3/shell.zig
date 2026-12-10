@@ -623,10 +623,13 @@ pub const App = struct {
     indicator_active: bool = false,
     indicator_seeded: bool = false,
     motion_was_running: bool = false,
-    /// The settings gear follows the WinUI Gallery's settings animation: a
-    /// short counter-clockwise wind-up first, then a forward spin that
-    /// settles gently — not a single linear turn.
-    gear_tween: anim.Tween = .{ .from = 0, .to = 0 },
+    /// AnimatedSettingsVisualSource: pressing the gear winds it -20 degrees over
+    /// 150ms; activating the settings page then spins it from -20 to 360 over
+    /// 650ms, after which it hard-resets to 0 (invisible on a 6-toothed ring).
+    gear_pressed: bool = false,
+    gear_press_start_ms: i64 = 0,
+    gear_spin_start_ms: i64 = 0,
+    gear_spinning: bool = false,
     /// Press/release animation state of the AnimatedIcon hamburger. WinUI drives
     /// it from visual-state transitions: press squashes the bars over 150ms,
     /// release lets them bounce past the resting length over 316.7ms.
@@ -941,10 +944,6 @@ pub const App = struct {
     /// bar with a 2px pitch, and the pill rides the row's vertical center.
     /// The footer row (设置) is pinned to the pane bottom, so its row is
     /// measured from the current window height.
-    /// Duration of the settings-gear wind-up + spin (WinUI Gallery pace:
-    /// short, fast in the middle, and a long gentle glide at the end).
-    const gear_duration_ms: i64 = anim.icon.gear.spin_ms;
-
     fn tickBurger(self: *App, now: i64) void {
         const pressed = sameHit(self.pressed, .hamburger);
         switch (self.burger_anim) {
@@ -1081,10 +1080,41 @@ pub const App = struct {
         }
     }
 
+    fn gearAngle(self: *const App, now: i64) f32 {
+        // AnimatedSettingsVisualSource: -20 degrees over 150ms while pressed,
+        // then -20 -> 360 over 650ms on (0,0,0,1) once the item is activated.
+        if (self.gear_pressed) {
+            if (self.motion_mode == .reduced) return anim.icon.gear.pressed_deg;
+            return anim.icon.gear.pressAngle(@max(0, now - self.gear_press_start_ms));
+        }
+        if (self.gear_spinning) {
+            const elapsed = now - self.gear_spin_start_ms;
+            if (elapsed >= self.motionMs(anim.icon.gear.spin_ms)) return 0;
+            return anim.icon.gear.spinAngle(@max(0, elapsed));
+        }
+        return 0;
+    }
+
     fn gearSpinFraction(self: *const App, now: i64) f32 {
-        // AnimatedSettingsVisualSource: -20 degrees over 150ms, then a full turn
-        // over 650ms on (0,0,0,1) landing at 360.
-        return anim.icon.gear.spinAngle(now - self.gear_tween.start_ms) / 360.0;
+        return self.gearAngle(now) / 360.0;
+    }
+
+    fn beginGearPress(self: *App, now: i64) void {
+        self.gear_pressed = true;
+        self.gear_press_start_ms = now;
+        self.gear_spinning = false;
+        self.invalidate();
+    }
+
+    fn beginGearSpin(self: *App, now: i64) void {
+        self.gear_pressed = false;
+        self.gear_press_start_ms = 0;
+        if (self.motion_mode == .reduced) {
+            self.gear_spinning = false;
+            return;
+        }
+        self.gear_spinning = true;
+        self.gear_spin_start_ms = now;
     }
 
     fn navPillTargetY(self: *const App, page: Page) ?f32 {
@@ -1903,6 +1933,8 @@ pub const App = struct {
         if (self.indicator_active and now - self.indicator_start_ms < self.motionMs(anim.indicator.duration_ms)) return true;
         if (self.transition_active and now - self.transition_start_ms < self.motionMs(anim.page.duration_ms)) return true;
         if (self.burger_anim != .none) return true;
+        if (self.gear_pressed and now - self.gear_press_start_ms < self.motionMs(anim.icon.gear.press_ms)) return true;
+        if (self.gear_spinning and now - self.gear_spin_start_ms < self.motionMs(anim.icon.gear.spin_ms)) return true;
         if (!self.scroll_expand_tween.settled(now)) return true;
         if (!self.toggle_size_tween.settled(now)) return true;
         if (!self.focus_tween.settled(now)) return true;
@@ -3758,7 +3790,7 @@ pub const App = struct {
                 self.setFocus(.none);
                 self.beginPageTransition(previous, true);
                 self.beginIndicatorSlide(last);
-                if (last == footer_page) self.gear_tween.begin(nowMs(), 0, 1, self.motionMs(gear_duration_ms), .linear);
+                if (last == footer_page) self.beginGearSpin(nowMs());
                 switch (last) {
                     .settings => self.ensureRuntimes(),
                     .instances => self.ensureInstances(),
@@ -3811,7 +3843,7 @@ pub const App = struct {
                 self.setFocus(.none);
                 self.beginPageTransition(previous, false);
                 self.beginIndicatorSlide(page);
-                if (page == footer_page) self.gear_tween.begin(nowMs(), 0, 1, self.motionMs(gear_duration_ms), .linear);
+                if (page == footer_page) self.beginGearSpin(nowMs());
                 switch (page) {
                     .settings => self.ensureRuntimes(),
                     .instances => self.ensureInstances(),
@@ -4502,6 +4534,7 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
             if (self.hitTest(@floatFromInt(x), @floatFromInt(y))) |hit| {
                 self.pressed = hit;
                 switch (hit) {
+                    .nav => |page| if (page == footer_page) self.beginGearPress(nowMs()),
                     // Text fields commit on mouse-down; the combo boxes open
                     // their flyout on mouse-down too, like WinUI.
                     .username, .game_root, .memory, .version, .java_pick, .instance_java_pick => self.activate(hit),
@@ -4531,6 +4564,8 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
                     self.commitField(self.focus);
                 }
             }
+            // Released without activating: PressedToNormal snaps the gear back.
+            if (self.gear_pressed and !self.gear_spinning) self.gear_pressed = false;
             self.pressed = null;
             self.invalidate();
             return 0;
