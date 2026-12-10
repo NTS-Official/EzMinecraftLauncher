@@ -10,6 +10,7 @@ const color = d2d.Color.hex(0x1B1B1B);          // RRGGBB → Color
 const c2  = color.withAlpha(0.6);
 const rect = d2d.Rect{ .x = 0, .y = 0, .w = 100, .h = 40 };
 rect.contains(px, py); rect.inset(4); rect.right(); rect.bottom();
+const pt = d2d.Point{ .x = 8, .y = 8 };          // 路径/几何用点
 ```
 
 - `Align`：文本水平/垂直对齐；`Family`：`ui` / `display` / `mono` / `icon`；
@@ -39,6 +40,8 @@ r.present();
 | `fillVerticalGradient` | 两色纵向渐变（Mica 叠加层用） |
 | `line` | 线段 |
 | `pushClip` / `popClip` | 裁剪栈 |
+| `pushOpacity` / `popOpacity` | 图层不透明度（`ID2D1Layer` + `D2D1_LAYER_PARAMETERS1`，最多 2 层嵌套） |
+| `fillContours` | 用 `[]const []const Point` 描述多个闭合轮廓，偶奇填充可挖洞（圆环、齿轮） |
 | `rotateAround` / `resetTransform` | 旋转（进度环）/ 复位 |
 | `text(str, rect, opts)` / `measure(str, size, bold, family)` | 文本绘制 / 宽度测量 |
 

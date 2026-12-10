@@ -2,6 +2,25 @@
 
 进度记录：每轮更改完成后在此追加一节（日期、内容、验证）。
 
+## 2026-12-10 UI 动效按 WinUI 源码 1:1 复刻
+
+- `src/platform/win/d2d.zig`、`src/platform/win/hybrid_painter.zig`：新增 `Point`、
+  `pushOpacity`/`popOpacity`、`fillContours`（D2D 走 `ID2D1Layer`，混合走预乘快照回混 +
+  偶奇扫描线）。
+- `src/ui/winui3/anim.zig`：曲线精度修正；新增 `Ease`/`Keyframe`/`Track`/`curved`/`stepped`、
+  `Mode`，以及 indicator/page/pane/popup/scrollbar/toggle/progress_ring/progress_bar/
+  icon.hamburger/icon.gear 具名规格。
+- `src/ui/winui3/shell.zig`：指示条双视觉、页面进出场（旧页隔断命中）、SplitView 窗格
+  200/100ms、飞出层 50 DIP 位移、汉堡键三导轨按压回弹、齿轮 -20°→360°、滚动条自动
+  展宽/收回、开关滑块尺寸补间、减少动态效果（`motion_mode` + `motionMs`）。
+- `src/ui/winui3/widgets.zig`：`buttonIconBackground`、`toggleSwitch` 新签名
+  （零时长位移 + `expand` 尺寸）、`scrollbar` 增加 `expand` 参数。
+- 文档：`docs/ui/anim.md`、`docs/ui/shell.md`、`docs/ui/widgets.md`、
+  `docs/win/d2d.md`、`docs/win/hybrid_painter.md` 同步；`docs/history/ui-animation.md`
+  记录完成进度。
+- 验证：`zig fmt --check`、`zig build`、`zig build test`（43/43）、
+  `zig build -Dhybrid=true -Doptimize=Debug` 全部通过；视觉核对待维护者运行确认。
+
 ## 2026-12-10 文档按源码目录拆分
 
 按 `AGENTS.md` 第 6 节规定的 `docs\` 层级（`core\`、`ui\`、`linux\`、`win\`、`overview.md`）

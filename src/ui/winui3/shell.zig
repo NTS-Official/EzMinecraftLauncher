@@ -612,22 +612,54 @@ pub const App = struct {
     // nothing, so only active ones keep the frame loop invalidating.
     /// Nav pane width, 0 = compact (icons) .. 1 = expanded (labels).
     nav_tween: anim.Tween = .{ .from = 1, .to = 1 },
-    /// Selection pill position; seeded on the first paint, then slides.
-    pill_tween: anim.Tween = .{ .from = 0, .to = 0 },
-    pill_seeded: bool = false,
-    /// Distance of the current pill slide; drives the stretch-curve blend.
-    pill_travel: f32 = 0,
+    /// Selection indicator. WinUI keeps two bars per transition: the outgoing
+    /// one travels from the old row to the new one while fading, the incoming
+    /// one travels the same distance and stays opaque (NavigationView.cpp
+    /// PlayIndicatorAnimations). Both read the same 600ms clock.
+    indicator_anchor: f32 = 0,
+    indicator_from: f32 = 0,
+    indicator_to: f32 = 0,
+    indicator_start_ms: i64 = 0,
+    indicator_active: bool = false,
+    indicator_seeded: bool = false,
     motion_was_running: bool = false,
     /// The settings gear follows the WinUI Gallery's settings animation: a
     /// short counter-clockwise wind-up first, then a forward spin that
     /// settles gently — not a single linear turn.
     gear_tween: anim.Tween = .{ .from = 0, .to = 0 },
-    /// Content entrance on page switches: 0 = slid down/transparent .. 1 = rest.
-    page_tween: anim.Tween = .{ .from = 1, .to = 1 },
+    /// Press/release animation state of the AnimatedIcon hamburger. WinUI drives
+    /// it from visual-state transitions: press squashes the bars over 150ms,
+    /// release lets them bounce past the resting length over 316.7ms.
+    burger_anim: enum { none, pressing, releasing } = .none,
+    burger_start_ms: i64 = 0,
+    burger_from: f32 = anim.icon.hamburger.rest_length,
+    /// Content entrance on page switches: the outgoing page fades out over
+    /// 150ms, the incoming one stays hidden for those 150ms and then fades in
+    /// while sliding up 140 DIP (WinUI Frame EntranceNavigationTransitionInfo).
+    transition_from: ?Page = null,
+    transition_start_ms: i64 = 0,
+    transition_back: bool = false,
+    transition_active: bool = false,
+    /// Set while the outgoing page is re-painted; keeps its hit rects out of
+    /// the input map during the 150ms hand-over.
+    hit_suppressed: bool = false,
+    /// Reduced-motion mode: tracks jump to their end value after their delay.
+    motion_mode: anim.Mode = .full,
+    /// Pointer position in client pixels; WinUI's ScrollBar expands only while
+    /// the pointer is over its 12px rail and after a 400ms hover delay.
+    pointer: d2d.Point = .{ .x = -1, .y = -1 },
+    scroll_zone: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    scroll_hovered: bool = false,
+    scroll_hover_at: i64 = 0,
+    scroll_left_at: i64 = 0,
+    /// Expanded until this timestamp after a wheel/drag scroll (2s idle).
+    scroll_show_until_ms: i64 = 0,
+    scroll_expand_tween: anim.Tween = .{ .from = 0, .to = 0 },
     /// Focus underline growth on the focused field.
     focus_tween: anim.Tween = .{ .from = 1, .to = 1 },
     /// 自动滚动 toggle knob.
     autoscroll_tween: anim.Tween = .{ .from = 1, .to = 1 },
+    toggle_size_tween: anim.Tween = .{ .from = 0, .to = 0 },
 
     // fields
     username: TextField,
@@ -768,6 +800,12 @@ pub const App = struct {
         }
     }
 
+    /// Motion durations collapse to a single frame when Windows is asked to
+    /// minimise animation; sampling already snaps via motion_mode.
+    fn motionMs(self: *const App, ms: i64) i64 {
+        return if (self.motion_mode == .reduced) 0 else ms;
+    }
+
     /// The flyout slides 8px toward the anchor while fading in, like the
     /// WinUI Overlay/Split open animations.
     fn openFlyout(self: *App, flyout: Flyout, anchor: Rect) void {
@@ -775,12 +813,12 @@ pub const App = struct {
         self.closeFlyout();
         self.flyout = flyout;
         self.flyout_anchor = anchor;
-        self.flyout_tween.begin(now_ms, 0, 1, anim.normal_ms, .fast_out_slow_in);
+        self.flyout_tween.begin(now_ms, 0, 1, self.motionMs(anim.popup.open_track.duration_ms), .fast_out_slow_in);
     }
 
     fn closeFlyout(self: *App) void {
         if (self.flyout == .none) return;
-        self.flyout_tween.begin(nowMs(), self.flyout_tween.value(nowMs()), 0, anim.fast_ms, .fast_out_slow_in);
+        self.flyout_tween.begin(nowMs(), self.flyout_tween.value(nowMs()), 0, self.motionMs(anim.popup.close_track.duration_ms), .fast_out_slow_in);
     }
 
     fn flyoutOpen(self: *const App) bool {
@@ -856,60 +894,41 @@ pub const App = struct {
         return line;
     }
 
-    /// Kick the content entrance for a page switch.
-    fn beginPageEntrance(self: *App) void {
-        self.page_tween.begin(nowMs(), 0, 1, anim.normal_ms, .fast_out_slow_in);
+    /// Kick the content transition for a page switch. `from` is the page that
+    /// was showing; its faded-out ghost covers the 150ms before the incoming
+    /// page fades in, so the content never blinks to empty.
+    fn beginPageTransition(self: *App, from: Page, back: bool) void {
+        if (from == self.page) return;
+        self.transition_from = from;
+        self.transition_start_ms = nowMs();
+        self.transition_back = back;
+        self.transition_active = true;
     }
 
-    /// Start the pill slide toward the row the given page will select.
+    /// Start the selection-indicator transition toward the given page's row.
     ///
-    /// This is WinUI's NavigationView selection-indicator motion, taken from
-    /// NavigationView.cpp's PlayIndicatorAnimations: 600ms, the indicator
-    /// stays opaque, its leading edge stretches toward the destination over
-    /// the first third, then the trailing edge contracts to the destination
-    /// over the rest. Interrupting a flight completes it first (upstream
-    /// contract), so the new tween always starts from the last target.
-    fn beginPillSlide(self: *App, page: Page) void {
+    /// WinUI's NavigationView.cpp AnimateSelectionChanged keeps the previous
+    /// selection's row centre and animates both visuals between the two rows:
+    /// the outgoing bar (opaque, then fading while it contracts) and the
+    /// incoming one (staying opaque). Interrupting a flight restarts from the
+    /// last committed row, which is what `indicator_anchor` holds.
+    fn beginIndicatorSlide(self: *App, page: Page) void {
         const target = self.navPillTargetY(page) orelse return;
-        self.pill_tween.begin(nowMs(), self.pill_tween.to, target, pill_duration_ms, .linear);
-        self.pill_travel = @abs(target - self.pill_tween.from);
-        self.pill_seeded = true;
-    }
-
-    /// Duration of the selection-indicator transition, from WinUI's
-    /// PlayIndicatorAnimations keyframes (600ms, pivot keyed at 1/3).
-    const pill_duration_ms: i64 = 600;
-
-    /// The indicator's stretch curve, blended toward the distant-selection
-    /// curve as the travel distance grows (WinUI keeps (0.9,0.1),(1,0.2) up
-    /// to 80px and reaches (0.4,0),(0.6,1) at 240px).
-    fn pillStretchCurve(travel: f32) anim.Curve {
-        const t = std.math.clamp((travel - 80.0) / 160.0, 0.0, 1.0);
-        return blendCurve(
-            .{ .x1 = 0.9, .y1 = 0.1, .x2 = 1.0, .y2 = 0.2 },
-            .{ .x1 = 0.4, .y1 = 0.0, .x2 = 0.6, .y2 = 1.0 },
-            t,
-        );
-    }
-
-    /// The contraction curve (the trailing edge catching up), mirrored from
-    /// the stretch one.
-    fn pillContractCurve(travel: f32) anim.Curve {
-        const t = std.math.clamp((travel - 80.0) / 160.0, 0.0, 1.0);
-        return blendCurve(
-            .{ .x1 = 0.1, .y1 = 0.9, .x2 = 0.2, .y2 = 1.0 },
-            .{ .x1 = 0.4, .y1 = 0.0, .x2 = 0.6, .y2 = 1.0 },
-            t,
-        );
-    }
-
-    fn blendCurve(a: anim.Curve, b: anim.Curve, t: f32) anim.Curve {
-        return .{
-            .x1 = a.x1 + (b.x1 - a.x1) * t,
-            .y1 = a.y1 + (b.y1 - a.y1) * t,
-            .x2 = a.x2 + (b.x2 - a.x2) * t,
-            .y2 = a.y2 + (b.y2 - a.y2) * t,
-        };
+        if (!self.indicator_seeded) {
+            self.indicator_anchor = target;
+            self.indicator_seeded = true;
+            self.indicator_active = false;
+            return;
+        }
+        if (@abs(target - self.indicator_anchor) < 0.5) {
+            self.indicator_active = false;
+            return;
+        }
+        self.indicator_from = self.indicator_anchor;
+        self.indicator_to = target;
+        self.indicator_start_ms = nowMs();
+        self.indicator_active = true;
+        self.indicator_anchor = target;
     }
 
     /// Y of the nav pill for the page's row: rows start 8px below the top
@@ -918,33 +937,148 @@ pub const App = struct {
     /// measured from the current window height.
     /// Duration of the settings-gear wind-up + spin (WinUI Gallery pace:
     /// short, fast in the middle, and a long gentle glide at the end).
-    const gear_duration_ms: i64 = 600;
+    const gear_duration_ms: i64 = anim.icon.gear.spin_ms;
+
+    fn tickBurger(self: *App, now: i64) void {
+        const pressed = sameHit(self.pressed, .hamburger);
+        switch (self.burger_anim) {
+            .none => {
+                if (pressed) {
+                    self.burger_from = anim.icon.hamburger.rest_length;
+                    self.burger_start_ms = now;
+                    self.burger_anim = .pressing;
+                }
+            },
+            .pressing => {
+                if (!pressed) {
+                    self.burger_from = self.burgerBarLength(now);
+                    self.burger_start_ms = now;
+                    self.burger_anim = .releasing;
+                }
+            },
+            .releasing => {
+                if (pressed) {
+                    self.burger_from = self.burgerBarLength(now);
+                    self.burger_start_ms = now;
+                    self.burger_anim = .pressing;
+                } else if (now - self.burger_start_ms >= self.motionMs(anim.icon.hamburger.release_ms)) {
+                    self.burger_anim = .none;
+                }
+            },
+        }
+    }
+
+    /// Current hamburger bar length in DIP (15 at rest, 7.82 pressed).
+    fn burgerBarLength(self: *const App, now: i64) f32 {
+        const spec = anim.icon.hamburger;
+        const elapsed = now - self.burger_start_ms;
+        if (self.motion_mode == .reduced) {
+            return switch (self.burger_anim) {
+                .none => spec.rest_length,
+                .pressing => spec.pressed_length,
+                .releasing => spec.rest_length,
+            };
+        }
+        return switch (self.burger_anim) {
+            .none => spec.rest_length,
+            .pressing => anim.curved(self.burger_from, spec.pressed_length, elapsed, spec.press_ms, anim.curve.hamburger_press),
+            .releasing => spec.releaseLength(self.burger_from, elapsed),
+        };
+    }
+
+    /// Draw the WinUI AnimatedIcon hamburger: three 15x1 bars with round caps,
+    /// 5 DIP apart vertically, squashing while pressed.
+    fn paintHamburger(self: *App, u: f32, rect: Rect) void {
+        const r = &self.renderer;
+        const p = &self.theme.palette;
+        const state = widgets.NavState{
+            .hovered = sameHit(self.hot, .hamburger),
+            .pressed = sameHit(self.pressed, .hamburger),
+        };
+        widgets.buttonIconBackground(r, &self.theme, rect, state, u);
+
+        const now = nowMs();
+        const length = self.burgerBarLength(now) * u;
+        const bar_h = @max(1 * u, 1);
+        const bar_radius = bar_h * 0.5;
+        const cx = rect.x + rect.w * 0.5;
+        const icon_top = rect.y + (rect.h - 16 * u) * 0.5;
+        const fill_color = if (state.pressed)
+            p.text_primary.withAlpha(@intFromFloat(@as(f32, @floatFromInt(p.text_primary.a)) * 0.5))
+        else
+            p.text_primary;
+        const rows = [3]f32{ 2, 7, 12 };
+        for (rows) |row_y| {
+            r.fillRound(
+                .{
+                    .x = cx - length * 0.5,
+                    .y = icon_top + row_y * u - bar_h * 0.5,
+                    .w = length,
+                    .h = bar_h,
+                },
+                bar_radius,
+                theme_mod.color(fill_color),
+            );
+        }
+    }
 
     /// Gear angle as a fraction of a full turn at `now` — signed: negative
     /// during the counter-clockwise wind-up. Three beats, like the WinUI
     /// Gallery gear: a short wind-up, a fast forward swing, then a long
     /// glide that spends most of the run on the last quarter turn.
-    fn gearSpinFraction(self: *const App, now: i64) f32 {
-        const p = std.math.clamp(
-            @as(f32, @floatFromInt(now - self.gear_tween.start_ms)) / @as(f32, @floatFromInt(gear_duration_ms)),
-            0.0,
-            1.0,
-        );
-        const windup: f32 = 30.0 / 360.0;
+    fn scrollbarExpand(self: *const App, now: i64) f32 {
+        return self.scroll_expand_tween.value(now);
+    }
 
-        // Beat 1 (0..0.16): wind up 30° counter-clockwise.
-        if (p <= 0.16) {
-            const windup_curve = anim.Curve{ .x1 = 0.4, .y1 = 0.0, .x2 = 0.6, .y2 = 1.0 };
-            return -windup * windup_curve.at(p / 0.16);
+    fn tickScrollbar(self: *App, now: i64) void {
+        const hovering = self.scroll_zone.w > 0 and self.scroll_zone.contains(self.pointer.x, self.pointer.y);
+        if (hovering) {
+            if (!self.scroll_hovered) {
+                self.scroll_hovered = true;
+                self.scroll_hover_at = now;
+            }
+        } else if (self.scroll_hovered) {
+            self.scroll_hovered = false;
+            self.scroll_left_at = now;
         }
-        // Beat 2 (0.16..0.33): fast forward swing to 70% of a turn.
-        if (p <= 0.33) {
-            const swing = anim.Curve{ .x1 = 0.25, .y1 = 0.0, .x2 = 0.55, .y2 = 1.0 };
-            return -windup + (0.7 + windup) * swing.at((p - 0.16) / 0.17);
+        const hover_ready = self.scroll_hovered and now - self.scroll_hover_at >= anim.scrollbar.expand_delay_ms;
+        const scrolled = now < self.scroll_show_until_ms;
+        const leave_expired = !self.scroll_hovered and self.scroll_left_at != 0 and
+            now - self.scroll_left_at >= anim.scrollbar.collapse_delay_ms;
+        const wanted: f32 = if (hover_ready or scrolled)
+            1.0
+        else if (leave_expired)
+            0.0
+        else
+            self.scroll_expand_tween.to;
+        if (wanted != self.scroll_expand_tween.to) {
+            self.scroll_expand_tween.begin(now, self.scroll_expand_tween.value(now), wanted, self.motionMs(anim.fast_ms), .fast_out_slow_in);
         }
-        // Beat 3 (0.33..1.0, 67% of the run): the long glide, 70% → 100%.
-        const glide = anim.Curve{ .x1 = 0.15, .y1 = 0.0, .x2 = 0.0, .y2 = 1.0 };
-        return 0.7 + 0.3 * glide.at((p - 0.33) / 0.67);
+    }
+
+    /// Keep the scrollbar expanded for the 2s idle window after a scroll.
+    fn showScrollbar(self: *App) void {
+        self.scroll_show_until_ms = nowMs() + anim.scrollbar.idle_ms;
+    }
+
+    /// ToggleSwitch knob size: 12 DIP at rest, 14 on hover, 17x14 pressed, over
+    /// 83ms (the knob translation itself is a zero-duration jump in WinUI).
+    fn toggleExpand(self: *const App, now: i64) f32 {
+        return self.toggle_size_tween.value(now);
+    }
+
+    fn tickToggle(self: *App, now: i64) void {
+        const active = sameHit(self.hot, .log_autoscroll) or sameHit(self.pressed, .log_autoscroll);
+        const wanted: f32 = if (active) 1.0 else 0.0;
+        if (wanted != self.toggle_size_tween.to) {
+            self.toggle_size_tween.begin(now, self.toggle_size_tween.value(now), wanted, self.motionMs(anim.faster_ms), .fast_out_slow_in);
+        }
+    }
+
+    fn gearSpinFraction(self: *const App, now: i64) f32 {
+        // AnimatedSettingsVisualSource: -20 degrees over 150ms, then a full turn
+        // over 650ms on (0,0,0,1) landing at 360.
+        return anim.icon.gear.spinAngle(now - self.gear_tween.start_ms) / 360.0;
     }
 
     fn navPillTargetY(self: *const App, page: Page) ?f32 {
@@ -1737,6 +1871,11 @@ pub const App = struct {
             self.invalidate();
         }
 
+        // AnimatedIcon press/release state for the hamburger.
+        self.tickBurger(now);
+        // ScrollBar hover/idle expansion.
+        self.tickScrollbar(now);
+
         // Motion: keep repainting while any tween is in flight — and paint
         // one more frame when the last tween lands, so the resting state is
         // the settled one, not the last mid-flight frame (a gear or pill
@@ -1755,8 +1894,11 @@ pub const App = struct {
 
     fn anyTweenRunning(self: *const App, now: i64) bool {
         if (!self.nav_tween.settled(now)) return true;
-        if (!self.pill_tween.settled(now)) return true;
-        if (!self.page_tween.settled(now)) return true;
+        if (self.indicator_active and now - self.indicator_start_ms < self.motionMs(anim.indicator.duration_ms)) return true;
+        if (self.transition_active and now - self.transition_start_ms < self.motionMs(anim.page.duration_ms)) return true;
+        if (self.burger_anim != .none) return true;
+        if (!self.scroll_expand_tween.settled(now)) return true;
+        if (!self.toggle_size_tween.settled(now)) return true;
         if (!self.focus_tween.settled(now)) return true;
         if (!self.autoscroll_tween.settled(now)) return true;
         return self.flyoutAnimating(now);
@@ -1778,6 +1920,7 @@ pub const App = struct {
     }
 
     fn pushHit(self: *App, rect: Rect, hit: Hit) void {
+        if (self.hit_suppressed) return;
         self.hits.append(self.allocator, .{ .rect = rect, .hit = hit }) catch {};
     }
 
@@ -1879,11 +2022,7 @@ pub const App = struct {
         }
 
         const burger = Rect{ .x = if (show_back) back.right() + 4 * u else 4 * u, .y = (h - 40 * u) / 2, .w = 40 * u, .h = 40 * u };
-        const burger_state = widgets.NavState{
-            .hovered = sameHit(self.hot, .hamburger),
-            .pressed = sameHit(self.pressed, .hamburger),
-        };
-        widgets.buttonIcon(r, &self.theme, burger, "\u{e700}", burger_state, u);
+        self.paintHamburger(u, burger);
         self.pushHit(burger, .hamburger);
 
         // App identity: tile + product name, entirely a drag region (no hit).
@@ -1930,79 +2069,95 @@ pub const App = struct {
         const nav_w = self.navWidth() * u;
         const top = App.titlebar_height * u;
         const now = nowMs();
+        const expand_p = self.nav_tween.value(now);
+
+        // WinUI CompactInline: the pane content keeps the open layout and is
+        // revealed by a clip rectangle that slides open — labels are cut by the
+        // clip, never faded. The icon-only layout takes over only once the pane
+        // has reached the compact width.
+        const open_layout = self.nav_expanded or expand_p > 0.0;
+        const item_w = (if (open_layout) App.nav_width else App.compact_nav_width) * u - 16 * u;
 
         // The rail sits on a slightly raised surface, like WinUI's NavigationView.
         r.fillRect(.{ .x = 0, .y = top, .w = nav_w, .h = height - top }, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.12 else 0.03));
+        r.pushClip(.{ .x = 0, .y = top, .w = nav_w, .h = height - top });
 
-        // Selection indicator: one pill that crosses between rows with the
-        // WinUI PlayIndicatorAnimations motion — the leading edge stretches
-        // over the first third, the trailing edge contracts over the rest.
-        // The pill stays opaque the whole time; there is no fade.
-        if (!self.pill_seeded) {
+        // Selection indicator, exactly WinUI's two-visual motion: the outgoing
+        // bar (fading while it contracts) and the incoming one (opaque) run
+        // from the previous row centre to the new one over 600ms. At rest a
+        // single bar sits on the selected row.
+        if (!self.indicator_seeded) {
             if (self.navPillTargetY(self.page)) |ty| {
-                self.pill_tween.set(ty);
-                self.pill_travel = 0;
-                self.pill_seeded = true;
+                self.indicator_anchor = ty;
+                self.indicator_seeded = true;
             }
         }
-        if (self.pill_seeded) {
-            const half = 8 * u;
-            const a = self.pill_tween.from;
-            const b = self.pill_tween.to;
-            const travel = self.pill_travel;
-            const flight_p = if (self.pill_tween.duration_ms > 0)
-                std.math.clamp(
-                    @as(f32, @floatFromInt(now - self.pill_tween.start_ms)) / @as(f32, @floatFromInt(self.pill_tween.duration_ms)),
-                    0.0,
-                    1.0,
-                )
-            else
-                @as(f32, 1.0);
-            const third = 1.0 / 3.0;
-            const stretch_e = if (flight_p <= third)
-                pillStretchCurve(travel).at(flight_p / third)
-            else
-                @as(f32, 1.0);
-            const contract_e = if (flight_p <= third)
-                @as(f32, 0.0)
-            else
-                pillContractCurve(travel).at((flight_p - third) / (1.0 - third));
-            const going_down = b >= a;
-            const top_edge = if (going_down)
-                a - half + (b - a) * contract_e
-            else
-                a - half - (a - b) * stretch_e;
-            const bottom_edge = if (going_down)
-                a + half + (b - a) * stretch_e
-            else
-                a + half - (a - b) * contract_e;
-            const pill = Rect{
-                .x = 3 * u,
-                .y = top_edge,
-                .w = 3 * u,
-                .h = bottom_edge - top_edge,
-            };
-            r.fillRound(pill, 1.5 * u, theme_mod.color(p.accent_fill));
+        if (self.indicator_seeded) {
+            const width = anim.indicator.width * u;
+            const radius = anim.indicator.radius * u;
+            const fill = theme_mod.color(p.accent_fill);
+            if (self.indicator_active) {
+                const elapsed = now - self.indicator_start_ms;
+                if (elapsed >= anim.indicator.duration_ms) {
+                    self.indicator_active = false;
+                } else {
+                    const outgoing = anim.indicator.bar(
+                        self.indicator_from / u,
+                        self.indicator_to / u,
+                        true,
+                        elapsed,
+                    );
+                    const incoming = anim.indicator.bar(
+                        self.indicator_from / u,
+                        self.indicator_to / u,
+                        false,
+                        elapsed,
+                    );
+                    if (outgoing.alpha > 0.002) {
+                        r.fillRound(
+                            .{ .x = 3 * u, .y = outgoing.top * u, .w = width, .h = outgoing.height * u },
+                            radius,
+                            fill.withAlpha(fill.a * outgoing.alpha),
+                        );
+                    }
+                    if (incoming.alpha > 0.002) {
+                        r.fillRound(
+                            .{ .x = 3 * u, .y = incoming.top * u, .w = width, .h = incoming.height * u },
+                            radius,
+                            fill.withAlpha(fill.a * incoming.alpha),
+                        );
+                    }
+                }
+            }
+            if (!self.indicator_active) {
+                r.fillRound(
+                    .{
+                        .x = 3 * u,
+                        .y = self.indicator_anchor - anim.indicator.height * u * 0.5,
+                        .w = width,
+                        .h = anim.indicator.height * u,
+                    },
+                    radius,
+                    fill,
+                );
+            }
         }
 
-        // Labels fade in/out with the pane expansion instead of popping.
-        const expand_p = self.nav_tween.value(now);
-        const label_alpha = std.math.clamp((expand_p - 0.55) / 0.45, 0.0, 1.0);
-        const show_labels = label_alpha > 0.0;
-
         // Navigation items: labels when expanded, icon-only when collapsed.
+        const show_labels = open_layout;
         var y = top + 8 * u;
         for (nav_pages) |page| {
-            const rect = Rect{ .x = 8 * u, .y = y, .w = nav_w - 16 * u, .h = tokens.sizes.nav_item_height * u };
+            const visible_w = @max(@min(item_w, nav_w - 16 * u), 0);
+            const rect = Rect{ .x = 8 * u, .y = y, .w = item_w, .h = tokens.sizes.nav_item_height * u };
             const selected = self.page == page;
             const state = widgets.NavState{
                 .selected = selected,
                 .hovered = sameHit(self.hot, .{ .nav = page }),
                 .pressed = sameHit(self.pressed, .{ .nav = page }),
-                .text_alpha = label_alpha,
+                .text_alpha = 1.0,
             };
             widgets.navItem(r, &self.theme, rect, page.icon(), if (show_labels) page.title(self.lang) else "", state, u);
-            self.pushHit(rect, .{ .nav = page });
+            self.pushHit(.{ .x = rect.x, .y = rect.y, .w = visible_w, .h = rect.h }, .{ .nav = page });
             y += tokens.sizes.nav_item_height * u + 2 * u;
         }
 
@@ -2010,18 +2165,23 @@ pub const App = struct {
         const footer_rect = Rect{
             .x = 8 * u,
             .y = height - tokens.sizes.nav_item_height * u - 8 * u,
-            .w = nav_w - 16 * u,
+            .w = item_w,
             .h = tokens.sizes.nav_item_height * u,
         };
         const footer_state = widgets.NavState{
             .selected = self.page == footer_page,
             .hovered = sameHit(self.hot, .{ .nav = footer_page }),
             .pressed = sameHit(self.pressed, .{ .nav = footer_page }),
-            .text_alpha = label_alpha,
+            .text_alpha = 1.0,
             .icon_spin = self.gearSpinFraction(now),
         };
         widgets.navItem(r, &self.theme, footer_rect, footer_page.icon(), if (show_labels) footer_page.title(self.lang) else "", footer_state, u);
-        self.pushHit(footer_rect, .{ .nav = footer_page });
+        self.pushHit(.{
+            .x = footer_rect.x,
+            .y = footer_rect.y,
+            .w = @max(@min(footer_rect.w, nav_w - 16 * u), 0),
+            .h = footer_rect.h,
+        }, .{ .nav = footer_page });
 
         if (show_labels) {
             // Footer: installed version count, above the settings row.
@@ -2030,7 +2190,7 @@ pub const App = struct {
             widgets.label(
                 r,
                 &self.theme,
-                .{ .x = 16 * u, .y = footer_rect.y - 28 * u, .w = nav_w - 24 * u, .h = 20 * u },
+                .{ .x = 16 * u, .y = footer_rect.y - 28 * u, .w = App.nav_width * u - 24 * u, .h = 20 * u },
                 footer,
                 tokens.typography.caption,
                 theme_mod.color(p.text_tertiary),
@@ -2038,6 +2198,8 @@ pub const App = struct {
                 .left,
             );
         }
+
+        r.popClip();
     }
 
     fn paintContent(self: *App, u: f32, size: Size) void {
@@ -2087,32 +2249,61 @@ pub const App = struct {
             .right,
         );
 
-        // Page entrance: the body rises 16px into place on the standard
-        // decelerate curve (WinUI page transitions); the header stays put.
-        // Clipping keeps the rising content inside the content layer.
-        const entrance = (1.0 - self.page_tween.value(nowMs())) * 16 * u;
+        // Frame content transition: the outgoing page fades out over 150ms
+        // while the incoming page waits hidden, then the incoming page appears
+        // and slides the last 140 DIP over 300ms. Only the body moves; the
+        // page header is shell chrome here.
         const body = Rect{
             .x = content.x,
             .y = content.y + title_h + 12 * u,
             .w = content.w,
             .h = content.h - title_h - 12 * u,
         };
-        if (entrance > 0.5) {
-            var entering = body;
-            entering.y += entrance;
-            r.pushClip(layer);
-            switch (self.page) {
-                .home => self.paintHome(u, entering),
-                .versions => self.paintVersions(u, entering),
-                .instances => self.paintInstances(u, entering),
-                .settings => self.paintSettings(u, entering),
-                .logs => self.paintLogs(u, entering),
+        if (self.transition_active) {
+            const elapsed = nowMs() - self.transition_start_ms;
+            const in_transition = if (self.transition_back) anim.page.back_in else anim.page.forward_in;
+            const out_transition = if (self.transition_back) anim.page.back_out else anim.page.forward_out;
+            const incoming = in_transition.opacity.running(elapsed) or in_transition.translate.running(elapsed);
+            const outgoing = out_transition.opacity.running(elapsed) or out_transition.translate.running(elapsed);
+            if (outgoing and self.transition_from != null) {
+                const alpha = out_transition.opacity.sample(elapsed, self.motion_mode);
+                const offset = out_transition.translate.sample(elapsed, self.motion_mode) * u;
+                if (alpha > 0.002) {
+                    var area = body;
+                    area.y += offset;
+                    r.pushClip(layer);
+                    r.pushOpacity(alpha);
+                    self.hit_suppressed = true;
+                    self.paintPage(self.transition_from.?, u, area);
+                    self.hit_suppressed = false;
+                    r.popOpacity();
+                    r.popClip();
+                }
+                return;
             }
-            r.popClip();
-            return;
+            if (incoming) {
+                const alpha = in_transition.opacity.sample(elapsed, self.motion_mode);
+                const offset = in_transition.translate.sample(elapsed, self.motion_mode) * u;
+                if (alpha > 0.002) {
+                    var area = body;
+                    area.y += offset;
+                    r.pushClip(layer);
+                    r.pushOpacity(alpha);
+                    self.paintPage(self.page, u, area);
+                    r.popOpacity();
+                    r.popClip();
+                }
+                return;
+            }
+            self.transition_active = false;
+            self.transition_from = null;
         }
 
-        switch (self.page) {
+        self.paintPage(self.page, u, body);
+    }
+
+    fn paintPage(self: *App, page: Page, u: f32, body: Rect) void {
+        switch (page) {
             .home => self.paintHome(u, body),
             .versions => self.paintVersions(u, body),
             .instances => self.paintInstances(u, body),
@@ -2352,7 +2543,8 @@ pub const App = struct {
                 );
                 self.pushHit(rect, .{ .version_row = index });
             }
-            widgets.scrollbar(r, &self.theme, rows_area, 0, visible, count, u);
+            self.scroll_zone = Rect{ .x = rows_area.right() - 14 * u, .y = rows_area.y, .w = 14 * u, .h = rows_area.h };
+            widgets.scrollbar(r, &self.theme, rows_area, 0, visible, count, u, self.scrollbarExpand(nowMs()));
         }
 
         // ---- detail
@@ -2545,7 +2737,8 @@ pub const App = struct {
                 }
                 self.pushHit(rect, .{ .instance = index });
             }
-            widgets.scrollbar(r, &self.theme, rows_area, 0, visible, self.instances.len, u);
+            self.scroll_zone = Rect{ .x = rows_area.right() - 14 * u, .y = rows_area.y, .w = 14 * u, .h = rows_area.h };
+            widgets.scrollbar(r, &self.theme, rows_area, 0, visible, self.instances.len, u, self.scrollbarExpand(nowMs()));
         }
 
         // ---- detail panel
@@ -3106,12 +3299,13 @@ pub const App = struct {
             return;
         }
 
-        // Opening grows away from the anchor (down when it fits below, up
-        // otherwise) and closing shrinks back into it — the surface starts
-        // 8px closer to the anchor and slides to rest, never a dead drop.
+        // PopupThemeTransition: the sheet starts 50 DIP away from its resting
+        // position along the placement edge and slides in while fading; closing
+        // reverses it (offset 0/50, 250ms in, 167ms out).
         const total_h = @as(f32, @floatFromInt(count)) * row_h + inset * 2;
         const opens_down = anchor.y + anchor.h + total_h <= height - 8 * u;
-        const slide = 8 * u * (if (opens_down) @as(f32, eased - 1.0) else @as(f32, 1.0 - eased));
+        const direction: f32 = if (opens_down) 1.0 else -1.0;
+        const slide = anim.popup.offset * u * (1.0 - eased) * direction;
 
         var surface_w = anchor.w;
         const surface_h = total_h;
@@ -3205,8 +3399,10 @@ pub const App = struct {
         self.pushHit(clear_rect, .log_clear);
 
         const auto_rect = Rect{ .x = clear_rect.right() + 10 * u, .y = inner.y, .w = 130 * u, .h = bar_h };
-        const knob_p = self.autoscroll_tween.value(nowMs());
-        widgets.toggleSwitch(r, &self.theme, auto_rect, self.log_autoscroll, .{ .hovered = sameHit(self.hot, .log_autoscroll) }, knob_p, u);
+        widgets.toggleSwitch(r, &self.theme, auto_rect, self.log_autoscroll, .{
+            .hovered = sameHit(self.hot, .log_autoscroll),
+            .pressed = sameHit(self.pressed, .log_autoscroll),
+        }, self.toggleExpand(nowMs()), u);
         widgets.label(
             r,
             &self.theme,
@@ -3276,7 +3472,8 @@ pub const App = struct {
             });
         }
 
-        widgets.scrollbar(r, &self.theme, log_rect.inset(6 * u), first, visible, total, u);
+        self.scroll_zone = Rect{ .x = log_rect.right() - 14 * u, .y = log_rect.y, .w = 14 * u, .h = log_rect.h };
+        widgets.scrollbar(r, &self.theme, log_rect.inset(6 * u), first, visible, total, u, self.scrollbarExpand(nowMs()));
     }
 
     // ------------------------------------------------------------------- launching
@@ -3548,11 +3745,12 @@ pub const App = struct {
                     self.invalidate();
                     return;
                 };
+                const previous = self.page;
                 self.page = last;
                 self.setFocus(.none);
-                self.beginPageEntrance();
-                self.beginPillSlide(last);
-                if (last == footer_page) self.gear_tween.begin(nowMs(), 0, 1, gear_duration_ms, .linear);
+                self.beginPageTransition(previous, true);
+                self.beginIndicatorSlide(last);
+                if (last == footer_page) self.gear_tween.begin(nowMs(), 0, 1, self.motionMs(gear_duration_ms), .linear);
                 switch (last) {
                     .settings => self.ensureRuntimes(),
                     .instances => self.ensureInstances(),
@@ -3564,13 +3762,15 @@ pub const App = struct {
             .hamburger => {
                 self.nav_expanded = !self.nav_expanded;
                 self.setFocus(.none);
-                // Pane slide: decelerate opening, accelerate closing.
+                // SplitView pane: opens over 200ms, closes over 100ms, both on
+                // the same (0, 0.35, 0.15, 1) spline.
+                const track = if (self.nav_expanded) anim.pane.open else anim.pane.close;
                 self.nav_tween.begin(
                     nowMs(),
                     self.nav_tween.value(nowMs()),
                     if (self.nav_expanded) 1 else 0,
-                    anim.normal_ms,
-                    if (self.nav_expanded) anim.Curve.fast_out_slow_in else anim.Curve.slow_out_fast_in,
+                    self.motionMs(track.duration_ms),
+                    anim.curve.split_view_pane,
                 );
                 self.invalidate();
             },
@@ -3588,21 +3788,22 @@ pub const App = struct {
                 c.PostQuitMessage(0);
             },
             .nav => |page| {
-                if (self.page != page) {
+                const previous = self.page;
+                if (previous != page) {
                     // Back navigation pops instead of pushing, so the stack holds
                     // only real forward transitions. Keep it bounded anyway.
                     if (self.history.items.len >= 64) {
                         std.mem.copyForwards(Page, self.history.items[0 .. self.history.items.len - 1], self.history.items[1..]);
-                        self.history.items[self.history.items.len - 1] = self.page;
+                        self.history.items[self.history.items.len - 1] = previous;
                     } else {
-                        self.history.append(self.allocator, self.page) catch {};
+                        self.history.append(self.allocator, previous) catch {};
                     }
                 }
                 self.page = page;
                 self.setFocus(.none);
-                self.beginPageEntrance();
-                self.beginPillSlide(page);
-                if (page == footer_page) self.gear_tween.begin(nowMs(), 0, 1, gear_duration_ms, .linear);
+                self.beginPageTransition(previous, false);
+                self.beginIndicatorSlide(page);
+                if (page == footer_page) self.gear_tween.begin(nowMs(), 0, 1, self.motionMs(gear_duration_ms), .linear);
                 switch (page) {
                     .settings => self.ensureRuntimes(),
                     .instances => self.ensureInstances(),
@@ -3786,7 +3987,7 @@ pub const App = struct {
             },
             .log_autoscroll => {
                 self.log_autoscroll = !self.log_autoscroll;
-                self.autoscroll_tween.begin(nowMs(), self.autoscroll_tween.value(nowMs()), if (self.log_autoscroll) 1 else 0, anim.faster_ms, .fast_out_slow_in);
+                self.autoscroll_tween.begin(nowMs(), self.autoscroll_tween.value(nowMs()), if (self.log_autoscroll) 1 else 0, self.motionMs(anim.faster_ms), .fast_out_slow_in);
                 self.invalidate();
             },
             .memory_dec => self.adjustMemory(-512),
@@ -3998,6 +4199,7 @@ fn initApp(self: *App, allocator: std.mem.Allocator, options: Options) !void {
             .dark => .dark,
         }),
         .lang = resolveLang(loaded.language),
+        .motion_mode = if (system.prefersReducedMotion()) .reduced else .full,
         .log_level = @backingInt(loaded.log_level),
         .username = TextField.init(if (options.username.len > 0) options.username else loaded.username),
         .version = TextField.init(options.version),
@@ -4269,6 +4471,7 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
         c.WM_MOUSEMOVE => {
             const x = loword(lparam);
             const y = hiword(lparam);
+            self.pointer = .{ .x = @floatFromInt(x), .y = @floatFromInt(y) };
             const hit = self.hitTest(@floatFromInt(x), @floatFromInt(y));
             if (!App.sameHit(hit, self.hot)) {
                 self.hot = hit;
@@ -4318,6 +4521,7 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
         },
         c.WM_MOUSEWHEEL => {
             const signed: i16 = @bitCast(@as(u16, @truncate(wparam >> 16)));
+            self.showScrollbar();
             self.onMouseWheel(signed);
             return 0;
         },
@@ -4346,6 +4550,7 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
             // "ImmersiveColorSet" fires when the user flips light/dark.
             self.theme.refresh();
             system.setDarkTitleBar(hwnd, self.theme.isDark());
+            self.motion_mode = if (system.prefersReducedMotion()) .reduced else .full;
             self.invalidate();
             return 0;
         },

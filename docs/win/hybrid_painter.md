@@ -30,8 +30,20 @@ r.present();                        // 经 sink 输出
 ```
 
 - 同样提供 `fillRect` / `fillRound` / `strokeRound` / 渐变 / `line` /
-  `pushClip` / `rotateAround` / `text` / `measure` 等原语
-  （基础类型 `Color` / `Rect` / `Transform` 与 d2d 同构，`identity` 单位变换）。
+  `pushClip` / `pushOpacity` / `fillContours` / `rotateAround` / `text` / `measure`
+  等原语（基础类型 `Color` / `Rect` / `Point` / `Transform` 与 d2d 同构，
+  `identity` 单位变换）。
+
+## 图层不透明度与路径填充
+
+- `pushOpacity(alpha)` / `popOpacity()`：先把当前预乘表面快照进一块按需分配的
+  缓冲（最多 2 层嵌套），`popOpacity` 时按
+  `(bg*(1-alpha) + fg*alpha + 127) / 255` 逐字节混回，效果与 D2D 的
+  `ID2D1Layer` 一致，供页面切换淡出、飞出层淡入使用。
+- `fillContours(contours, color)`：把轮廓点变换到裁剪空间后逐扫描线求交
+  （奇数交叉区间填充），偶奇规则与 D2D 的 `FillGeometry` 相同；单次
+  最多 4 条轮廓、每条 1024 点。齿轮这类带孔图形用它绘制。
+
 - 生命周期：`beforeResize` / `afterResize` / `hasTarget` / `deinit` 与 d2d 语义一致。
 - 选择依据：渲染器是编译期二选一，UI 层不感知差异；调试渲染差异或
   避免 GPU 管线时用它。

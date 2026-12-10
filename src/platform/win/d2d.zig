@@ -60,6 +60,11 @@ pub const Rect = struct {
     }
 };
 
+pub const Point = struct {
+    x: f32,
+    y: f32,
+};
+
 pub const Align = enum { left, center, right };
 
 /// Which font family a run of text uses. `ui` and `display` are the two
@@ -98,6 +103,10 @@ const IID_IDWriteFactory = c.GUID{
 /// `D2DERR_RECREATE_TARGET` is not exported by the translated headers.
 const d2derr_recreate_target: c.HRESULT = @bitCast(@as(u32, 0x8899000C));
 
+fn identityMatrix() c.D2D1_MATRIX_3X2_F {
+    return .{ .unnamed_0 = .{ .unnamed_1 = .{ ._11 = 1, ._22 = 1 } } };
+}
+
 const FontFormat = struct {
     size: f32,
     bold: bool,
@@ -106,6 +115,7 @@ const FontFormat = struct {
 };
 
 const max_formats = 12;
+const max_opacities = 2;
 /// Ceiling for the composited surface, so a bogus client rect cannot allocate a
 /// multi-gigabyte buffer.
 const max_dimension: u32 = 8192;
@@ -125,6 +135,11 @@ pub const Renderer = struct {
     width: f32 = 0,
     height: f32 = 0,
     utf16_buf: [2048]u16 = undefined,
+    /// Group-opacity layers, created on first use and then reused for the
+    /// lifetime of the renderer.
+    layers: [max_opacities]?*c.ID2D1Layer = @splat(null),
+    opacity_stack: [max_opacities]f32 = undefined,
+    opacity_top: usize = 0,
 
     pub fn init(composition: *host.Composition) !Renderer {
         var factory_ptr: ?*anyopaque = null;
@@ -501,6 +516,78 @@ pub const Renderer = struct {
 
     pub fn popClip(self: *Renderer) void {
         self.context.lpVtbl[0].Base.PopAxisAlignedClip.?(self.target());
+    }
+
+    /// Multiplies the alpha of everything drawn until `popOpacity` — the D2D
+    /// way to fade a whole group (page content, the outgoing indicator bar, a
+    /// closing flyout) without touching every colour at the call site. Layers
+    /// are cached in the renderer; only two are ever nested.
+    pub fn pushOpacity(self: *Renderer, alpha: f32) void {
+        if (self.target_bitmap == null) return;
+        if (self.opacity_top >= max_opacities) return;
+        const slot = self.opacity_top;
+        self.opacity_top += 1;
+        self.opacity_stack[slot] = std.math.clamp(alpha, 0.0, 1.0);
+
+        if (self.layers[slot] == null) {
+            var layer: ?*c.ID2D1Layer = null;
+            const hr = self.context.lpVtbl[0].Base.CreateLayer.?(self.target(), null, &layer);
+            if (hr < 0 or layer == null) {
+                self.opacity_top -= 1;
+                return;
+            }
+            self.layers[slot] = layer;
+        }
+
+        const params = c.D2D1_LAYER_PARAMETERS1{
+            .contentBounds = .{ .left = 0, .top = 0, .right = self.width, .bottom = self.height },
+            .geometricMask = null,
+            .maskAntialiasMode = c.D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            .maskTransform = identityMatrix(),
+            .opacity = self.opacity_stack[slot],
+            .opacityBrush = null,
+            .layerOptions = c.D2D1_LAYER_OPTIONS1_NONE,
+        };
+        self.context.lpVtbl[0].PushLayer.?(@ptrCast(self.context), &params, self.layers[slot]);
+    }
+
+    pub fn popOpacity(self: *Renderer) void {
+        if (self.opacity_top == 0) return;
+        self.opacity_top -= 1;
+        self.context.lpVtbl[0].Base.PopLayer.?(self.target());
+    }
+
+    /// Fills a set of closed polygons with one brush. Even-odd filling lets one
+    /// call draw a ring (outer contour then hole) — the gear silhouette — while
+    /// the hamburger bars use a single rounded contour each.
+    pub fn fillContours(self: *Renderer, contours: []const []const Point, color: Color) void {
+        if (self.target_bitmap == null) return;
+        for (contours) |contour| {
+            if (contour.len < 3) return;
+        }
+        const b = self.brush orelse return;
+
+        var geo: ?*c.struct_ID2D1PathGeometry = null;
+        const base_factory: *c.struct_ID2D1Factory = @ptrCast(self.factory);
+        const hr = base_factory.lpVtbl[0].CreatePathGeometry.?(base_factory, @ptrCast(&geo));
+        if (hr < 0 or geo == null) return;
+        defer _ = geo.?.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(geo.?));
+
+        var sink: ?*c.struct_ID2D1GeometrySink = null;
+        if (geo.?.lpVtbl[0].Open.?(geo.?, @ptrCast(&sink)) < 0 or sink == null) return;
+        defer _ = sink.?.lpVtbl[0].Base.Base.Release.?(@ptrCast(sink.?));
+
+        for (contours) |contour| {
+            sink.?.lpVtbl[0].Base.BeginFigure.?(sink.?, .{ .x = contour[0].x, .y = contour[0].y }, c.D2D1_FIGURE_BEGIN_FILLED);
+            for (contour[1..]) |p| {
+                sink.?.lpVtbl[0].AddLine.?(sink.?, .{ .x = p.x, .y = p.y });
+            }
+            sink.?.lpVtbl[0].Base.EndFigure.?(sink.?, c.D2D1_FIGURE_END_CLOSED);
+        }
+        _ = sink.?.lpVtbl[0].Base.Close.?(@ptrCast(sink.?));
+
+        self.setColor(color);
+        self.context.lpVtbl[0].Base.FillGeometry.?(@ptrCast(self.context), @ptrCast(geo.?), @ptrCast(b), null);
     }
 
     /// Rotates every subsequent draw around (cx, cy) by `degrees` — used for

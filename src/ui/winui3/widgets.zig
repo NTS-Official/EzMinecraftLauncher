@@ -370,6 +370,17 @@ pub fn navItem(
 
 /// The hamburger (and any other icon-only flat button in the top bar): a
 /// 40x40 square whose fill lights up on hover, like WinUI's pane toggle.
+/// Hover/pressed rounded background shared by the icon-only top-bar buttons.
+pub fn buttonIconBackground(r: *d2d.Renderer, th: *const Theme, rect: Rect, state: NavState, u: f32) void {
+    const p = &th.palette;
+    const radius = px(tokens.radii.control, u);
+    if (state.pressed) {
+        r.fillRound(rect, radius, theme_mod.color(p.subtle_pressed));
+    } else if (state.hovered and !state.selected) {
+        r.fillRound(rect, radius, theme_mod.color(p.subtle_hover));
+    }
+}
+
 pub fn buttonIcon(r: *d2d.Renderer, th: *const Theme, rect: Rect, codepoint: []const u8, state: NavState, u: f32) void {
     const p = &th.palette;
     const radius = px(tokens.radii.control, u);
@@ -442,10 +453,11 @@ pub fn progressBar(r: *d2d.Renderer, th: *const Theme, rect: Rect, fraction: f32
 
 // -------------------------------------------------------------- toggle switch
 
-pub fn toggleSwitch(r: *d2d.Renderer, th: *const Theme, rect: Rect, on: bool, state: Interact, knob_p: f32, u: f32) void {
+/// ToggleSwitch: 40x20 DIP track, 12 DIP knob. WinUI jumps the knob to the
+/// other side with a zero-duration animation and only animates its size:
+/// 12 -> 14 DIP on hover and 17x14 while pressed, both over 83ms (`expand`).
+pub fn toggleSwitch(r: *d2d.Renderer, th: *const Theme, rect: Rect, on: bool, state: Interact, expand: f32, u: f32) void {
     const p = &th.palette;
-    // WinUI ToggleSwitch: 40x20 track with a 12->14px knob that slides across
-    // in 83ms (`knob_p` is the eased progress, 0 = fully off, 1 = fully on).
     const track = Rect{
         .x = rect.x,
         .y = rect.y + rect.h * 0.5 - px(10, u),
@@ -475,14 +487,16 @@ pub fn toggleSwitch(r: *d2d.Renderer, th: *const Theme, rect: Rect, on: bool, st
     else
         theme_mod.color(p.text_secondary);
 
-    const progress = std.math.clamp(knob_p, 0.0, 1.0);
-    const knob_d = px(12, u) + px(2, u) * progress;
+    const rest = px(12, u);
+    const e = std.math.clamp(expand, 0.0, 1.0);
+    const knob_w = if (state.pressed) anim_lerp(rest, px(17, u), e) else anim_lerp(rest, px(14, u), e);
+    const knob_h = if (state.pressed) anim_lerp(rest, px(14, u), e) else knob_w;
     const off_x = track.x + px(3, u);
-    const on_x = track.right() - knob_d - px(3, u);
-    const knob_x = off_x + (on_x - off_x) * progress;
+    const on_x = track.right() - knob_w - px(3, u);
+    const knob_x = if (on) on_x else off_x;
     r.fillRound(
-        .{ .x = knob_x, .y = track.y + (track.h - knob_d) * 0.5, .w = knob_d, .h = knob_d },
-        knob_d * 0.5,
+        .{ .x = knob_x, .y = track.y + (track.h - knob_h) * 0.5, .w = knob_w, .h = knob_h },
+        @min(knob_w, knob_h) * 0.5,
         knob_color,
     );
 
@@ -811,6 +825,8 @@ pub fn listRow(r: *d2d.Renderer, th: *const Theme, rect: Rect, state: NavState, 
 
 // ------------------------------------------------------------------ scrollbar
 
+/// WinUI ScrollBar thumb: 4 DIP wide and dim at rest, expanding to 12 DIP and
+/// full opacity as `expand` goes 0..1 (167ms, hover/idle driven by the shell).
 pub fn scrollbar(
     r: *d2d.Renderer,
     th: *const Theme,
@@ -819,16 +835,22 @@ pub fn scrollbar(
     visible: usize,
     total: usize,
     u: f32,
+    expand: f32,
 ) void {
     if (total <= visible or visible == 0) return;
     const p = &th.palette;
-    const width = px(3, u);
-    const x = track.right() - width;
-    const thumb_h = @max((@as(f32, @floatFromInt(visible)) / @as(f32, @floatFromInt(total))) * track.h, px(24, u));
+    const e = std.math.clamp(expand, 0.0, 1.0);
+    const width = px(anim_lerp(4.0, 12.0, e), u);
+    const x = track.right() - width - px(anim_lerp(2.0, 0.0, e), u);
+    const thumb_h = @max((@as(f32, @floatFromInt(visible)) / @as(f32, @floatFromInt(total))) * track.h, px(anim_lerp(30.0, 24.0, e), u));
     const max_scroll = @as(f32, @floatFromInt(total - visible));
     const offset = (@as(f32, @floatFromInt(first_visible)) / max_scroll) * (track.h - thumb_h);
+    const alpha: u8 = @intFromFloat(@as(f32, @floatFromInt(p.text_tertiary.a)) * anim_lerp(0.55, 1.0, e));
+    r.fillRound(.{ .x = x, .y = track.y + offset, .w = width, .h = thumb_h }, width * 0.5, theme_mod.color(p.text_tertiary.withAlpha(alpha)));
+}
 
-    r.fillRound(.{ .x = x, .y = track.y + offset, .w = width, .h = thumb_h }, width * 0.5, theme_mod.color(p.text_tertiary.withAlpha(0x80)));
+fn anim_lerp(from: f32, to: f32, t: f32) f32 {
+    return from + (to - from) * t;
 }
 
 // ------------------------------------------------------------------- eliding

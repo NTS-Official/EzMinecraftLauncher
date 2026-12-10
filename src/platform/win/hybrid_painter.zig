@@ -62,6 +62,11 @@ pub const Rect = struct {
 pub const Align = enum { left, center, right };
 pub const Family = enum { ui, display, mono, icon };
 
+pub const Point = struct {
+    x: f32,
+    y: f32,
+};
+
 pub const TextOpts = struct {
     size: f32 = 13,
     color: Color = Color.hex(0xEDEDED),
@@ -145,6 +150,10 @@ pub const Transform = struct {
 
 const max_dimension: u32 = 8192;
 const max_clip_depth = 16;
+const max_opacities = 2;
+const max_contours = 4;
+const max_contour_points = 1024;
+const max_scanline_crossings = 128;
 const max_surface_pixels: u64 = @as(u64, max_dimension) * max_dimension;
 
 pub const Renderer = struct {
@@ -158,6 +167,11 @@ pub const Renderer = struct {
     transform: Transform = .identity,
     text_backend: TextBackend = .{},
     surface_sink: SurfaceSink = .{},
+    /// Full-surface snapshots for group opacity, allocated on first use; the
+    /// painter composites them back at the requested alpha on `popOpacity`.
+    opacity_buffers: [max_opacities][]u32 = @splat(&.{}),
+    opacity_stack: [max_opacities]f32 = undefined,
+    opacity_top: usize = 0,
 
     pub fn init(composition: *host.Composition) !Renderer {
         var renderer = Renderer{ .composition = composition };
@@ -174,9 +188,11 @@ pub const Renderer = struct {
         const new_pixels = try std.heap.c_allocator.alloc(u32, pixel_count);
         if (self.surface_pixels.len != 0) std.heap.c_allocator.free(self.surface_pixels);
         self.surface_pixels = new_pixels;
+        self.freeOpacityBuffers();
         self.width = width;
         self.height = height;
         self.clip_depth = 0;
+        self.opacity_top = 0;
         self.transform = .identity;
         self.in_frame = false;
         clearSurface(self.surface_pixels, .{ .r = 0, .g = 0, .b = 0, .a = 0 });
@@ -185,6 +201,7 @@ pub const Renderer = struct {
     pub fn deinit(self: *Renderer) void {
         if (self.surface_pixels.len != 0) std.heap.c_allocator.free(self.surface_pixels);
         self.surface_pixels = &.{};
+        self.freeOpacityBuffers();
         self.width = 0;
         self.height = 0;
         self.clip_depth = 0;
@@ -312,6 +329,116 @@ pub const Renderer = struct {
 
     pub fn popClip(self: *Renderer) void {
         if (self.clip_depth != 0) self.clip_depth -= 1;
+    }
+
+    fn freeOpacityBuffers(self: *Renderer) void {
+        for (&self.opacity_buffers) |*buffer| {
+            if (buffer.len != 0) std.heap.c_allocator.free(buffer.*);
+            buffer.* = &.{};
+        }
+    }
+
+    /// Fades everything drawn until `popOpacity`. The CPU painter snapshots the
+    /// surface and composites it back at `alpha`, which is what D2D's group
+    /// layer does on the GPU; only ever two levels deep.
+    pub fn pushOpacity(self: *Renderer, alpha: f32) void {
+        if (!self.hasTarget() or self.opacity_top >= max_opacities) return;
+        const level = self.opacity_top;
+        self.opacity_top += 1;
+        const clamped = clamp01(alpha);
+        self.opacity_stack[level] = clamped;
+        if (clamped >= 0.999) return;
+
+        var buffer = self.opacity_buffers[level];
+        if (buffer.len != self.surface_pixels.len) {
+            if (buffer.len != 0) std.heap.c_allocator.free(buffer);
+            buffer = std.heap.c_allocator.alloc(u32, self.surface_pixels.len) catch {
+                self.opacity_stack[level] = 1.0;
+                return;
+            };
+            self.opacity_buffers[level] = buffer;
+        }
+        @memcpy(buffer, self.surface_pixels);
+    }
+
+    pub fn popOpacity(self: *Renderer) void {
+        if (self.opacity_top == 0) return;
+        self.opacity_top -= 1;
+        const level = self.opacity_top;
+        const alpha = self.opacity_stack[level];
+        if (alpha >= 0.999) return;
+        const buffer = self.opacity_buffers[level];
+        if (buffer.len != self.surface_pixels.len) return;
+        blendGroup(self.surface_pixels, buffer, alpha);
+    }
+
+    /// Even-odd scanline fill for a set of closed polygons. The gear silhouette
+    /// is two contours (tooth band + hole), the hamburger bars one each; the
+    /// D2D renderer fills the same data through a path geometry.
+    pub fn fillContours(self: *Renderer, contours: []const []const Point, color: Color) void {
+        if (!self.hasTarget()) return;
+        var points: [max_contour_points][2]f32 = undefined;
+        var contour_starts: [max_contours]usize = undefined;
+        var contour_sizes: [max_contours]usize = undefined;
+        if (contours.len > contour_starts.len) return;
+        var used: usize = 0;
+        for (contours, 0..) |contour, index| {
+            if (contour.len < 3) return;
+            if (used + contour.len > max_contour_points) return;
+            contour_starts[index] = used;
+            contour_sizes[index] = contour.len;
+            for (contour) |point| {
+                points[used] = self.transform.apply(point.x, point.y);
+                used += 1;
+            }
+        }
+        if (used == 0) return;
+
+        var min_y = points[0][1];
+        var max_y = points[0][1];
+        for (points[0..used]) |point| {
+            min_y = @min(min_y, point[1]);
+            max_y = @max(max_y, point[1]);
+        }
+        const clip = self.currentClip();
+        const start_y = clampIndex(@floor(min_y), self.height);
+        const end_y = clampIndex(@ceil(max_y), self.height);
+        const source_pixel = premultiply(color);
+
+        var y = start_y;
+        while (y < end_y) : (y += 1) {
+            const scan_y = @as(f32, @floatFromInt(y)) + 0.5;
+            if (scan_y < clip.y or scan_y >= clip.bottom()) continue;
+            var crossings: [max_scanline_crossings]f32 = undefined;
+            var crossing_count: usize = 0;
+            for (contours, 0..) |_, index| {
+                const start = contour_starts[index];
+                const count = contour_sizes[index];
+                var i: usize = 0;
+                while (i < count) : (i += 1) {
+                    const a = points[start + i];
+                    const b = points[start + (i + 1) % count];
+                    if ((a[1] <= scan_y) == (b[1] <= scan_y)) continue;
+                    if (crossing_count == max_scanline_crossings) break;
+                    crossings[crossing_count] = a[0] + (scan_y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                    crossing_count += 1;
+                }
+            }
+            if (crossing_count < 2) continue;
+            sortCrossings(crossings[0..crossing_count]);
+            var pair: usize = 0;
+            while (pair + 1 < crossing_count) : (pair += 2) {
+                const span_start = @max(crossings[pair], clip.x);
+                const span_end = @min(crossings[pair + 1], clip.right());
+                if (span_end <= span_start) continue;
+                const first_x = clampIndex(@ceil(span_start - 0.5), self.width);
+                const last_x = clampIndex(@floor(span_end - 0.5) + 1, self.width);
+                var x = first_x;
+                while (x < last_x) : (x += 1) {
+                    self.blendAt(x, y, source_pixel);
+                }
+            }
+        }
     }
 
     pub fn rotateAround(self: *Renderer, cx: f32, cy: f32, degrees: f32) void {
@@ -486,6 +613,38 @@ fn blendPremultiplied(destination: u32, source: u32) u32 {
     const red = ((source >> 16) & 0xFF) + ((((destination >> 16) & 0xFF) * inverse_alpha + 127) / 255);
     const alpha = source_alpha + (((destination >> 24) * inverse_alpha + 127) / 255);
     return blue | (green << 8) | (red << 16) | (alpha << 24);
+}
+
+fn blendGroup(pixels: []u32, snapshot: []const u32, alpha: f32) void {
+    const weight: u32 = @intFromFloat(clamp01(alpha) * 255.0 + 0.5);
+    if (weight == 0) {
+        @memcpy(pixels, snapshot);
+        return;
+    }
+    const rest: u32 = 255 - weight;
+    for (pixels, snapshot) |*pixel, background| {
+        const current = pixel.*;
+        pixel.* = (mixByte(background & 0xFF, current & 0xFF, weight, rest)) |
+            (mixByte((background >> 8) & 0xFF, (current >> 8) & 0xFF, weight, rest) << 8) |
+            (mixByte((background >> 16) & 0xFF, (current >> 16) & 0xFF, weight, rest) << 16) |
+            (mixByte(background >> 24, current >> 24, weight, rest) << 24);
+    }
+}
+
+fn mixByte(background: u32, current: u32, weight: u32, rest: u32) u32 {
+    return (background * rest + current * weight + 127) / 255;
+}
+
+fn sortCrossings(values: []f32) void {
+    var i: usize = 1;
+    while (i < values.len) : (i += 1) {
+        const value = values[i];
+        var j = i;
+        while (j > 0 and values[j - 1] > value) : (j -= 1) {
+            values[j] = values[j - 1];
+        }
+        values[j] = value;
+    }
 }
 
 fn channelByte(value: f32) u32 {

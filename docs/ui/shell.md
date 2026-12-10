@@ -39,3 +39,30 @@ try mcl.shell.run(allocator, .{ .version = "", .username = "", .root = null });
 
 输入：`WM_CHAR` 经 `text_field.insertCodeUnit` 重组 UTF-16 代理对后进
 `TextField`（中文可正常输入）；命中测试与键盘焦点在 `App` 内自管。
+
+## 动效状态
+
+动效全部由 `tick()` 采样 `nowMs()` 后按帧绘制，不使用 Composition 动画对象，
+因此 D2D 与混合渲染器表现一致。`anyTweenRunning(now)` 决定是否需要继续重绘
+（窗口空闲时不空转）。
+
+| 表面 | 状态字段 | 规格 |
+| --- | --- | --- |
+| 导航选择指示条 | `indicator_anchor/from/to/start_ms/active` | `anim.indicator`（600ms，双条拉伸） |
+| 页面切换 | `transition_from/to?`、`transition_active`、`transition_back` | `anim.page`，旧页画在底层并隔断命中 |
+| 导航窗格开合 | `nav_expanded`、`nav_tween` | `anim.pane`，CompactInline：标签被裁剪而非淡出 |
+| 飞出层 | `flyout_tween` | `anim.popup`（50 DIP 位移 + 淡入淡出） |
+| 汉堡键 | `burger_anim`、`burger_start_ms`、`burger_from` | `anim.icon.hamburger`（三根 1 DIP 圆头导轨） |
+| 设置齿轮 | `gear_tween` | `anim.icon.gear`（-20° 预备 → 360° 旋转） |
+| 键盘焦点下划线 | `focus_tween` | 167ms `fast_out_slow_in` |
+| 滚动条展开 | `scroll_expand_tween`、`scroll_hovered/at/left_at`、`scroll_show_until_ms` | `anim.scrollbar`：悬停 400ms 变宽、离开 500ms 收窄、滚动后 2s 收回 |
+| 开关滑块尺寸 | `toggle_size_tween` | 83ms，滑块 12→14（悬停）/17×14（按下） |
+
+减少动态效果：`motion_mode`（`anim.Mode`）在启动时取
+`system.prefersReducedMotion()`，`WM_SETTINGCHANGE` 时刷新；`motionMs(ms)`
+在 `.reduced` 下返回 0，配合 `Track.sample` 的 `.reduced` 分支让所有动效
+一帧到位。
+
+页面切换期间 `hit_suppressed` 置位，`pushHit` 直接返回，避免旧页的控件
+在新页动画期间被点击。指示条移动时 `beginIndicatorSlide` 从"上一帧的视觉
+位置"重新开始，因此连续快速切换不会跳变。
