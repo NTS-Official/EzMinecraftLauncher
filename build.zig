@@ -88,8 +88,11 @@ pub fn build(b: *std.Build) void {
         .name = "EzMinecraftLauncher",
         .root_module = exe_mod,
     });
-    exe.use_llvm = optimize == .small;
-    if (optimize == .small) exe.use_lld = true;
+    // The self-hosted (non-LLVM) codegen path drops `addWin32ResourceFile`
+    // objects, which silently removes RT_MANIFEST: the process then starts
+    // DPI-unaware (Windows bitmap-stretches the window) and loses comctl32 6.
+    // Keep LLVM for every mode so the manifest reaches the image.
+    exe.use_llvm = true;
     // Debug keeps a console so --print-command output is visible.
     exe.subsystem = switch (optimize) {
         .Debug => .console,

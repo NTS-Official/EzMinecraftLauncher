@@ -1,8 +1,19 @@
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-    <assemblyIdentity type="win32" version="1.0.0.0" name="EzMinecraftLauncher" processorArchitecture="*"/>
+<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>
+<assembly
+    xmlns="urn:schemas-microsoft-com:asm.v1"
+    manifestVersion="1.0"
+    xmlns:asmv3="urn:schemas-microsoft-com:asm.v3"
+>
+    <assemblyIdentity
+        type="win32"
+        version="0.1.0.0"
+        name="EzMinecraftLauncher"
+        processorArchitecture="*"
+    />
     <asmv3:application>
-        <asmv3:windowsSettings xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">
+        <asmv3:windowsSettings
+            xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings"
+        >
             <activeCodePage>UTF-8</activeCodePage>
             <!--
               DPI awareness is declared here rather than left to the runtime call
@@ -16,9 +27,15 @@
               because it also covers code that runs before capy.init().
               `core.platform.dpi_awareness` in docs/overview.md records the decision.
             -->
-            <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
-            <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
-            <gdiScaling xmlns="http://schemas.microsoft.com/SMI/2017/WindowsSettings">false</gdiScaling>
+            <dpiAware
+                xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings"
+            >true/pm</dpiAware>
+            <dpiAwareness
+                xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings"
+            >PerMonitorV2, PerMonitor</dpiAwareness>
+            <gdiScaling
+                xmlns="http://schemas.microsoft.com/SMI/2017/WindowsSettings"
+            >false</gdiScaling>
         </asmv3:windowsSettings>
     </asmv3:application>
     <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">

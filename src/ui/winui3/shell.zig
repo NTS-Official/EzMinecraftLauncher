@@ -913,7 +913,13 @@ pub const App = struct {
     /// incoming one (staying opaque). Interrupting a flight restarts from the
     /// last committed row, which is what `indicator_anchor` holds.
     fn beginIndicatorSlide(self: *App, page: Page) void {
-        const target = self.navPillTargetY(page) orelse return;
+        const u = self.scale;
+        if (u <= 0) return;
+        const target_px = self.navPillTargetY(page) orelse return;
+        // Keep the anchor in DIPs: the row centre is a layout position, and the
+        // animation spec works in DIPs, so a DPI change mid-flight must not
+        // shift the bar.
+        const target = target_px / u;
         if (!self.indicator_seeded) {
             self.indicator_anchor = target;
             self.indicator_seeded = true;
@@ -2088,28 +2094,30 @@ pub const App = struct {
         // single bar sits on the selected row.
         if (!self.indicator_seeded) {
             if (self.navPillTargetY(self.page)) |ty| {
-                self.indicator_anchor = ty;
+                self.indicator_anchor = ty / u;
                 self.indicator_seeded = true;
             }
         }
         if (self.indicator_seeded) {
             const width = anim.indicator.width * u;
             const radius = anim.indicator.radius * u;
+            const half = anim.indicator.height * 0.5;
             const fill = theme_mod.color(p.accent_fill);
             if (self.indicator_active) {
                 const elapsed = now - self.indicator_start_ms;
                 if (elapsed >= anim.indicator.duration_ms) {
                     self.indicator_active = false;
                 } else {
+                    // Anchors are row centres; the spec takes bar tops.
                     const outgoing = anim.indicator.bar(
-                        self.indicator_from / u,
-                        self.indicator_to / u,
+                        self.indicator_from - half,
+                        self.indicator_to - half,
                         true,
                         elapsed,
                     );
                     const incoming = anim.indicator.bar(
-                        self.indicator_from / u,
-                        self.indicator_to / u,
+                        self.indicator_from - half,
+                        self.indicator_to - half,
                         false,
                         elapsed,
                     );
@@ -2133,7 +2141,7 @@ pub const App = struct {
                 r.fillRound(
                     .{
                         .x = 3 * u,
-                        .y = self.indicator_anchor - anim.indicator.height * u * 0.5,
+                        .y = (self.indicator_anchor - half) * u,
                         .w = width,
                         .h = anim.indicator.height * u,
                     },
@@ -4280,6 +4288,14 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
 
     self.renderer = try d2d.Renderer.init(&self.composition);
     self.has_renderer = true;
+    // Startup record: which painter the binary carries and the DPI scale its
+    // first frame will use. This is the fastest way to tell a hybrid build from
+    // the D2D one when two installed binaries are in play.
+    self.logger.log(.info, "app", "渲染后端 {s}，DPI={d} scale={d:.2}", .{
+        @typeName(d2d.Renderer),
+        d2d.windowDpi(self.hwnd),
+        @as(f32, @floatFromInt(d2d.windowDpi(self.hwnd))) / 96.0,
+    });
 
     self.logger.log(.info, "app", "界面已启动，配置目录 {s}", .{self.launcher_dir});
     _ = c.SetFocus(self.hwnd);
