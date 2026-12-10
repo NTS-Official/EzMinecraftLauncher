@@ -15,14 +15,14 @@
 
 ### 明确禁止的 OOP 反模式（MUST NOT）
 
-| 禁止模式 | 为什么禁止 | 正确替代方案 |
-| :--- | :--- | :--- |
-| 把 `struct` 当 `class` 堆砌大量 `self` 方法 | 混淆数据与行为，诱导隐式状态耦合 | 保持 `struct` 为纯数据载体，用模块级自由函数处理数据 |
-| 模拟继承、Mixin 或深层嵌套组合转发 | 增加间接层，破坏数据局部性与可读性 | 扁平结构体 + 显式字段组合 + `union(enum)` 标签联合 |
-| 滥用 `anyopaque` + 手写 VTable 运行时多态 | 隐藏控制流、阻碍内联、增加间接跳转开销 | 编译期 `comptime` 泛型，或封闭集合的 `union(enum)` + 穷尽 `switch` |
+| 禁止模式                                              | 为什么禁止                                        | 正确替代方案                                                                |
+| :---------------------------------------------------- | :------------------------------------------------ | :-------------------------------------------------------------------------- |
+| 把 `struct` 当 `class` 堆砌大量 `self` 方法           | 混淆数据与行为，诱导隐式状态耦合                  | 保持 `struct` 为纯数据载体，用模块级自由函数处理数据                        |
+| 模拟继承、Mixin 或深层嵌套组合转发                    | 增加间接层，破坏数据局部性与可读性                | 扁平结构体 + 显式字段组合 + `union(enum)` 标签联合                          |
+| 滥用 `anyopaque` + 手写 VTable 运行时多态             | 隐藏控制流、阻碍内联、增加间接跳转开销            | 编译期 `comptime` 泛型，或封闭集合的 `union(enum)` + 穷尽 `switch`          |
 | 在结构体中隐藏 `Allocator` / `std.Io`（Managed 风格） | 隐藏资源所有权与分配副作用，违背 Zig 显式控制哲学 | Unmanaged 数据结构，调用点显式传入 `gpa: std.mem.Allocator` 与 `io: std.Io` |
-| Getter / Setter 样板与“信息隐藏”包装 | 无意义样板代码，掩盖内存布局 | 直接暴露透明字段，用 `const` 指针/切片约束只读访问 |
-| 全局可变单例（`var global_ctx`）与隐式状态机 | 破坏可测试性与并发安全，产生隐式依赖 | 在 `main` 或顶层显式构造状态并按参数传递 |
+| Getter / Setter 样板与“信息隐藏”包装                  | 无意义样板代码，掩盖内存布局                      | 直接暴露透明字段，用 `const` 指针/切片约束只读访问                          |
+| 全局可变单例（`var global_ctx`）与隐式状态机          | 破坏可测试性与并发安全，产生隐式依赖              | 在 `main` 或顶层显式构造状态并按参数传递                                    |
 
 > **唯一例外**：仅在实现 Zig 标准库既有接口协议（如 `std.mem.Allocator`、`std.Io.Writer` / `std.Io.Reader`）或必须跨 ABI/动态插件边界时，才允许使用显式接口表；结构体上仅保留极少数贴合标准库习惯的最小生命周期辅助（如 `deinit`），业务操作一律写成自由函数。
 
@@ -45,12 +45,14 @@
 ## 3. 函数式与过程式编码细则
 
 ### 函数式约束
+
 - **默认不可变**：凡是不需要修改的绑定一律用 `const`，切片参数默认 `[]const T`，指针默认 `*const T`。
 - **表达式导向**：优先利用 Zig 的 `if` 表达式、`switch` 表达式与带标签块（`const val = blk: { ... break :blk res; };`）初始化 `const` 变量，减少先声明 `var x = undefined;` 再赋值的写法。
 - **穷尽模式匹配**：对 `enum` 和 `union(enum)` 使用穷尽 `switch`，尽量避免用 `else =>` 吞掉未来新增的变体。
 - **显式错误与缺失**：使用 `?T` 和 `!T` 表达可空与可失败；禁止用魔法数字（如 `-1`、`0`）表示错误，禁止无依据的 `.?` 或 `catch unreachable`（除非在紧邻位置有不变量证明或注释说明）。
 
 ### 过程式约束
+
 - **扁平控制流**：通过前置守卫（guard clause）和早返回减少嵌套层级，函数嵌套深度尽量不超过 3 层。
 - **资源获取即登记清理**：`defer` 和 `errdefer` 必须紧跟在资源申请语句之后。
 - **模块即命名空间**：每个 `.zig` 文件本身就是一个结构体命名空间，直接导出类型定义与操作该类型的自由函数。
@@ -102,6 +104,7 @@ pub fn stepParticles(data: ParticleData, dt: f32) void {
 AI Agent 极易凭旧记忆生成 Zig 0.11–0.16 的失效代码。以下条目基于 [Zig 0.17.0 Release Notes](https://ziglang.org/download/0.17.0/release-notes.html)、[Zig 0.16.0 Release Notes](https://ziglang.org/download/0.16.0/release-notes.html) 与 [Zig 0.17 变更对照](https://www.ziglang.in/learn/getting-started/zig-0-17/)，**必须严格遵守**：
 
 ### 4.1 入口函数与显式 `std.Io`（0.16+ / 0.17+）
+
 - 入口必须采用 Juicy Main：`pub fn main(init: std.process.Init) !void`。
 - 从 `init` 获取并向下显式传递：`init.io`（I/O 实例）、`init.gpa`（通用分配器）、`init.arena.allocator()`（进程级 Arena）。测试中使用 `std.testing.io` 与 `std.testing.allocator`。
 - 所有文件、目录、网络、定时器、异步任务与同步原语均通过 `std.Io` 调用（如 `std.Io.Dir.cwd().openFile(io, path, .{})`、`std.Io.File.stdout().writerStreaming(io, &buf)`、`std.Io.Group`、`std.Io.Mutex`）；**禁止**使用已废弃的旧式 `std.fs` 隐式 I/O 或旧无缓冲 Writer。
@@ -109,34 +112,35 @@ AI Agent 极易凭旧记忆生成 Zig 0.11–0.16 的失效代码。以下条目
 
 ### 4.2 语言级移除与新增内建函数（0.17 必检）
 
-| 场景 | 禁止的旧写法（0.16 及以前） | 必须使用的 Zig >= 0.17 写法 |
-| :--- | :--- | :--- |
-| 数组重复 | `"-" ** 12` | `const rule: [12]u8 = @splat('-');` |
-| 错误清理捕获 | `errdefer \|err\| log(err);` | 在调用点 `catch \|err\| { log(err); return err; }`（不带捕获的纯 `errdefer` 仍可用） |
-| 枚举/压缩结构与整数互转 | `@intFromEnum` / `@enumFromInt` | `@backingInt(val)` / `@fromBackingInt(int_val)` |
-| 向上整除 | 手写 `(a + b - 1) / b` | `@divCeil(a, b)`（保证除数非零）或 `std.math.divCeil` |
-| 空值与零宽类型 | `void{}`、`i0` | `{}`、`u0` |
-| C 头文件互操作 | `@cImport` / `@cInclude` / `@cDefine` | 在 `build.zig` 中使用 `b.addTranslateC` / `translate-c` 外部包生成模块并 `@import` |
-| 链接属性 | `.internal`、`.link_once` | `.weak` 等 0.17 有效链接类型 |
-| 声明反射 | 假定 `@hasDecl` 可探测私有声明 | 注意 `@hasDecl` 仅对 `pub` 声明返回 `true` |
-| `@bitCast` 限制 | 对 `extern struct` / `extern union` 直接 `@bitCast` | 改用指针 `@ptrCast` 或重构类型；对数组/向量使用 `@bitCast` 时必须核对 0.17 语义 |
+| 场景                    | 禁止的旧写法（0.16 及以前）                         | 必须使用的 Zig >= 0.17 写法                                                          |
+| :---------------------- | :-------------------------------------------------- | :----------------------------------------------------------------------------------- |
+| 数组重复                | `"-" ** 12`                                         | `const rule: [12]u8 = @splat('-');`                                                  |
+| 错误清理捕获            | `errdefer \|err\| log(err);`                        | 在调用点 `catch \|err\| { log(err); return err; }`（不带捕获的纯 `errdefer` 仍可用） |
+| 枚举/压缩结构与整数互转 | `@intFromEnum` / `@enumFromInt`                     | `@backingInt(val)` / `@fromBackingInt(int_val)`                                      |
+| 向上整除                | 手写 `(a + b - 1) / b`                              | `@divCeil(a, b)`（保证除数非零）或 `std.math.divCeil`                                |
+| 空值与零宽类型          | `void{}`、`i0`                                      | `{}`、`u0`                                                                           |
+| C 头文件互操作          | `@cImport` / `@cInclude` / `@cDefine`               | 在 `build.zig` 中使用 `b.addTranslateC` / `translate-c` 外部包生成模块并 `@import`   |
+| 链接属性                | `.internal`、`.link_once`                           | `.weak` 等 0.17 有效链接类型                                                         |
+| 声明反射                | 假定 `@hasDecl` 可探测私有声明                      | 注意 `@hasDecl` 仅对 `pub` 声明返回 `true`                                           |
+| `@bitCast` 限制         | 对 `extern struct` / `extern union` 直接 `@bitCast` | 改用指针 `@ptrCast` 或重构类型；对数组/向量使用 `@bitCast` 时必须核对 0.17 语义      |
 
 ### 4.3 标准库与 `comptime` 反射变更（0.17 必检）
 
-| 领域 | 禁止的旧写法 | 必须使用的 Zig >= 0.17 写法 |
-| :--- | :--- | :--- |
-| 编译器元类型命名空间 | `std.builtin.Type`、`std.builtin.OptimizeMode`、`builtin.os` | `std.lang.Type`、`std.lang.Optimize`、`builtin.target.os`（`cpu`/`abi`/`object_format` 同理） |
-| 构建模式枚举 | `builtin.mode == .Debug` / `.ReleaseFast` | `builtin.optimize == .debug` / `.safe` / `.fast` / `.small`；安全检查查询用 `std.lang.Optimize.runtimeSafety` |
-| `@typeInfo` 反射（SoA） | `info.fields[i].name`、`std.meta.fields`、`std.meta.Int`、`std.meta.Tuple` | `info.field_names[i]`、`info.field_types[i]`、`info.field_attrs[i]`、`e.field_values[i]`、`decl_names[i]`、`@Int`、`@Tuple` |
-| 调试/安全分配器 | `std.heap.DebugAllocator(.{})` | `std.heap.SafeAllocator.init(backing, .{})`（`deinit()` 返回泄漏计数 `usize`） |
-| 栈优先回退分配器 | `std.heap.stackFallback(size, gpa)` | `std.heap.BufferFirstAllocator.init(&stack_buf, gpa)` |
-| 内存格式化与拷贝 | `std.fmt.allocPrint`、`std.fmt.bufPrint`、`bufPrintZ`、`dupeZ` | `gpa.print(...)`、`std.mem.print(&buf, ...)`、`std.mem.printSentinel`、`gpa.dupeSentinel` |
-| `ArrayList`（Unmanaged） | `list.getLast()` / `list.getLastOrNull()` | `list.last()`（返回 `?T`） |
-| 位集合初始化 | `StaticBitSet(N).initEmpty()` / `DynamicBitSetUnmanaged` | `var bs: std.bit_set.Static(N) = .empty;` / `std.bit_set.Dynamic`（或 `.full`） |
-| **静默语义陷阱** | `std.mem.containsAtLeastScalar(T, slice, count, elem)` | `std.mem.containsAtLeastScalar(T, slice, elem, count)`（**先元素、后计数**，旧顺序仍能编译但结果错误！） |
-| GPU / SPIR-V | `std.gpu` | `std.spirv`（并可使用 `@SpirvType`） |
+| 领域                     | 禁止的旧写法                                                               | 必须使用的 Zig >= 0.17 写法                                                                                                 |
+| :----------------------- | :------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------- |
+| 编译器元类型命名空间     | `std.builtin.Type`、`std.builtin.OptimizeMode`、`builtin.os`               | `std.lang.Type`、`std.lang.Optimize`、`builtin.target.os`（`cpu`/`abi`/`object_format` 同理）                               |
+| 构建模式枚举             | `builtin.mode == .Debug` / `.ReleaseFast`                                  | `builtin.optimize == .debug` / `.safe` / `.fast` / `.small`；安全检查查询用 `std.lang.Optimize.runtimeSafety`               |
+| `@typeInfo` 反射（SoA）  | `info.fields[i].name`、`std.meta.fields`、`std.meta.Int`、`std.meta.Tuple` | `info.field_names[i]`、`info.field_types[i]`、`info.field_attrs[i]`、`e.field_values[i]`、`decl_names[i]`、`@Int`、`@Tuple` |
+| 调试/安全分配器          | `std.heap.DebugAllocator(.{})`                                             | `std.heap.SafeAllocator.init(backing, .{})`（`deinit()` 返回泄漏计数 `usize`）                                              |
+| 栈优先回退分配器         | `std.heap.stackFallback(size, gpa)`                                        | `std.heap.BufferFirstAllocator.init(&stack_buf, gpa)`                                                                       |
+| 内存格式化与拷贝         | `std.fmt.allocPrint`、`std.fmt.bufPrint`、`bufPrintZ`、`dupeZ`             | `gpa.print(...)`、`std.mem.print(&buf, ...)`、`std.mem.printSentinel`、`gpa.dupeSentinel`                                   |
+| `ArrayList`（Unmanaged） | `list.getLast()` / `list.getLastOrNull()`                                  | `list.last()`（返回 `?T`）                                                                                                  |
+| 位集合初始化             | `StaticBitSet(N).initEmpty()` / `DynamicBitSetUnmanaged`                   | `var bs: std.bit_set.Static(N) = .empty;` / `std.bit_set.Dynamic`（或 `.full`）                                             |
+| **静默语义陷阱**         | `std.mem.containsAtLeastScalar(T, slice, count, elem)`                     | `std.mem.containsAtLeastScalar(T, slice, elem, count)`（**先元素、后计数**，旧顺序仍能编译但结果错误！）                    |
+| GPU / SPIR-V             | `std.gpu`                                                                  | `std.spirv`（并可使用 `@SpirvType`）                                                                                        |
 
 ### 4.4 构建系统规范（`build.zig` >= 0.17）
+
 - 0.17 将 Build System 拆分为 **Configurer** 与 **Maker** 进程，**禁止**编写自定义 `makeFn` 构建步骤；需自定义构建逻辑时，编写独立 Zig 小工具并通过 `b.addExecutable` + `b.addRunArtifact` 执行。
 - 透传命令行参数使用 `run_cmd.addPassthruArgs()`，**禁止**使用已移除的 `if (b.args) |args| run_cmd.addArgs(args)`。
 - 项目根路径使用 `b.root`（禁止 `b.build_root`、`b.pathFromRoot()`、`b.getInstallPath()`）；延迟依赖与可失败运行使用 `b.dependencyLazy`、`b.runFallible`。
@@ -160,7 +164,25 @@ AI Agent 极易凭旧记忆生成 Zig 0.11–0.16 的失效代码。以下条目
 
 ---
 
-## 6. Agent 提交前自检清单（MANDATORY）
+## 6. 注释与文档规范
+
+1. 文档中**不允许出现**有关此前的尝试、用户的要求和为了解释而解释的内容，仅记录用法。
+2. 代码注释中可以出现此前的尝试，但不能出现用户的要求。
+3. 完成每轮的更改后，将**当前要求的实施进度**记录到 `PROCESS.md` 中，并将最终用法组织好语言写入文档 `docs\` 中。
+   `docs\` 根据已有的层级和分块来组织。
+
+```text
+docs\
+   core\
+   ui\
+   linux\
+   win\
+overview.md
+```
+
+4. 历史完成的实施进度全部记录到 `docs\history` 中，按照功能/修复的部分和不同进行分块撰写。
+
+## 7. Agent 提交前自检清单（MANDATORY）
 
 在输出或修改任何 Zig 代码前，Agent 必须逐项核对：
 
