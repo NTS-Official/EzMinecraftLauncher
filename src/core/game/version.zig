@@ -1,12 +1,18 @@
-//! Modern (1.13+) Minecraft version JSON parsing.
+//! Vanilla Minecraft version JSON parsing (1.x era shapes through 26.x).
 //!
 //! Mirrors the semantics of Prism Launcher's `launcher/minecraft/Rule.cpp`,
-//! `RuntimeContext.h`, `GradleSpecifier.h` and `Library.cpp`, restricted to
-//! what 26.x actually ships:
-//!   - only `os.name` rules (values seen: linux / osx / windows)
-//!   - no `natives` classifier maps, no `extract` blocks
-//!   - natives are ordinary artifacts whose name carries a `natives-<x>`
-//!     classifier
+//! `RuntimeContext.h`, `GradleSpecifier.h` and `Library.cpp`:
+//!   - `os.name` / `os.arch` / `os.version` rules (os.version is a small
+//!     regex subset; rules defer when the OS version is unknown)
+//!   - legacy `natives` maps (with `${arch}` substitution) resolving to
+//!     `downloads.classifiers` artifacts or derived gradle paths
+//!   - no library-level `extract` handling here beyond the exclude list
+//!     capture; the natives executor applies it
+//!   - modern `arguments` and legacy `minecraftArguments` both normalize
+//!     into `jvm_args` / `game_args` argument entries
+//!
+//! The result is loader-neutral data (see `launch_plan.zig`): nothing in the
+//! download or launch machinery should have to look at Mojang JSON fields.
 //!
 //! Slices returned by `parse` point into the arena the caller passes in, so
 //! there is no separate deinit: free the arena and everything goes away.
@@ -29,9 +35,19 @@ pub const Arch = enum { x86_64, aarch64, x86, unknown };
 pub const Target = struct {
     os: Os,
     arch: Arch,
+    /// OS version string for `os.version` rules (regex). Empty means unknown:
+    /// any rule naming it defers rather than matching.
+    os_version: []const u8 = "",
 
     pub fn current() Target {
-        return .{ .os = currentOs(), .arch = currentArch() };
+        return .{ .os = currentOs(), .arch = currentArch(), .os_version = "" };
+    }
+
+    /// Copy with a known OS version string (test helper).
+    pub fn withVersion(self: Target, v: []const u8) Target {
+        var copy = self;
+        copy.os_version = v;
+        return copy;
     }
 
     /// Prism's `RuntimeContext::getClassifier()`, e.g. "windows-x86_64".
@@ -102,6 +118,152 @@ pub fn osName(os: Os) []const u8 {
     };
 }
 
+/// "x86" / "x86_64" / "arm64", as spelled in `os.arch` rules (Mojang uses
+/// the JVM-reported `os.arch` values; 64-bit JVMs report `x86_64` on Windows
+/// and `aarch64` on ARM).
+pub fn archName(arch: Arch) []const u8 {
+    return switch (arch) {
+        .x86_64 => "x86_64",
+        .aarch64 => "aarch64",
+        .x86 => "x86",
+        .unknown => "unknown",
+    };
+}
+
+/// JVM bitness for `${arch}` substitution in legacy `natives` classifier
+/// patterns: "32" or "64".
+pub fn archBits(arch: Arch) []const u8 {
+    return switch (arch) {
+        .x86 => "32",
+        else => "64",
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Minimal regex subset for os.version rules
+// ---------------------------------------------------------------------------
+
+/// Matches Mojang's `os.version` regexes. The manifests only ever use a
+/// small subset (literals, `.`, `\\.`, `^` / `$` anchors, `[a-b]` classes,
+/// `*` / `+` quantifiers), so a compact backtracking matcher covers them
+/// without pulling in a regex library. Unknown escapes make the pattern
+/// non-matching rather than silently literal.
+pub fn matchPattern(pattern: []const u8, text: []const u8) bool {
+    // Anchored patterns only try offset 0; otherwise every offset is tried.
+    if (pattern.len > 0 and pattern[0] == '^') {
+        return matchHere(pattern[1..], text);
+    }
+    var start: usize = 0;
+    while (true) {
+        if (matchHere(pattern, text[start..])) return true;
+        if (start == text.len) return false;
+        start += 1;
+    }
+}
+
+fn matchHere(pattern: []const u8, text: []const u8) bool {
+    if (pattern.len == 0) return true; // end of pattern: accept
+    if (pattern[0] == '$' and pattern.len == 1) return text.len == 0;
+
+    // Quantifier on the current atom. The quantifier marker sits directly
+    // after the atom, so for multi-char atoms (`[0-9]+`, `\d+`) its offset is
+    // `atom_len`, not 1.
+    const atom_len = atomLen(pattern);
+    if (atom_len == 0) return false; // malformed atom (e.g. trailing backslash)
+    const quantified = pattern.len > atom_len and
+        (pattern[atom_len] == '*' or pattern[atom_len] == '+');
+    const min: usize = if (quantified and pattern[atom_len] == '+') 1 else 0;
+
+    if (quantified) {
+        // Greedy: consume as many matching atoms as possible, then backtrack.
+        var count: usize = 0;
+        var consumed: usize = 0;
+        while (matchAtom(pattern[0..atom_len], text[consumed..])) |n| {
+            count += 1;
+            consumed += n;
+            if (consumed >= text.len and n == 0) break;
+            if (n == 0) break; // zero-width atom would loop forever
+        }
+        if (count < min) return false;
+        // Continuation starts after the quantifier marker, which sits one
+        // whole atom past the start — not a fixed offset of 2.
+        var used = consumed;
+        while (true) {
+            if (matchHere(pattern[atom_len + 1 ..], text[used..])) return true;
+            if (used == 0 or count == 0) return false;
+            used -= lastAtomLen(pattern[0..atom_len], text[0..used]) orelse return false;
+            count -= 1;
+        }
+    }
+
+    if (matchAtom(pattern[0..atom_len], text)) |n| {
+        return matchHere(pattern[atom_len..], text[n..]);
+    }
+    return false;
+}
+
+fn atomLen(pattern: []const u8) usize {
+    return switch (pattern[0]) {
+        '\\' => if (pattern.len < 2) 0 else 2,
+        '[' => if (std.mem.indexOfScalar(u8, pattern[1..], ']')) |close| close + 2 else 0,
+        else => 1,
+    };
+}
+
+/// Matches one atom against the start of `text`; returns consumed length.
+fn matchAtom(atom: []const u8, text: []const u8) ?usize {
+    if (text.len == 0 and !(atom.len == 1 and atom[0] == '$')) return null;
+    return switch (atom[0]) {
+        '\\' => switch (atom[1]) {
+            '.', '\\' => if (text[0] == atom[1]) 1 else null,
+            'd' => if (std.ascii.isDigit(text[0])) 1 else null,
+            'w' => if (std.ascii.isAlphanumeric(text[0]) or text[0] == '_') 1 else null,
+            else => null, // unsupported escape: never matches
+        },
+        '.' => 1,
+        '[' => if (matchClass(atom, text[0])) 1 else null,
+        '^' => if (false) null else null, // anchor handled by caller; unreachable here
+        else => if (text[0] == atom[0]) 1 else null,
+    };
+}
+
+/// Length the last consumed atom took inside `text`, for backtracking a
+/// quantifier one step.
+fn lastAtomLen(atom: []const u8, text: []const u8) ?usize {
+    if (text.len == 0) return null;
+    return switch (atom[0]) {
+        '\\', '.' => 1,
+        '[' => if (matchClass(atom, text[text.len - 1])) 1 else null,
+        else => if (text[text.len - 1] == atom[0]) 1 else null,
+    };
+}
+
+fn matchClass(class: []const u8, c: u8) bool {
+    var body = class[1 .. class.len - 1];
+    var negate = false;
+    if (body.len > 0 and body[0] == '^') {
+        negate = true;
+        body = body[1..];
+    }
+    var matched = false;
+    var i: usize = 0;
+    while (i < body.len) {
+        if (body[i] == '\\' and i + 1 < body.len) {
+            if (body[i + 1] == c) matched = true;
+            i += 2;
+            continue;
+        }
+        if (i + 2 < body.len and body[i + 1] == '-') {
+            if (body[i] <= c and c <= body[i + 2]) matched = true;
+            i += 3;
+            continue;
+        }
+        if (body[i] == c) matched = true;
+        i += 1;
+    }
+    return matched != negate;
+}
+
 // ---------------------------------------------------------------------------
 // Rules
 // ---------------------------------------------------------------------------
@@ -109,6 +271,7 @@ pub fn osName(os: Os) []const u8 {
 pub const Rule = struct {
     allow: bool,
     os_name: ?[]const u8 = null,
+    os_arch: ?[]const u8 = null,
     os_version: ?[]const u8 = null,
     /// A rule mentioning `features` cannot be evaluated here (feature support
     /// is out of scope), so the entry carrying it is dropped entirely.
@@ -120,6 +283,15 @@ pub const Rule = struct {
 pub fn ruleResult(rule: Rule, target: Target) ?bool {
     if (rule.os_name) |name| {
         if (!std.mem.eql(u8, name, osName(target.os))) return null;
+    }
+    if (rule.os_arch) |arch| {
+        if (!std.mem.eql(u8, arch, archName(target.arch))) return null;
+    }
+    if (rule.os_version) |pattern| {
+        // Unknown OS version defers: the rule cannot be evaluated, so it must
+        // not decide the outcome either way.
+        if (target.os_version.len == 0) return null;
+        if (!matchPattern(pattern, target.os_version)) return null;
     }
     return rule.allow;
 }
@@ -188,6 +360,23 @@ pub const Gradle = struct {
             name,
         });
     }
+
+    /// `group/artifact/version/fileName` with `/` separators, the layout used
+    /// inside library download URLs (and in Mojang's own `path` hints).
+    pub fn toPathForward(self: Gradle, arena: std.mem.Allocator) ![]const u8 {
+        const name = try self.fileName(arena);
+        defer arena.free(name);
+
+        var group_dir = std.ArrayListUnmanaged(u8).empty;
+        errdefer group_dir.deinit(arena);
+        for (self.group) |ch| {
+            try group_dir.append(arena, if (ch == '.') '/' else ch);
+        }
+
+        return std.mem.concat(arena, u8, &.{
+            group_dir.items, "/", self.artifact, "/", self.version, "/", name,
+        });
+    }
 };
 
 /// Parses `group:artifact:version[:classifier][@extension]` exactly like
@@ -224,6 +413,35 @@ pub fn parseGradle(name: []const u8) !Gradle {
 // Libraries
 // ---------------------------------------------------------------------------
 
+pub const ClassifierArtifact = struct {
+    /// The classifier key inside `downloads.classifiers`, e.g.
+    /// `natives-windows-${arch}` (before substitution) or a concrete name.
+    classifier: []const u8,
+    path_hint: ?[]const u8 = null,
+    url: ?[]const u8 = null,
+    sha1: ?[]const u8 = null,
+    size: ?u64 = null,
+};
+
+pub const OsNativesEntry = struct {
+    /// Key from the legacy `natives` map: "linux" / "osx" / "windows".
+    os: []const u8,
+    /// Classifier pattern, possibly containing `${arch}`.
+    classifier: []const u8,
+};
+
+/// One resolved natives bundle for the current target, ready to be turned
+/// into a download task plus an extraction job by any executor.
+pub const NativeArtifact = struct {
+    url: []const u8,
+    /// Path relative to `libraries/`.
+    rel_path: []const u8,
+    sha1: ?[]const u8 = null,
+    size: ?u64 = null,
+    /// `extract.exclude` prefixes from the library entry; empty when absent.
+    exclude: []const []const u8 = &.{},
+};
+
 pub const Library = struct {
     name: []const u8,
     gradle: Gradle,
@@ -234,12 +452,26 @@ pub const Library = struct {
     url: ?[]const u8 = null,
     sha1: ?[]const u8 = null,
     size: ?u64 = null,
-    /// True when the entry carries a legacy `natives` map, i.e. the natives live
-    /// in a separate classifier artifact that has to be unzipped into the
-    /// natives folder before java starts (Prism's `Library::isNative()`).
+    /// The library's own repository base (`"url"` field), used by pre-1.6-era
+    /// libraries that carry no `downloads` block. Empty means the official
+    /// repository.
+    url_base: []const u8 = "",
+    /// `downloads.classifiers`, for legacy natives bundles.
+    classifiers: []const ClassifierArtifact = &.{},
+    /// Legacy `natives` map entries (`{ "windows": "natives-windows" }`).
+    /// Empty when the library has no map.
+    natives_map: []const OsNativesEntry = &.{},
+    /// `extract.exclude` prefixes for the natives extraction.
+    extract_exclude: []const []const u8 = &.{},
+
+    /// True when the entry carries a legacy `natives` map, i.e. the natives
+    /// live in a separate classifier artifact that has to be unzipped into
+    /// the natives folder before java starts (Prism's `Library::isNative()`).
     /// 26.x has no such maps: its `natives-windows` artifacts are ordinary
     /// classpath jars whose DLLs LWJGL extracts itself.
-    has_natives_map: bool = false,
+    pub fn hasNativesMap(self: Library) bool {
+        return self.natives_map.len != 0;
+    }
 
     pub fn isActive(self: Library, target: Target) bool {
         if (!rulesAllow(self.rules, target)) return false;
@@ -271,7 +503,100 @@ pub const Library = struct {
         }
         return self.gradle.fileName(allocator);
     }
+
+    /// Download URL for the classpath artifact. When the JSON gives one it is
+    /// authoritative; otherwise it is derived from the library's repository
+    /// base (pre-1.6-era libraries) over the gradle path with `/` separators.
+    pub fn artifactUrl(self: Library, allocator: std.mem.Allocator) !?[]const u8 {
+        if (self.url) |u| return u;
+        if (self.path_hint) |hint| {
+            return try self.joinUrlBase(allocator, hint);
+        }
+        // gradle.toPath uses platform separators; URLs always want '/'.
+        var buf = std.ArrayListUnmanaged(u8).empty;
+        errdefer buf.deinit(allocator);
+        for (self.gradle.group) |ch| try buf.append(allocator, if (ch == '.') '/' else ch);
+        for ([_][]const u8{ "/", self.gradle.artifact, "/", self.gradle.version, "/" }) |part| {
+            try buf.appendSlice(allocator, part);
+        }
+        try buf.appendSlice(allocator, try self.fileName(allocator));
+        return try self.joinUrlBase(allocator, buf.items);
+    }
+
+    fn joinUrlBase(self: Library, allocator: std.mem.Allocator, tail: []const u8) !?[]const u8 {
+        const base = if (self.url_base.len > 0) self.url_base else "https://libraries.minecraft.net/";
+        return try std.mem.concat(allocator, u8, &.{ base, if (base.len > 0 and base[base.len - 1] != '/') "/" else "", tail });
+    }
+
+    /// Resolves the legacy natives bundle for `target`, or null when the
+    /// library has no `natives` map (or no entry for the current OS).
+    /// The gradle specifier with `classifier` appended, as a fresh value in
+    /// `arena`.
+    fn gradleWithClassifier(self: Library, arena: std.mem.Allocator, classifier: []const u8) !Gradle {
+        const name = try std.mem.concat(arena, u8, &.{
+            self.gradle.group, ":", self.gradle.artifact, ":", self.gradle.version, ":", classifier,
+        });
+        var gradle = try parseGradle(name);
+        gradle.extension = self.gradle.extension;
+        return gradle;
+    }
 };
+
+/// Resolves `lib`'s legacy natives bundle for `target`; all returned strings
+/// live in `arena`. Returns null when the library has no `natives` map or no
+/// map entry for the current OS.
+pub fn nativeArtifact(lib: Library, target: Target, arena: std.mem.Allocator) !?NativeArtifact {
+    if (!lib.hasNativesMap()) return null;
+
+    // The map key must match the current OS, else this library simply has
+    // no natives here.
+    var pattern: ?[]const u8 = null;
+    for (lib.natives_map) |entry| {
+        if (std.mem.eql(u8, entry.os, osName(target.os))) pattern = entry.classifier;
+    }
+    const classifier_pattern = pattern orelse return null;
+
+    // `${arch}` substitution, as Prism's classifier handling does.
+    const arch_bits = archBits(target.arch);
+    const classifier = if (std.mem.indexOf(u8, classifier_pattern, "${arch}")) |at|
+        try std.mem.concat(arena, u8, &.{
+            classifier_pattern[0..at],
+            arch_bits,
+            classifier_pattern[at + "${arch}".len ..],
+        })
+    else
+        classifier_pattern;
+
+    // Authoritative `downloads.classifiers` entry first: its fields are
+    // copied straight into the result.
+    for (lib.classifiers) |candidate| {
+        if (!std.mem.eql(u8, candidate.classifier, classifier)) continue;
+        if (candidate.url == null) return null;
+        const rel = candidate.path_hint orelse blk: {
+            const derived = try lib.gradleWithClassifier(arena, classifier);
+            break :blk try derived.toPathForward(arena);
+        };
+        return .{
+            .url = candidate.url.?,
+            .rel_path = rel,
+            .sha1 = candidate.sha1,
+            .size = candidate.size,
+            .exclude = lib.extract_exclude,
+        };
+    }
+
+    // Fall back to a derived gradle artifact over the library's base URL.
+    const derived = try lib.gradleWithClassifier(arena, classifier);
+    const base = if (lib.url_base.len > 0) lib.url_base else "https://libraries.minecraft.net/";
+    const slash: []const u8 = if (base.len > 0 and base[base.len - 1] != '/') "/" else "";
+    return .{
+        .url = try std.mem.concat(arena, u8, &.{ base, slash, try derived.toPathForward(arena) }),
+        .rel_path = try derived.toPathForward(arena),
+        .sha1 = null,
+        .size = null,
+        .exclude = lib.extract_exclude,
+    };
+}
 
 // ---------------------------------------------------------------------------
 // Arguments
@@ -322,6 +647,13 @@ pub const Version = struct {
     libraries: []const Library = &.{},
     jvm_args: []const ArgEntry = &.{},
     game_args: []const ArgEntry = &.{},
+    /// Legacy single-string game arguments (`minecraftArguments`), kept for
+    /// diagnostics; they are already expanded into `game_args` at parse time.
+    minecraft_arguments: ?[]const u8 = null,
+    /// Default JVM arguments injected when the JSON has no modern `arguments`
+    /// block, matching the fixed set Mojang's old launcher applied.
+    /// Prism builds the same list in `MinecraftInstance::getJVMArguments`.
+    legacy_jvm_args: []const ArgEntry = &.{},
     log_arg: ?[]const u8 = null,
     log_url: ?[]const u8 = null,
     log_sha1: ?[]const u8 = null,
@@ -337,6 +669,24 @@ pub const Version = struct {
         errdefer out.deinit(allocator);
         for (self.libraries) |*lib| {
             if (lib.isActive(target)) try out.append(allocator, lib);
+        }
+        return out;
+    }
+
+    /// Legacy natives bundles for `target`, one per active library with a
+    /// `natives` map. All strings live in `arena`.
+    pub fn nativeArtifacts(
+        self: Version,
+        arena: std.mem.Allocator,
+        target: Target,
+    ) !std.ArrayListUnmanaged(NativeArtifact) {
+        var out = std.ArrayListUnmanaged(NativeArtifact).empty;
+        errdefer out.deinit(arena);
+        for (self.libraries) |lib| {
+            if (!lib.isActive(target)) continue;
+            if (try nativeArtifact(lib, target, arena)) |artifact| {
+                try out.append(arena, artifact);
+            }
         }
         return out;
     }
@@ -423,9 +773,31 @@ fn parseLibraries(arena: std.mem.Allocator, value: jsonz.dom.Node) ![]const Libr
         const gradle = parseGradle(name) catch continue;
 
         var lib = Library{ .name = name, .gradle = gradle };
+        if (str(item, "url")) |base| lib.url_base = base;
         if (field(item, "rules")) |rules| lib.rules = try parseRules(arena, rules);
+        if (field(item, "extract")) |extract| {
+            if (field(extract, "exclude")) |exclude| {
+                var list = std.ArrayListUnmanaged([]const u8).empty;
+                var it = exclude.arrayIterator() catch return Error.WrongType;
+                while (it.next()) |entry| {
+                    const prefix = entry.asString() orelse return Error.WrongType;
+                    try list.append(arena, prefix);
+                }
+                lib.extract_exclude = try list.toOwnedSlice(arena);
+            }
+        }
         if (field(item, "natives")) |natives_map| {
-            lib.has_natives_map = natives_map.isObject() and (natives_map.len() catch 0) != 0;
+            // Legacy map: `"<os>": "<classifier>"`. Empty or non-object maps
+            // count as no map at all.
+            if (natives_map.isObject() and (natives_map.len() catch 0) != 0) {
+                var entries = std.ArrayListUnmanaged(OsNativesEntry).empty;
+                var map = natives_map.objectIterator() catch return Error.WrongType;
+                while (map.next()) |kv| {
+                    const classifier = kv.value.asString() orelse return Error.WrongType;
+                    try entries.append(arena, .{ .os = kv.key, .classifier = classifier });
+                }
+                lib.natives_map = try entries.toOwnedSlice(arena);
+            }
         }
         if (field(item, "downloads")) |downloads| {
             if (field(downloads, "artifact")) |artifact| {
@@ -434,10 +806,57 @@ fn parseLibraries(arena: std.mem.Allocator, value: jsonz.dom.Node) ![]const Libr
                 lib.sha1 = str(artifact, "sha1");
                 lib.size = uint(artifact, "size");
             }
+            if (field(downloads, "classifiers")) |classifiers| {
+                var list = std.ArrayListUnmanaged(ClassifierArtifact).empty;
+                var map = classifiers.objectIterator() catch return Error.WrongType;
+                while (map.next()) |kv| {
+                    var artifact = ClassifierArtifact{ .classifier = kv.key };
+                    artifact.path_hint = str(kv.value, "path");
+                    artifact.url = str(kv.value, "url");
+                    artifact.sha1 = str(kv.value, "sha1");
+                    artifact.size = uint(kv.value, "size");
+                    try list.append(arena, artifact);
+                }
+                lib.classifiers = try list.toOwnedSlice(arena);
+            }
         }
         try libs.append(arena, lib);
     }
     return libs.toOwnedSlice(arena);
+}
+
+/// The fixed JVM argument set Mojang's old launcher applied to versions
+/// without a modern `arguments` block.
+fn legacyJvmEntries(arena: std.mem.Allocator) ![]const ArgEntry {
+    var entries = std.ArrayListUnmanaged(ArgEntry).empty;
+    errdefer entries.deinit(arena);
+    const fixed = [_][]const u8{
+        "-Djava.library.path=${natives_directory}",
+        "-cp",
+        "${classpath}",
+        "-Dminecraft.launcher.brand=${launcher_name}",
+        "-Dminecraft.launcher.version=${launcher_version}",
+    };
+    for (fixed) |value| {
+        const vals = try arena.alloc([]const u8, 1);
+        vals[0] = value;
+        try entries.append(arena, .{ .values = vals });
+    }
+    return entries.toOwnedSlice(arena);
+}
+
+/// Splits a legacy `minecraftArguments` string into game argument entries:
+/// whitespace-separated tokens, no rules.
+fn parseLegacyGameArgs(arena: std.mem.Allocator, arguments: []const u8) ![]const ArgEntry {
+    var entries = std.ArrayListUnmanaged(ArgEntry).empty;
+    errdefer entries.deinit(arena);
+    var it = std.mem.tokenizeAny(u8, arguments, " \t");
+    while (it.next()) |token| {
+        const vals = try arena.alloc([]const u8, 1);
+        vals[0] = token;
+        try entries.append(arena, .{ .values = vals });
+    }
+    return entries.toOwnedSlice(arena);
 }
 
 /// Parses a version JSON document. All returned memory lives in `arena`.
@@ -484,6 +903,12 @@ pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Version {
     if (field(root, "arguments")) |arguments| {
         if (field(arguments, "jvm")) |jvm| version.jvm_args = try parseArgs(arena, jvm);
         if (field(arguments, "game")) |game| version.game_args = try parseArgs(arena, game);
+    } else if (str(root, "minecraftArguments")) |legacy_args| {
+        // Pre-1.13 shape: one flat string, no per-argument rules, no modern
+        // JVM block. Normalize exactly like Prism's legacy profile does.
+        version.minecraft_arguments = legacy_args;
+        version.game_args = try parseLegacyGameArgs(arena, legacy_args);
+        version.jvm_args = try legacyJvmEntries(arena);
     }
 
     if (field(root, "logging")) |logging| {
@@ -696,11 +1121,151 @@ test "legacy natives maps are told apart from 26.x classifier artifacts" {
 
     try std.testing.expectEqual(@as(usize, 3), version.libraries.len);
     // The first one must be unzipped into the natives folder...
-    try std.testing.expect(version.libraries[0].has_natives_map);
+    try std.testing.expect(version.libraries[0].hasNativesMap());
+    try std.testing.expectEqual(@as(usize, 2), version.libraries[0].natives_map.len);
     // ...while 26.x's `:natives-windows` artifact is just a classpath jar, and
     // an empty map counts as no map at all.
-    try std.testing.expect(!version.libraries[1].has_natives_map);
-    try std.testing.expect(!version.libraries[2].has_natives_map);
+    try std.testing.expect(!version.libraries[1].hasNativesMap());
+    try std.testing.expect(!version.libraries[2].hasNativesMap());
+}
+
+test "legacy minecraftArguments normalizes into game args with fixed jvm defaults" {
+    const a = std.testing.allocator;
+    const json =
+        \\{
+        \\  "id": "1.7.10",
+        \\  "mainClass": "net.minecraft.client.main.Main",
+        \\  "minecraftArguments": "--username ${auth_player_name} --version 1.7.10",
+        \\  "libraries": []
+        \\}
+    ;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const version = try parse(arena, json);
+
+    try std.testing.expectEqualStrings(
+        "--username ${auth_player_name} --version 1.7.10",
+        version.minecraft_arguments.?,
+    );
+    try std.testing.expectEqual(@as(usize, 4), version.game_args.len);
+    try std.testing.expectEqualStrings("--version", version.game_args[2].values[0]);
+    try std.testing.expectEqualStrings("1.7.10", version.game_args[3].values[0]);
+    // Fixed legacy JVM set: library path, classpath, launcher brand/version.
+    try std.testing.expectEqual(@as(usize, 5), version.jvm_args.len);
+    try std.testing.expectEqualStrings("-cp", version.jvm_args[1].values[0]);
+
+    const windows = Target{ .os = .windows, .arch = .x86_64 };
+    var jvm = try collectArgs(a, version.jvm_args, windows);
+    defer jvm.deinit(a);
+    try std.testing.expectEqual(@as(usize, 5), jvm.items.len);
+    var game = try collectArgs(a, version.game_args, windows);
+    defer game.deinit(a);
+    try std.testing.expectEqual(@as(usize, 4), game.items.len);
+}
+
+test "os.arch and os.version rules defer or match" {
+    const windows = Target{ .os = .windows, .arch = .x86_64 };
+    const windows_unknown_version = Target{ .os = .windows, .arch = .x86_64, .os_version = "" };
+
+    // A bare os.arch rule matches the current arch only.
+    try std.testing.expectEqual(
+        @as(?bool, true),
+        ruleResult(.{ .allow = true, .os_arch = "x86_64" }, windows),
+    );
+    try std.testing.expectEqual(
+        @as(?bool, null),
+        ruleResult(.{ .allow = true, .os_arch = "x86" }, windows),
+    );
+
+    // os.version is a regex; unknown OS version defers, known matches.
+    try std.testing.expectEqual(
+        @as(?bool, null),
+        ruleResult(.{ .allow = true, .os_version = "^10\\." }, windows_unknown_version),
+    );
+    const win10 = Target{ .os = .windows, .arch = .x86_64, .os_version = "10.0.19045" };
+    try std.testing.expectEqual(
+        @as(?bool, true),
+        ruleResult(.{ .allow = true, .os_version = "^10\\." }, win10),
+    );
+    try std.testing.expectEqual(
+        @as(?bool, null),
+        ruleResult(.{ .allow = true, .os_version = "^10\\." }, win10.withVersion("7")),
+    );
+}
+
+test "the pattern subset covers Mojang's os.version regexes" {
+    try std.testing.expect(matchPattern("^10\\.", "10.0.19045"));
+    try std.testing.expect(!matchPattern("^10\\.", "6.1.7601"));
+    try std.testing.expect(matchPattern("1[0-9]\\.[0-9]+", "10.0"));
+    try std.testing.expect(!matchPattern("1[0-9]\\.[0-9]+", "9.0"));
+    try std.testing.expect(matchPattern("^10$", "10"));
+    try std.testing.expect(matchPattern("\\d+", "abc123"));
+    try std.testing.expect(!matchPattern("\\d+", "abc"));
+}
+
+test "nativeArtifact resolves classifiers map entries and ${arch} patterns" {
+    const a = std.testing.allocator;
+    const json =
+        \\{
+        \\  "id": "1.7.10",
+        \\  "mainClass": "net.minecraft.client.main.Main",
+        \\  "libraries": [
+        \\    {
+        \\      "name": "tv.twitch:twitch-platform:5.16",
+        \\      "url": "https://libraries.minecraft.net/",
+        \\      "natives": { "linux": "natives-linux", "windows": "natives-windows-${arch}" },
+        \\      "extract": { "exclude": [ "META-INF/" ] },
+        \\      "downloads": {
+        \\        "classifiers": {
+        \\          "natives-windows-32": {
+        \\            "url": "https://libraries.minecraft.net/tv/twitch/twitch-platform/5.16/twitch-platform-5.16-natives-windows-32.jar",
+        \\            "path": "tv/twitch/twitch-platform/5.16/twitch-platform-5.16-natives-windows-32.jar",
+        \\            "sha1": "abc",
+        \\            "size": 123
+        \\          }
+        \\        }
+        \\      }
+        \\    }
+        \\  ]
+        \\}
+    ;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const version = try parse(arena, json);
+    const lib = version.libraries[0];
+    try std.testing.expect(lib.hasNativesMap());
+
+    // 64-bit target: the pattern expands to `natives-windows-64`, which is not
+    // in the classifiers map, so a derived fallback URL is produced.
+    const x64 = Target{ .os = .windows, .arch = .x86_64 };
+    const artifact64 = (try nativeArtifact(lib, x64, arena)).?;
+    try std.testing.expectEqualStrings(
+        "https://libraries.minecraft.net/tv/twitch/twitch-platform/5.16/twitch-platform-5.16-natives-windows-64.jar",
+        artifact64.url,
+    );
+    try std.testing.expectEqualStrings(
+        "tv/twitch/twitch-platform/5.16/twitch-platform-5.16-natives-windows-64.jar",
+        artifact64.rel_path,
+    );
+    try std.testing.expectEqual(@as(usize, 1), artifact64.exclude.len);
+    try std.testing.expectEqualStrings("META-INF/", artifact64.exclude[0]);
+
+    // 32-bit target: the pattern expands to the mapped classifier and the
+    // authoritative entry wins.
+    const x86 = Target{ .os = .windows, .arch = .x86 };
+    const artifact32 = (try nativeArtifact(lib, x86, arena)).?;
+    try std.testing.expectEqualStrings("abc", artifact32.sha1.?);
+    try std.testing.expectEqual(@as(?u64, 123), artifact32.size);
+
+    // Non-windows targets have no natives bundle at all.
+    const linux = Target{ .os = .linux, .arch = .x86_64 };
+    try std.testing.expect((try nativeArtifact(lib, linux, arena)) != null); // linux map entry exists
+    try std.testing.expectEqualStrings("natives-linux", blk: {
+        const derived = try lib.gradleWithClassifier(arena, "natives-linux");
+        break :blk derived.classifier.?;
+    });
 }
 
 test "argument expansion drops feature-gated and non-matching entries" {

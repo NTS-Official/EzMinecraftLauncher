@@ -918,8 +918,10 @@ const MockTransport = struct {
     reject_range: bool = false,
     etag: []const u8 = "",
     max_age_sec: ?u32 = null,
-    /// Request log.
+    /// Request log. Appends come from the scheduler's worker threads, so the
+    /// list is guarded by `log_mutex`.
     requests: std.ArrayListUnmanaged(LoggedRequest) = .empty,
+    log_mutex: core_io.Mutex = .{},
     active: std.atomic.Value(usize) = .init(0),
     max_active: std.atomic.Value(usize) = .init(0),
     /// Network-failure flag used by mid-stream failure simulation.
@@ -934,6 +936,8 @@ const MockTransport = struct {
         defer _ = self.active.fetchSub(1, .monotonic);
         std.Thread.yield() catch {};
 
+        self.log_mutex.lock();
+        defer self.log_mutex.unlock();
         self.requests.append(self.allocator, .{
             .url = try self.allocator.dupe(u8, req.url),
             .range_start = req.opts.range_start,

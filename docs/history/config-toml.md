@@ -75,3 +75,23 @@ schema 更新后（新增 `settings.log`、`settings.log_level`、
 - `load` 缺文件或空文件直接返回默认值；`loadLegacyOrDefaults`、
   `loadLegacyJson`、`LegacyConfig`、`LegacyLogLevel` 与 `jsonz` 导入删除。
 - 迁移测试移除；文档同步。
+
+---
+
+## 2026-12-11 配置模式 v2（[launch] / [instances]）
+
+对齐 `launcher.schema.toml` 的六组结构，`schema_version` 升到 2：
+
+- 新增 `[launch]`（`check_resources` 接管资源校验全局开关、
+  `auto_completion` 控制启动时自动下载补齐）与 `[instances]`
+  （`directories` 托管目录列表、`selected` 当前目录、`auto_parse`）；
+  `[launcher]` 只剩 `selected_instance`。
+- 旧版式文档不做迁移（1.0 之前不转换旧 toml）：v1 的
+  `[launcher].game_root` / `check_assets` 键一律忽略，缺失组回落默认值，
+  `schema_version` 读入后标记为当前版本，下次保存写出 v2 结构。
+- `pipeline` 增加 `auto_complete` 启动选项（false = 只检查不下载），
+  UI 设置页与 CLI `--no-auto-complete` 接线；游戏根目录改走
+  `[instances].directories` + `selected`。
+- 测试：v1 文档忽略旧键回落、无 `[instances]` 兜底默认根目录、列表外
+  selected 清空回落；修复 `sanitize` 漏释放 selected 与 emit 缺
+  `directories = ` 键名两处缺陷。

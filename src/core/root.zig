@@ -15,7 +15,7 @@
 //!   game/    Mojang manifest domain: version, assets, natives, runtime
 //!   java/    local Java runtime discovery
 //!   auth/    accounts
-//!   launch/  game launch: args, launch, pipeline
+//!   launch/  game launch: args, launch_plan, launch, pipeline
 //!
 //! `base/win_fs.zig` and `net/win_http.zig` stay internal: they are Windows
 //! transport details, not part of the `mcl.*` facade.
@@ -32,14 +32,17 @@ pub const download = @import("net/download.zig");
 pub const scheduler = @import("net/scheduler.zig");
 pub const http_meta = @import("net/http_meta.zig");
 pub const version = @import("game/version.zig");
+pub const version_manifest = @import("game/version_manifest.zig");
 pub const assets = @import("game/assets.zig");
 pub const natives = @import("game/natives.zig");
 pub const runtime = @import("game/runtime.zig");
 pub const java = @import("java/java.zig");
 pub const auth = @import("auth/auth.zig");
 pub const args = @import("launch/args.zig");
+pub const launch_plan = @import("launch/launch_plan.zig");
 pub const launch = @import("launch/launch.zig");
 pub const pipeline = @import("launch/pipeline.zig");
+pub const installer = @import("launch/installer.zig");
 
 test {
     const testing = @import("std").testing;
@@ -58,12 +61,15 @@ test {
     testing.refAllDecls(scheduler);
     testing.refAllDecls(http_meta);
     testing.refAllDecls(version);
+    testing.refAllDecls(version_manifest);
     testing.refAllDecls(assets);
     testing.refAllDecls(natives);
     testing.refAllDecls(runtime);
     testing.refAllDecls(java);
     testing.refAllDecls(auth);
     testing.refAllDecls(args);
+    testing.refAllDecls(launch_plan);
     testing.refAllDecls(launch);
     testing.refAllDecls(pipeline);
+    testing.refAllDecls(installer);
 }

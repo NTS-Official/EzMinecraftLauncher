@@ -40,6 +40,18 @@
     "btn_verify": { "type": "string" },
     "btn_new_instance": { "type": "string" },
     "btn_open_dir": { "type": "string" },
+    "card_remote": { "type": "string" },
+    "btn_download_latest": { "type": "string" },
+    "remote_idle": { "type": "string" },
+    "remote_fetching": { "type": "string" },
+    "remote_done": {
+      "type": "string",
+      "description": "Placeholders: {0} version id, {1} prepared file count."
+    },
+    "remote_failed": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
     "card_instances": { "type": "string" },
     "btn_new": { "type": "string" },
     "instances_empty": { "type": "string" },
@@ -318,6 +330,14 @@
     "cli_no_versions": {
       "type": "string",
       "description": "Placeholder: {0} versions directory."
+    },
+    "cli_remote_header": {
+      "type": "string",
+      "description": "Placeholders: {0} entry count, {1} catalog URL."
+    },
+    "cli_version_not_in_catalog": {
+      "type": "string",
+      "description": "Placeholders: {0} version id, {1} catalog URL."
     },
     "cli_progress": {
       "type": "string",

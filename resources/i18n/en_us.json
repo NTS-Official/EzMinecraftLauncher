@@ -32,6 +32,12 @@
   "btn_verify": "Verify and repair",
   "btn_new_instance": "New instance",
   "btn_open_dir": "Open folder",
+  "card_remote": "Remote versions",
+  "btn_download_latest": "Download latest release",
+  "remote_idle": "Fetch remote versions from the Mojang catalog",
+  "remote_fetching": "Fetching the version catalog…",
+  "remote_done": "Installed {0} ({1} files)",
+  "remote_failed": "Install failed: {0}",
 
   "card_instances": "Instances",
   "btn_new": "New",
@@ -102,6 +108,7 @@
 
   "java_behind": "Java {0} (below the {2} {1} needs) · {3}",
   "java_missing": "No usable Java found ({0})",
+  "detail_need_java": "No Java runtime selected; pick one in settings or enable JVM auto selection",
 
   "mft_idle_hint": "Scan local NTFS volumes manually; never runs at launch",
   "mft_scanning": "Scanning NTFS MFT…",
@@ -156,7 +163,7 @@
   "event_game_exited": "Game exited (code {0})",
   "event_assets_missing": "{0}/{1} asset objects missing",
   "event_assets_failed": "{0}/{1} asset objects failed to download",
-  "cli_usage": "EzMinecraftLauncher - offline Minecraft launcher demo\n\nUsage:\n  EzMinecraftLauncher                         open the graphical interface\n  EzMinecraftLauncher --print-command <version> [username]\n                                              print the launch command, do not start\n  EzMinecraftLauncher --list-versions         list installed 26.x versions\n  EzMinecraftLauncher --verify <version> [username]\n                                              verify and repair the version files\n\nOptions:\n  --install-java <component|auto> [version]\n                                              download a Java runtime from Mojang\n  --root <dir>      override the .minecraft root (%APPDATA%\\.minecraft)\n  --no-assets       skip asset verification\n  --help            show this help\n",
+  "cli_usage": "EzMinecraftLauncher - offline Minecraft launcher demo\n\nUsage:\n  EzMinecraftLauncher                         open the graphical interface\n  EzMinecraftLauncher --print-command <version> [username]\n                                              print the launch command, do not start\n  EzMinecraftLauncher --list-versions         list installed 26.x versions\n  EzMinecraftLauncher --verify <version> [username]\n                                              verify and repair the version files\n\nOptions:\n  --install-java <component|auto> [version]\n                                              download a Java runtime from Mojang\n  --root <dir>      override the .minecraft root (%APPDATA%\\.minecraft)\n  --no-assets       skip asset verification\n  --no-auto-complete check for missing files without downloading them\n  --help            show this help\n",
   "cli_prepare_failed": "Preparation failed: {0}",
   "cli_verify_failed": "Verification failed: {0}",
   "cli_version": "Version {0}",
@@ -173,5 +180,7 @@
   "cli_diagnostics_bundle": "Diagnostics bundle: {0} ({1} bytes)",
   "cli_diagnostics_contents": "Contains: system info, {0}, last 128 KiB of {1}",
   "cli_no_versions": "No 26.x versions found under {0}",
+  "cli_remote_header": "Catalog {1} lists {0} versions:",
+  "cli_version_not_in_catalog": "Version {0} is not in catalog {1}",
   "cli_progress": "  {0}%  {1}/{2} files"
 }

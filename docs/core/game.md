@@ -1,6 +1,6 @@
 # core/game
 
-Mojang 清单领域：版本 JSON、资源索引、本地库解压、官方运行时。
+Mojang 清单领域：版本 JSON、远程版本目录、资源索引、本地库解压、官方运行时。
 依赖：`core/base`、`core/net`（下载走 `download` / `scheduler`）。
 
 ## version.zig
@@ -16,6 +16,22 @@ Mojang 清单领域：版本 JSON、资源索引、本地库解压、官方运�
 - `parseGradle(name) !Gradle`：Gradle 坐标 `group:artifact:version[:classifier]` 拆解，
   决定库文件落盘路径与是否进 classpath。
 - `currentOs()` / `currentArch()` / `osName(os)` / `Target`：平台判定。
+
+## version_manifest.zig
+
+远程版本目录（`version_manifest_v2.json`）的下载、解析与版本 JSON 安装。
+所有字符串由调用方 arena 持有；目录大 JSON 的字节在解析后立即释放。
+
+- `Kind`：`release / snapshot / old_beta / old_alpha / other`，`fromString` / `key`。
+- `Entry`：目录一行（`id`、`kind`、`url`、可选 `sha1`、`release_time`）；
+  `Catalog`：`latest_release` / `latest_snapshot` + `entries`。
+- `parseCatalog(arena, bytes) !Catalog`：`jsonz.dom` 解析，跳过坏行与缺失字段。
+- `fetchCatalog(allocator, arena, url)`：下载（16 MiB 上限）+ 解析。
+- `findEntry(catalog, id) ?Entry`：按版本号精确匹配目录行。
+- `installVersion(allocator, dirs, url, sha1)` /
+  `installVersionFromBody(…, body, expected_sha1)`：下载一个版本 JSON，
+  校验官方 SHA-1 后原子写入 `versions/<id>/<id>.json`（id 含路径分隔符或
+  缺字段即拒绝），返回 `InstalledVersion{ id, inherits_from }`（调用方持有）。
 
 ## assets.zig
 

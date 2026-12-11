@@ -14,9 +14,9 @@ const paths = mcl.paths;
 const pipeline = mcl.pipeline;
 const launch = mcl.launch;
 
-/// DPi awareness is declared in the manifest and takes effect before the
-/// first window exists. Keep third-party debug chatter out of normal logs; the
-/// launcher uses its own structured logger for diagnostics.
+/// `settings.dpi_awareness` is applied at UI start-up, before the first window
+/// exists (platform/win/system.zig). Keep third-party debug chatter out of
+/// normal logs; the launcher uses its own structured logger for diagnostics.
 pub const std_options: std.Options = .{ .log_level = .info };
 
 const default_username = "Player";
@@ -27,13 +27,15 @@ const Options = struct {
     username: []const u8 = default_username,
     root: ?[]const u8 = null,
     check_assets: bool = true,
+    /// Skip the download phase during CLI verify/print-command (`--no-auto-complete`).
+    auto_complete: bool = true,
     /// Only meaningful with `--print-command`: actually spawn the game instead
     /// of stopping after printing the command line.
     launch: bool = false,
     /// Console output follows the Windows UI language; assigned in main.
     lang: l10n.Lang = .zh_cn,
 
-    const Mode = enum { gui, print_command, list_versions, verify, install_java, diagnostics };
+    const Mode = enum { gui, print_command, list_versions, verify, install_java, diagnostics, install, list_remote };
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -62,6 +64,8 @@ pub fn main(init: std.process.Init) !void {
         .verify => try verifyOnly(allocator, options),
         .install_java => try installJava(allocator, options),
         .diagnostics => try exportDiagnostics(allocator, options),
+        .install => try installVersionCli(allocator, options),
+        .list_remote => try listRemote(allocator, options),
     }
 }
 
@@ -99,10 +103,16 @@ fn parseArgs(args: anytype) ArgError!Options {
             options.mode = .verify;
         } else if (std.mem.eql(u8, arg, "--install-java")) {
             options.mode = .install_java;
+        } else if (std.mem.eql(u8, arg, "--install")) {
+            options.mode = .install;
+        } else if (std.mem.eql(u8, arg, "--list-remote")) {
+            options.mode = .list_remote;
         } else if (std.mem.eql(u8, arg, "--diagnostics")) {
             options.mode = .diagnostics;
         } else if (std.mem.eql(u8, arg, "--no-assets")) {
             options.check_assets = false;
+        } else if (std.mem.eql(u8, arg, "--no-auto-complete")) {
+            options.auto_complete = false;
         } else if (std.mem.eql(u8, arg, "--launch")) {
             options.launch = true;
         } else if (std.mem.eql(u8, arg, "--root")) {
@@ -128,6 +138,9 @@ fn parseArgs(args: anytype) ArgError!Options {
         return error.MissingValue;
     }
     if (options.mode == .verify and options.version.len == 0) {
+        return error.MissingValue;
+    }
+    if (options.mode == .install and options.version.len == 0) {
         return error.MissingValue;
     }
     return options;
@@ -224,6 +237,7 @@ fn printCommand(allocator: std.mem.Allocator, options: Options) !void {
         .username = options.username,
         .dry_run = true,
         .check_assets = options.check_assets,
+        .auto_complete = options.auto_complete,
     }, &progress) catch |err| {
         var msg_buf: [512]u8 = undefined;
         std.debug.print("{s}\n", .{l10n.cliPrepareFailed(&msg_buf, options.lang, @errorName(err))});
@@ -268,6 +282,7 @@ fn verifyOnly(allocator: std.mem.Allocator, options: Options) !void {
         .username = options.username,
         .dry_run = true,
         .check_assets = options.check_assets,
+        .auto_complete = options.auto_complete,
     }, &progress) catch |err| {
         var msg_buf: [512]u8 = undefined;
         std.debug.print("{s}\n", .{l10n.cliVerifyFailed(&msg_buf, options.lang, @errorName(err))});
@@ -414,6 +429,79 @@ fn listVersions(allocator: std.mem.Allocator, options: Options) !void {
         return;
     }
     for (ids.items) |id| try printStdout("{s}\n", .{id});
+}
+
+/// `--list-remote`: prints every entry of the remote catalog, one id per line.
+fn listRemote(allocator: std.mem.Allocator, options: Options) !void {
+    var line_buf: [512]u8 = undefined;
+    var dirs = try openDirs(allocator, options);
+    defer dirs.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const url = mcl.installer.default_manifest_url;
+    const catalog = mcl.installer.listRemoteVersions(allocator, arena, url, &.{}) catch |err| {
+        var msg_buf: [512]u8 = undefined;
+        std.debug.print("{s}\n", .{l10n.cliPrepareFailed(&msg_buf, options.lang, @errorName(err))});
+        return err;
+    };
+
+    try printStdout("{s}\n", .{l10n.cliRemoteHeader(&line_buf, options.lang, catalog.entries.len, url)});
+    for (catalog.entries) |entry| try printStdout("{s}\n", .{entry.id});
+}
+
+/// `--install <版本号>`: fetches the remote catalog, downloads the version JSON
+/// and prepares every file the launch will need — the GUI's remote install on
+/// the versions page, minus the desktop.
+fn installVersionCli(allocator: std.mem.Allocator, options: Options) !void {
+    var line_buf: [512]u8 = undefined;
+    var dirs = try openDirs(allocator, options);
+    defer dirs.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const url = mcl.installer.default_manifest_url;
+    const catalog = mcl.installer.listRemoteVersions(allocator, arena, url, &.{}) catch |err| {
+        var msg_buf: [512]u8 = undefined;
+        std.debug.print("{s}\n", .{l10n.cliPrepareFailed(&msg_buf, options.lang, @errorName(err))});
+        return err;
+    };
+
+    // Exact id match first, then the first case-insensitive match — manifest
+    // ids are stable, but users type "1.21.1" style ids from memory.
+    var entry: ?mcl.version_manifest.Entry = mcl.version_manifest.findEntry(catalog, options.version);
+    if (entry == null) {
+        for (catalog.entries) |candidate| {
+            if (std.ascii.eqlIgnoreCase(candidate.id, options.version)) {
+                entry = candidate;
+                break;
+            }
+        }
+    }
+    const found = entry orelse {
+        var msg_buf: [512]u8 = undefined;
+        std.debug.print("{s}\n", .{l10n.cliVersionNotInCatalog(&msg_buf, options.lang, options.version, url)});
+        return error.VersionNotInCatalog;
+    };
+
+    try printStdout("{s}\n", .{l10n.cliVersion(&line_buf, options.lang, found.id)});
+
+    var progress = pipeline.Progress{};
+    defer progress.deinit(allocator);
+
+    const outcome = mcl.installer.install(arena, allocator, &dirs, found.url, found.sha1, &progress) catch |err| {
+        var msg_buf: [512]u8 = undefined;
+        std.debug.print("{s}\n", .{l10n.cliPrepareFailed(&msg_buf, options.lang, @errorName(err))});
+        printProgressDetail(&progress);
+        return err;
+    };
+
+    try printStdout("{s}\n", .{l10n.cliVerifySummary(&line_buf, options.lang, outcome.prepared.downloaded, outcome.prepared.assets_total, outcome.prepared.assets_missing)});
+    try printStdout("{s}\n", .{l10n.text(options.lang, .cli_verify_done)});
 }
 
 fn runGui(allocator: std.mem.Allocator, options: Options) !void {

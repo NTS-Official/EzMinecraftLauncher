@@ -8,7 +8,9 @@
     "properties": { "$ref": "#/$defs/properties" },
     "settings": { "$ref": "#/$defs/settings" },
     "auth": { "$ref": "#/$defs/auth" },
-    "jvm": { "$ref": "#/$defs/jvm" }
+    "jvm": { "$ref": "#/$defs/jvm" },
+    "launch": { "$ref": "#/$defs/launch" },
+    "instances": { "$ref": "#/$defs/instances" }
   },
   "$defs": {
     "u4": {
@@ -144,6 +146,40 @@
         "custom_args": {
           "description": "自定义 JVM 参数。",
           "type": "string"
+        }
+      }
+    },
+    "launch": {
+      "description": "启动设置。",
+      "type": "object",
+      "properties": {
+        "check_resources": {
+          "description": "启动前校验资源文件（全局默认值；实例可用 instance.json 覆盖）。",
+          "type": "boolean"
+        },
+        "auto_completion": {
+          "description": "启动前自动补齐缺失的库、客户端 jar 与资源（关闭后缺失文件直接报错）。",
+          "type": "boolean"
+        }
+      }
+    },
+    "instances": {
+      "description": "实例管理。",
+      "type": "object",
+      "properties": {
+        "directories": {
+          "description": "受管理的游戏目录（含 versions/、assets/ 等布局）。第一项为主目录；`instances/` 内置实例存储始终可用。",
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "selected": {
+          "description": "当前生效的游戏目录；空值表示主目录。",
+          "type": "string"
+        },
+        "auto_parse": {
+          "description": "启动器启动时自动解析游戏目录，发现其中的版本与实例。",
+          "type": "boolean"
         }
       }
     }

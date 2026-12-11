@@ -22,7 +22,14 @@ pub const ExtractResult = struct {
     files: usize = 0,
 };
 
-/// Empties `natives_dir` and unpacks each jar in `jar_paths` into it.
+/// One natives jar plus the `extract.exclude` prefixes (from the library's
+/// `extract` block) whose entries must not land in the natives folder.
+pub const NativeJar = struct {
+    path: []const u8,
+    exclude: []const []const u8 = &.{},
+};
+
+/// Empties `natives_dir` and unpacks each jar in `jars` into it.
 ///
 /// A stale natives folder is worse than a missing one — a mixture of two
 /// versions' DLLs produces confusing `UnsatisfiedLinkError`s — so the folder is
@@ -30,7 +37,7 @@ pub const ExtractResult = struct {
 pub fn wipeAndExtract(
     allocator: std.mem.Allocator,
     natives_dir: []const u8,
-    jar_paths: []const []const u8,
+    jars: []const NativeJar,
 ) !ExtractResult {
     // `deleteTree` tolerates a missing directory on Windows; anything else that
     // goes wrong shows up as a failure to `makePath` right after.
@@ -41,14 +48,14 @@ pub fn wipeAndExtract(
     defer dir.close();
 
     var result = ExtractResult{};
-    for (jar_paths) |jar_path| {
-        const file = io_fs.cwd().openFile(jar_path, .{}) catch |err| switch (err) {
+    for (jars) |jar| {
+        const file = io_fs.cwd().openFile(jar.path, .{}) catch |err| switch (err) {
             error.FileNotFound => return Error.MissingJar,
             else => return err,
         };
         defer file.close();
 
-        _ = try extractOverwriting(dir, file);
+        _ = try extractOverwriting(dir, file, jar.exclude);
         result.jars += 1;
     }
 
@@ -70,7 +77,7 @@ pub fn wipeAndExtract(
 /// `unzipNatives` simply overwrites, which is the behaviour Minecraft expects,
 /// so each entry's name is read from the central directory first, the stale file
 /// is removed, and then `Entry.extract` writes it.
-fn extractOverwriting(dest: io_fs.Dir, file: io_fs.File) !void {
+fn extractOverwriting(dest: io_fs.Dir, file: io_fs.File, exclude: []const []const u8) !void {
     var stream_buffer: [8192]u8 = undefined;
     var stream = file.reader(&stream_buffer);
     var iterator = try std.zip.Iterator.init(&stream);
@@ -78,6 +85,10 @@ fn extractOverwriting(dest: io_fs.Dir, file: io_fs.File) !void {
 
     while (try iterator.next()) |entry| {
         const name = try entry.getFilename(&stream, &filename_buf, .{ .allow_backslashes = true });
+        // `extract.exclude` prefix filter: any entry starting with one of the
+        // listed prefixes (e.g. `META-INF/`) is skipped entirely, matching
+        // Prism's `ExtractNatives` behaviour.
+        if (isExcluded(name, exclude)) continue;
         if (name.len > 0 and name[name.len - 1] == '/') {
             const directory_name = name[0 .. name.len - 1];
             if (dest.statFile(directory_name)) |stat| {
@@ -91,6 +102,14 @@ fn extractOverwriting(dest: io_fs.Dir, file: io_fs.File) !void {
         // entry first retains Prism's overwrite semantics for shared metadata.
         try entry.extract(&stream, .{ .allow_backslashes = true }, &filename_buf, dest.raw);
     }
+}
+
+/// Whether `name` begins with any of the exclusion prefixes.
+fn isExcluded(name: []const u8, exclude: []const []const u8) bool {
+    for (exclude) |prefix| {
+        if (std.mem.startsWith(u8, name, prefix)) return true;
+    }
+    return false;
 }
 
 /// Lists the `.jar` files directly inside `dir_path`, sorted, ignoring
@@ -236,7 +255,7 @@ test "wipeAndExtract unpacks archive-relative paths and wipes stale files" {
         .{ .name = "lwjgl.dll", .content = "not really a dll" },
     });
 
-    const jars = [_][]const u8{jar};
+    const jars = [_]NativeJar{.{ .path = jar }};
     const result = try wipeAndExtract(a, natives, &jars);
     try std.testing.expectEqual(@as(usize, 1), result.jars);
     try std.testing.expectEqual(@as(usize, 2), result.files);
@@ -265,8 +284,38 @@ test "wipeAndExtract reports a missing jar" {
     const natives = try std.fs.path.join(a, &.{ root, "natives" });
     defer a.free(natives);
 
-    const jars = [_][]const u8{"does-not-exist.jar"};
+    const jars = [_]NativeJar{.{ .path = "does-not-exist.jar" }};
     try std.testing.expectError(Error.MissingJar, wipeAndExtract(a, natives, &jars));
+}
+
+test "wipeAndExtract honours extract.exclude prefixes" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
+    defer a.free(root);
+    const natives = try std.fs.path.join(a, &.{ root, "natives" });
+    defer a.free(natives);
+
+    const jar = try std.fs.path.join(a, &.{ root, "fixture.jar" });
+    defer a.free(jar);
+    try writeFixtureJar(jar, &.{
+        .{ .name = "META-INF/MANIFEST.MF", .content = "Manifest-Version: 1.0\n" },
+        .{ .name = "lwjgl.dll", .content = "keep" },
+        .{ .name = "META-INF/other", .content = "drop" },
+    });
+
+    const exclude = [_][]const u8{"META-INF/"};
+    const jars = [_]NativeJar{.{ .path = jar, .exclude = &exclude }};
+    _ = try wipeAndExtract(a, natives, &jars);
+
+    var dir = try io_fs.cwd().openDir(natives, .{});
+    defer dir.close();
+    try std.testing.expectError(error.FileNotFound, dir.statFile("META-INF"));
+    const dll = try dir.readFileAlloc(a, "lwjgl.dll", 64);
+    defer a.free(dll);
+    try std.testing.expectEqualStrings("keep", dll);
 }
 
 test "listJars filters and sorts" {

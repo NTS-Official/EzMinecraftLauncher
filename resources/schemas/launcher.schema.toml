@@ -6,28 +6,54 @@ version = "1.0.0"
 # Pre-defined types used in [elements]
 [types]
     # Utils
+
+    # Defines a 4-bit precision unsigned integer,
+    # which is ranged at 0 ~ 63
     [types.u4]
     type = "integer"
     min = 0
     max = 63
 
+    # Defines a 16-bit precision unsigned integer,
+    # which is ranged at 0 ~ 65535
     [types.u16]
     type = "integer"
     min = 0
     max = 65535
 
-    [types.f16_norm]
+    # Defines a 32-bit precision signed float,
+    # which is normalized to 0.0 ~ 1.0
+    [types.f32_norm]
     type = "float"
     min = 0.0
     max = 1.0
 
+    # Some arrays
+    [types.array]
+    type = "table"
+        # Defines a string array with repeatable items
+        [types.array.str]
+        types = "array"
+        itemtype = "string"
+        uniqueitems = false
+
+        # Defines a string array with unique items
+        [types.array.unq_str]
+        type = "array"
+        itemtype = "string"
+        uniqueitems = true
+
     # Properties
     [types.properties]
     type = "table"
+        # This property controls the launcher's language,
+        # not the game's
         [types.properties.language]
         type = "string"
         allowedvalues = ["zh_cn", "zh_tw", "en_us", "zh_cn_gpt"]
 
+        # Must have a schema version that was only allowed to forward,
+        # in case that older launchers parsing newer config encounter errors
         [types.properties.schema_version]
         type = "integer"
         min = 0
@@ -35,14 +61,22 @@ version = "1.0.0"
     # Settings
     [types.settings]
     type = "table"
+        # Decides the launcher's theme, whether light or dark,
+        # "system" means that it is controlled by the operating system
         [types.settings.theme]
         type = "string"
         allowedvalues = ["light", "dark", "system"]
 
+        # Decides the launcher's rendering mode,
+        # "hybrid" is a mode that both uses some Direct2D component and GDI draws,
+        # while the "gdi" is, just pure GDI
         [types.settings.render_mode]
         type = "string"
         allowedvalues = ["hybrid", "gdi"]
 
+        # Controls the logging level of the launcher itself
+        #
+        # Not related with the game
         [types.settings.log_level]
         type = "string"
         allowedvalues = ["DEBUG", "INFO", "WARN", "ERROR"]
@@ -50,6 +84,10 @@ version = "1.0.0"
     # Authentication
     [types.auth]
     type = "table"
+        # Authentication facts used in game launching
+        #
+        # "offline" is the offline, "microsoft" is the online mode,
+        # "third_party" is also being called the authlib_injector
         [types.auth.mode]
         type = "string"
         allowedvalues = ["offline", "microsoft", "third_party"]
@@ -58,7 +96,13 @@ version = "1.0.0"
     [types.jvm]
     type = "table"
 
+    # Launch
+    [types.launch]
+    type = "table"
 
+    # Instances
+    [types.instances]
+    type = "table"
 
 # Elements used in EMCL
 [elements]
@@ -80,63 +124,130 @@ version = "1.0.0"
         [elements.settings.render_mode]
         typeof = "settings.render_mode"
 
-        [elements.setting.dpi_awareness]
+        # Decides the app whether to use DPI awareness setting,
+        # currently only available on Windows
+        [elements.settings.dpi_awareness]
         type = "boolean"
 
+        # Switch the log on or off
+        # Only affects the launcher itself
         [elements.settings.log]
         type = "boolean"
 
         [elements.settings.log_level]
         type = "settings.log_level"
 
+        # Switch the auto updater on or off
+        #
+        # Default is set to off, 此处手动@龙猫
         [elements.settings.auto_update]
         type = "boolean"
 
+        # Switch the update checker on or off
+        #
+        # Will NOT auto update your launcher, 我继续手动@龙猫
         [elements.settings.auto_checkupdate]
         type = "boolean"
 
+        # Controls the downloading concurrent threads
+        #
+        # 0 remains auto adaptive
+        #
+        # It is not a threshold, but a must value
+        #
+        # The application will always try to achieve this setting's value,
+        # caring nothing about whether it is idle or anything else
+        #
+        # I do this by design, so I recommend you to set it to 0,
+        # which is the best for users
         [elements.settings.downloading_concurrent_threads]
         typeof = "u4"
 
+        # Decides whether to use discrete launcher settings
+        #
+        # When set to true,
+        # the launcher will use directory-local `launcher.toml` to shadow the global settings,
+        # but it will reads this setting in the global config first
         [elements.settings.use_discrete_settings]
         type = "boolean"
 
     # Authentication
     [elements.auth]
     typeof = "auth"
+        # Remember the last selected authentication mode
         [elements.auth.mode]
         typeof = "auth.mode"
 
+        # I think having a legit version is necessary,
+        # but I don’t want to enforce it as strictly as PrismLauncher does.
+        #
+        # So I left you a switch here—although it won’t show in the app’s GUI,
+        # you can turn this option to false in the config file to turn off the legit requirement.
+        #
+        # Of course, the default is sets to true in release version.(debug build is false)
         [elements.auth.dont_bother_me_pls]
         type = "boolean"
 
+        # Storage for the offline accounts(names)
         [elements.auth.offline_usernames]
-        type = "array"
-        itemtype = "string"
-        uniqueitems = true
+        typeof = "array.unq_str"
 
+        # Remember the last selected offline username
         [elements.auth.selected_offline_username]
         type = "string"
 
     # JVM & launch settings
     [elements.jvm]
     typeof = "jvm"
+        # Decides whether to let the app to find appropriate JREs for chosen instance
         [elements.jvm.auto]
         type = "boolean"
 
+        # Decides whether to use discrete settings in directory-local jvm settings
+        #
+        # When sets to true, jvm settings is managed through `instances.toml` altogether
         [elements.jvm.use_discrete_settings]
         type = "boolean"
 
+        # JVM memory assignment
         [elements.jvm.mem]
         typeof = "u16"
 
+        # Storage for pre-found JREs
         [elements.jvm.paths]
-        type = "array"
-        itemtype = "string"
-        uniqueitems = true
+        typeof = "array.unq_str"
 
+        # Remember the last selected JRE
         [elements.jvm.selected]
         type = "string"
 
+        # Storage for user's custom jvm launch arguments
         [elements.jvm.custom_args]
         type = "string"
+
+    # Launching the game
+    [elements.launch]
+    typeof = "launch"
+        # Decides whether to check resources at launch
+        [elements.launch.check_resources]
+        type = "boolean"
+
+        # Decides whether to do auto downloads and replacements/fixes or somethings else,
+        # just to launch the game properly as possible
+        [elements.launch.auto_completion]
+        type = "boolean"
+
+    # Instances management
+    [elements.instances]
+    typeof = "instances"
+        # Storage for instances found, or user's addition
+        [elements.instances.directories]
+        typeof = "array.unq_str"
+
+        # Remember the last selected instance directory
+        [elements.instances.selected]
+        type = "string"
+
+        # Decides whether to parse the instance by its eignstructure, or user choose manually
+        [elements.instances.auto_parse]
+        type = "boolean"

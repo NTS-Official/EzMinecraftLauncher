@@ -30,6 +30,23 @@ pub fn build(b: *std.Build) void {
     // TOML (parsing) for the launcher.toml settings document.
     const toml_dep = b.dependency("toml", .{ .target = target, .optimize = optimize });
     emcl_mod.addImport("toml", toml_dep.module("toml"));
+
+    // First-startup config templates: `@embedFile` cannot reach outside the
+    // module root, so the example documents are copied into a generated
+    // directory that also holds a tiny embedding module.
+    const config_wf = b.addWriteFiles();
+    _ = config_wf.addCopyFile(b.path("resources/examples/launcher_release.toml"), "config_toml/launcher_release.toml");
+    _ = config_wf.addCopyFile(b.path("resources/examples/launcher_debug.toml"), "config_toml/launcher_debug.toml");
+    _ = config_wf.add("config_toml/embedded.zig",
+        \\pub const release = @embedFile("launcher_release.toml");
+        \\pub const debug = @embedFile("launcher_debug.toml");
+    );
+    const config_embed_mod = b.createModule(.{
+        .root_source_file = config_wf.getDirectory().path(b, "config_toml/embedded.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    emcl_mod.addImport("config_template", config_embed_mod);
     // The scheduler's WinHTTP transport (Windows only; the externs are
     // unreferenced elsewhere, so cross builds never need the import library).
     if (target.result.os.tag == .windows) {

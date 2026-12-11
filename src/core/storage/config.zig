@@ -4,22 +4,26 @@
 //! (`%LOCALAPPDATA%\EzMinecraftLauncher\launcher.toml`, or beside a portable
 //! build) and is written atomically (temporary file + rename) so a crash
 //! mid-write cannot corrupt it. The document mirrors
-//! `resources/schemas/launcher.schema.toml`: the four schema groups
-//! `[properties]`, `[settings]`, `[auth]`, `[jvm]`, plus a `[launcher]` group
-//! for values the schema does not cover yet. Reads go through the external
+//! `resources/schemas/launcher.schema.toml`: the six schema groups
+//! `[properties]`, `[settings]`, `[auth]`, `[jvm]`, `[launch]` and
+//! `[instances]`, plus a `[launcher]` group for values the schema does not
+//! cover yet (the selected instance id). Reads go through the external
 //! `toml` parser into grouped structs (unknown keys are ignored to stay
 //! forward compatible); writes are emitted directly so string lists survive
 //! verbatim. Every string field is owned by the allocator passed to `load`,
-//! released by `deinit`.
+//! released by `deinit`. Pre-1.0 documents are not migrated: stale keys from
+//! older layouts are ignored and missing groups fall back to defaults.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const toml = @import("toml");
 const paths = @import("paths.zig");
 const io_fs = @import("../base/io_fs.zig");
 
 /// Bumped whenever the on-disk meaning of a field changes; `sanitize` is the
-/// single place that repairs older values on load.
-pub const schema_version: u32 = 1;
+/// single place that repairs older values on load. Documents written before
+/// the current version are not migrated — old keys are simply ignored.
+pub const schema_version: u32 = 2;
 
 pub const Theme = enum { system, light, dark };
 /// Schema `properties.language` allows `zh_cn`, `zh_tw`, `en_us`,
@@ -87,11 +91,28 @@ pub const Jvm = struct {
 
 /// Values the schema does not cover yet; kept last so the schema groups read first.
 pub const Launcher = struct {
-    /// Game data directory (`.minecraft`). Empty means "use the default".
-    game_root: []const u8 = "",
     /// Instance id selected in the sidebar, empty when none.
     selected_instance: []const u8 = "",
-    check_assets: bool = true,
+};
+
+pub const Launch = struct {
+    /// Global default for the per-launch resource check; an instance's own
+    /// `instance.json` `check_assets` wins over this.
+    check_resources: bool = true,
+    /// When false, launching refuses to download anything: missing libraries
+    /// or a missing client jar fail the launch instead of being fetched.
+    auto_completion: bool = true,
+};
+
+pub const Instances = struct {
+    /// Managed game directories (`versions/`, `assets/`, `libraries/`...).
+    /// The first entry is the primary root; the built-in `instances/` store
+    /// always works regardless of this list.
+    directories: []const []const u8 = &.{},
+    /// Active game directory; empty means the first entry of `directories`.
+    selected: []const u8 = "",
+    /// Parse the directories on startup to discover versions and instances.
+    auto_parse: bool = true,
 };
 
 pub const Config = struct {
@@ -99,7 +120,28 @@ pub const Config = struct {
     settings: Settings = .{},
     auth: Auth = .{},
     jvm: Jvm = .{},
+    launch: Launch = .{},
+    instances: Instances = .{},
     launcher: Launcher = .{},
+
+    /// Make `root` the active game directory: select it in `[instances]` and
+    /// keep it a member of `directories` (appended when missing). The list
+    /// may be reallocated; the caller saves afterwards.
+    pub fn setActiveRoot(self: *Config, allocator: std.mem.Allocator, root: []const u8) !void {
+        if (!std.mem.eql(u8, self.instances.selected, root)) {
+            allocator.free(self.instances.selected);
+            self.instances.selected = try allocator.dupe(u8, root);
+        }
+        for (self.instances.directories) |dir| {
+            if (std.mem.eql(u8, dir, root)) return;
+        }
+        const old = self.instances.directories;
+        const grown = try allocator.alloc([]const u8, old.len + 1);
+        @memcpy(grown[0..old.len], old);
+        grown[old.len] = try allocator.dupe(u8, root);
+        self.instances.directories = grown;
+        allocator.free(old);
+    }
 
     pub const default_username = "Player";
 
@@ -110,7 +152,8 @@ pub const Config = struct {
         freeList(allocator, self.jvm.paths);
         allocator.free(self.jvm.selected);
         allocator.free(self.jvm.custom_args);
-        allocator.free(self.launcher.game_root);
+        freeList(allocator, self.instances.directories);
+        allocator.free(self.instances.selected);
         allocator.free(self.launcher.selected_instance);
         self.* = undefined;
     }
@@ -123,25 +166,44 @@ pub const Config = struct {
         };
         errdefer allocator.free(game_root);
 
+        const directories = try allocator.alloc([]const u8, 1);
+        errdefer allocator.free(directories);
+        directories[0] = game_root;
+
         return .{
             .auth = .{ .selected_offline_username = try allocator.dupe(u8, default_username) },
             .jvm = .{
                 .selected = try allocator.dupe(u8, ""),
                 .custom_args = try allocator.dupe(u8, ""),
             },
-            .launcher = .{
-                .game_root = game_root,
-                .selected_instance = try allocator.dupe(u8, ""),
+            .instances = .{
+                .directories = directories,
+                .selected = try allocator.dupe(u8, ""),
             },
+            .launcher = .{ .selected_instance = try allocator.dupe(u8, "") },
         };
     }
 
     /// Clamp/repair values that came from disk. Never fails: a bad value is
     /// replaced by its schema bound instead of aborting the launcher.
-    pub fn sanitize(self: *Config) void {
+    pub fn sanitize(self: *Config, allocator: std.mem.Allocator) void {
         self.jvm.mem = @max(min_memory_mb, @min(self.jvm.mem, max_memory_mb));
         self.settings.downloading_concurrent_threads = @min(self.settings.downloading_concurrent_threads, max_concurrent_threads);
         if (self.properties.schema_version == 0) self.properties.schema_version = schema_version;
+        // A selected directory that is not in the list means "primary root".
+        if (self.instances.selected.len > 0) {
+            var found = false;
+            for (self.instances.directories) |dir| {
+                if (std.mem.eql(u8, dir, self.instances.selected)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                allocator.free(self.instances.selected);
+                self.instances.selected = "";
+            }
+        }
     }
 };
 
@@ -150,15 +212,47 @@ pub const LoadError = error{
     InvalidConfig,
 };
 
+/// First-startup document, embedded verbatim from the examples: release
+/// builds seed `resources/examples/launcher_release.toml`, debug builds the
+/// debug variant (the schema banner lines stay on disk until the first save).
+/// The build system copies the examples into the `config_template` module
+/// because `@embedFile` cannot reach outside the module root.
+const templates = @import("config_template");
+const release_template = templates.release;
+const debug_template = templates.debug;
+
+fn startupTemplate() []const u8 {
+    return switch (builtin.optimize) {
+        .debug => debug_template,
+        .safe, .fast, .small => release_template,
+    };
+}
+
+/// Writes the startup template to `path` (parent directory included). Not
+/// atomic — a torn first-write is repaired by the next `save`.
+fn seedTemplate(path: []const u8) !void {
+    if (std.fs.path.dirname(path)) |dir| {
+        try io_fs.cwd().makePath(dir);
+    }
+    const file = try io_fs.cwd().createFile(path, .{ .truncate = true });
+    defer file.close();
+    try file.writeAll(startupTemplate());
+    try file.sync();
+}
+
 /// Path of the config file inside `dir`.
 pub fn configPath(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
     return std.fs.path.join(allocator, &.{ dir, "launcher.toml" });
 }
 
-/// Load the config at `path`. A missing or empty file yields defaults.
+/// Load the config at `path`. A missing or empty file seeds the embedded
+/// example document for this build mode and parses it.
 pub fn load(allocator: std.mem.Allocator, path: []const u8) !Config {
     const file = io_fs.cwd().openFile(path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return try Config.defaults(allocator),
+        error.FileNotFound => {
+            seedTemplate(path) catch {};
+            return parseInto(allocator, startupTemplate());
+        },
         else => return err,
     };
     defer file.close();
@@ -167,7 +261,7 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !Config {
     defer allocator.free(raw);
 
     if (std.mem.trim(u8, raw, " \t\r\n").len == 0) {
-        return try Config.defaults(allocator);
+        return parseInto(allocator, startupTemplate());
     }
 
     return parseInto(allocator, raw);
@@ -205,21 +299,37 @@ pub fn parseInto(allocator: std.mem.Allocator, text: []const u8) !Config {
         .selected = try allocator.dupe(u8, parsed.value.jvm.selected),
         .custom_args = try allocator.dupe(u8, parsed.value.jvm.custom_args),
     };
+    config.launch = .{
+        .check_resources = parsed.value.launch.check_resources,
+        .auto_completion = parsed.value.launch.auto_completion,
+    };
+    config.instances = .{
+        .directories = try dupeList(allocator, parsed.value.instances.directories),
+        .selected = try allocator.dupe(u8, parsed.value.instances.selected),
+        .auto_parse = parsed.value.instances.auto_parse,
+    };
     config.launcher = .{
-        .game_root = try allocator.dupe(u8, parsed.value.launcher.game_root),
         .selected_instance = try allocator.dupe(u8, parsed.value.launcher.selected_instance),
-        .check_assets = parsed.value.launcher.check_assets,
     };
 
     if (config.auth.selected_offline_username.len == 0) {
         allocator.free(config.auth.selected_offline_username);
         config.auth.selected_offline_username = try allocator.dupe(u8, Config.default_username);
     }
-    if (config.launcher.game_root.len == 0) {
-        allocator.free(config.launcher.game_root);
-        config.launcher.game_root = paths.defaultRoot(allocator) catch try allocator.dupe(u8, "");
+
+    // No directory at all (fresh or older document without the group):
+    // platform root.
+    if (config.instances.directories.len == 0) {
+        const fallback = try allocator.alloc([]const u8, 1);
+        fallback[0] = paths.defaultRoot(allocator) catch try allocator.dupe(u8, "");
+        config.instances.directories = fallback;
     }
-    config.sanitize();
+
+    // The in-memory document carries the current version; the next save
+    // writes that value.
+    config.properties.schema_version = schema_version;
+
+    config.sanitize(allocator);
     return config;
 }
 
@@ -351,12 +461,23 @@ fn emit(writer: *std.Io.Writer, config: Config) !void {
     try writeTomlString(writer, config.jvm.custom_args);
     try writer.writeAll("\n");
 
+    try writeHeader(writer, "launch");
+    try writer.print("check_resources = {}\nauto_completion = {}\n", .{
+        config.launch.check_resources,
+        config.launch.auto_completion,
+    });
+
+    try writeHeader(writer, "instances");
+    try writer.print("directories = ", .{});
+    try writeTomlList(writer, config.instances.directories);
+    try writer.print("\nauto_parse = {}\nselected = ", .{config.instances.auto_parse});
+    try writeTomlString(writer, config.instances.selected);
+    try writer.writeAll("\n");
+
     try writeHeader(writer, "launcher");
-    try writer.print("game_root = ", .{});
-    try writeTomlString(writer, config.launcher.game_root);
-    try writer.print("\nselected_instance = ", .{});
+    try writer.print("selected_instance = ", .{});
     try writeTomlString(writer, config.launcher.selected_instance);
-    try writer.print("\ncheck_assets = {}\n", .{config.launcher.check_assets});
+    try writer.writeAll("\n");
 }
 
 // ------------------------------------------------------------------- tests
@@ -399,12 +520,15 @@ test "save then load round-trips values" {
     original.auth.offline_usernames = try dupeList(a, &.{ "TestUser", "Second" });
     original.jvm.mem = 4096;
     original.settings.theme = .dark;
+    original.settings.dpi_awareness = false;
     original.settings.log = false;
     original.settings.log_level = .ERROR;
     original.settings.downloading_concurrent_threads = 8;
     original.jvm.use_discrete_settings = false;
     original.properties.language = .en_us;
-    original.launcher.check_assets = false;
+    original.launch.check_resources = false;
+    original.launch.auto_completion = false;
+    original.instances.auto_parse = false;
 
     try save(a, original, path);
 
@@ -415,12 +539,16 @@ test "save then load round-trips values" {
     try testing.expectEqualStrings("-XX:+UseG1GC", loaded.jvm.custom_args);
     try testing.expectEqual(@as(u32, 4096), loaded.jvm.mem);
     try testing.expectEqual(Theme.dark, loaded.settings.theme);
+    try testing.expect(!loaded.settings.dpi_awareness);
     try testing.expectEqual(Language.en_us, loaded.properties.language);
     try testing.expect(!loaded.settings.log);
     try testing.expectEqual(LogLevel.ERROR, loaded.settings.log_level);
     try testing.expectEqual(@as(u32, 8), loaded.settings.downloading_concurrent_threads);
     try testing.expect(!loaded.jvm.use_discrete_settings);
-    try testing.expect(!loaded.launcher.check_assets);
+    try testing.expect(!loaded.launch.check_resources);
+    try testing.expect(!loaded.launch.auto_completion);
+    try testing.expect(!loaded.instances.auto_parse);
+    try testing.expectEqual(schema_version, loaded.properties.schema_version);
     try testing.expectEqual(@as(usize, 2), loaded.jvm.paths.len);
     try testing.expectEqualStrings("D:\\jdk 21\\bin\\java.exe", loaded.jvm.paths[1]);
     try testing.expectEqual(@as(usize, 2), loaded.auth.offline_usernames.len);
@@ -479,7 +607,7 @@ test "corrupt file is reported, not silently accepted" {
     try testing.expectError(LoadError.InvalidConfig, load(a, path));
 }
 
-test "empty file yields defaults" {
+test "empty file seeds the startup template" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -490,21 +618,44 @@ test "empty file yields defaults" {
     try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "launcher.toml", .data = "  \r\n\t " });
     var config = try load(a, path);
     defer config.deinit(a);
-    try testing.expectEqualStrings(Config.default_username, config.auth.selected_offline_username);
+    try testing.expectEqualStrings("zh_cn", @tagName(config.properties.language));
+    try testing.expectEqual(schema_version, config.properties.schema_version);
+}
+
+test "first run seeds the embedded example document" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
+    defer a.free(dir_path);
+    const path = try std.fs.path.join(a, &.{ dir_path, "launcher.toml" });
+    defer a.free(path);
+
+    var config = try load(a, path);
+    defer config.deinit(a);
+    try testing.expectEqualStrings("zh_cn", @tagName(config.properties.language));
+    try testing.expectEqual(schema_version, config.properties.schema_version);
+    try testing.expect(config.instances.directories.len > 0);
+
+    // The example bytes landed on disk verbatim, banner comments included.
+    const seeded = try io_fs.cwd().readFileAlloc(a, path, 64 * 1024);
+    defer a.free(seeded);
+    try testing.expect(std.mem.indexOf(u8, seeded, "schema_version = 0") != null);
 }
 
 test "sanitize clamps memory, thread cap and repairs schema" {
+    const a = testing.allocator;
     var config = Config{};
     config.jvm.mem = 1;
     config.settings.downloading_concurrent_threads = 1000;
     config.properties.schema_version = 0;
-    config.sanitize();
+    config.sanitize(a);
     try testing.expectEqual(min_memory_mb, config.jvm.mem);
     try testing.expectEqual(max_concurrent_threads, config.settings.downloading_concurrent_threads);
     try testing.expectEqual(schema_version, config.properties.schema_version);
 
     config.jvm.mem = std.math.maxInt(u16);
-    config.sanitize();
+    config.sanitize(a);
     try testing.expectEqual(max_memory_mb, config.jvm.mem);
 }
 
@@ -520,4 +671,44 @@ test "round-trip keeps defaults for absent groups" {
     try testing.expectEqual(Theme.system, config.settings.theme);
     try testing.expectEqualStrings(Config.default_username, config.auth.selected_offline_username);
     try testing.expectEqual(@as(u32, 2048), config.jvm.mem);
+    try testing.expect(config.launch.check_resources);
+    try testing.expect(config.launch.auto_completion);
+    try testing.expect(config.instances.auto_parse);
+    try testing.expect(config.instances.directories.len > 0);
+    try testing.expectEqualStrings("", config.instances.selected);
+}
+
+test "v1 document loads without migration; moved keys fall back to defaults" {
+    const a = testing.allocator;
+    var config = try parseInto(a,
+        \\[properties]
+        \\language = "zh_cn"
+        \\schema_version = 1
+        \\
+        \\[launcher]
+        \\game_root = "C:\\games\\mc"
+        \\check_assets = false
+        \\
+    );
+    defer config.deinit(a);
+
+    // The legacy `[launcher]` keys are ignored; directories fall back to the
+    // platform root and the document is marked current on load.
+    try testing.expectEqual(@as(usize, 1), config.instances.directories.len);
+    try testing.expect(config.launch.check_resources);
+    try testing.expect(config.launch.auto_completion);
+    try testing.expectEqual(schema_version, config.properties.schema_version);
+}
+
+test "selected directory outside the list falls back to the primary root" {
+    const a = testing.allocator;
+    var config = try parseInto(a,
+        \\[instances]
+        \\directories = ["D:\\mc-a", "D:\\mc-b"]
+        \\selected = "D:\\mc-missing"
+        \\
+    );
+    defer config.deinit(a);
+
+    try testing.expectEqualStrings("", config.instances.selected);
 }

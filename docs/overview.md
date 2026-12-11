@@ -46,6 +46,8 @@ zig build test            # 核心 + UI 单元测试，无需窗口
 | `--print-command <版本> [用户名]` | 只解析并打印最终 java 命令行，不启动 |
 | `--launch <版本> [用户名]` | 解析完成后直接拉起游戏进程并打印 pid，不等待退出 |
 | `--verify <版本> [用户名]` | 校验并修复版本文件（缺失的库、客户端 jar、资源对象），不启动 |
+| `--install <版本>` | 从远程目录安装版本：下载版本 JSON 并备齐全部启动文件，不启动 |
+| `--list-remote` | 列出 Mojang 远程版本目录的全部条目 |
 | `--install-java <组件\|版本>` | 下载 Mojang 运行时；给版本号时从版本 JSON 的 `javaVersion.component` 推组件 |
 | `--diagnostics` | 导出诊断信息（系统、配置、日志尾部）到 `diagnostics.txt` |
 | `--no-assets` | 跳过资源文件校验/下载 |
@@ -65,10 +67,10 @@ src/
     base/             进程 I/O 基础设施 + 日志        → docs/core/base.md
     storage/          启动器数据：目录/配置/实例     → docs/core/storage.md
     net/              HTTP 抓取、缓存、镜像、下载调度 → docs/core/net.md
-    game/             版本 JSON、资源、natives、运行时 → docs/core/game.md
+    game/             版本 JSON、远程目录、资源、natives、运行时 → docs/core/game.md
     java/             本机 Java 运行时发现           → docs/core/java.md
     auth/             离线账户                       → docs/core/auth.md
-    launch/           参数展开、进程、准备流程编排    → docs/core/launch.md
+    launch/           启动计划、参数展开、进程、准备流程编排 → docs/core/launch.md
   platform/win/       win32 平台层                   → docs/win/platform.md
   ui/winui3/          Direct2D 手绘界面              → docs/ui/winui3.md
   ui/gnome/、platform/linux/   非 Windows 占位       → docs/linux/root.md
@@ -88,7 +90,7 @@ src/
 | [core/game](core/game.md) | 版本解析、资源索引、本地库、Mojang 运行时 |
 | [core/java](core/java.md) | release 元数据探测、有界扫描、安装去重 |
 | [core/auth](core/auth.md) | 离线 UUID 与会话 |
-| [core/launch](core/launch.md) | 参数展开、进程创建、pipeline |
+| [core/launch](core/launch.md) | 启动计划（launch_plan）、参数展开、进程创建、pipeline |
 | [ui/winui3](ui/winui3.md) | 界面层总览（含 tokens/theme/anim/widgets/shell/l10n 等分文档） |
 | [win/platform](win/platform.md) | 平台层总览（win32/host/dcomp/d2d/hybrid_painter/system/mft 分文档） |
 | [linux/root](linux/root.md) | 非 Windows 占位后端 |

@@ -32,6 +32,12 @@
   "btn_verify": "校验并修复",
   "btn_new_instance": "新建实例",
   "btn_open_dir": "打开目录",
+  "card_remote": "远程版本",
+  "btn_download_latest": "下载最新正式版",
+  "remote_idle": "从 Mojang 版本目录获取远程版本",
+  "remote_fetching": "正在获取版本目录…",
+  "remote_done": "已安装 {0}（{1} 个文件）",
+  "remote_failed": "安装失败：{0}",
 
   "card_instances": "实例",
   "btn_new": "新建",
@@ -102,6 +108,7 @@
 
   "java_behind": "Java {0}（低于 {1} 需要的 {2}）· {3}",
   "java_missing": "未找到可用的 Java（{0}）",
+  "detail_need_java": "未选择 Java 运行时；请在设置中指定，或开启 JVM 自动选择",
 
   "mft_idle_hint": "可手动扫描本机 NTFS 卷；不会在启动时运行",
   "mft_scanning": "正在扫描 NTFS MFT…",
@@ -156,7 +163,7 @@
   "event_game_exited": "游戏已退出（退出码 {0}）",
   "event_assets_missing": "资源缺少 {0}/{1} 个对象",
   "event_assets_failed": "资源下载失败 {0}/{1} 个对象",
-  "cli_usage": "EzMinecraftLauncher - 离线 Minecraft 启动器示例\n\n用法:\n  EzMinecraftLauncher                         打开图形界面\n  EzMinecraftLauncher --print-command <版本> [用户名]\n                                              打印启动命令但不启动游戏\n  EzMinecraftLauncher --list-versions         列出已安装的 26.x 版本\n  EzMinecraftLauncher --verify <版本> [用户名]\n                                              校验并修复版本文件，不启动游戏\n\n选项:\n  --install-java <组件|auto> [版本]\n                                              下载 Mojang 提供的 Java 运行时\n  --root <目录>     覆盖 .minecraft 根目录（默认 %APPDATA%\\.minecraft）\n  --no-assets       跳过资源文件校验\n  --help            显示本帮助\n",
+  "cli_usage": "EzMinecraftLauncher - 离线 Minecraft 启动器示例\n\n用法:\n  EzMinecraftLauncher                         打开图形界面\n  EzMinecraftLauncher --print-command <版本> [用户名]\n                                              打印启动命令但不启动游戏\n  EzMinecraftLauncher --list-versions         列出已安装的 26.x 版本\n  EzMinecraftLauncher --verify <版本> [用户名]\n                                              校验并修复版本文件，不启动游戏\n\n选项:\n  --install-java <组件|auto> [版本]\n                                              下载 Mojang 提供的 Java 运行时\n  --root <目录>     覆盖 .minecraft 根目录（默认 %APPDATA%\\.minecraft）\n  --no-assets       跳过资源文件校验\n  --no-auto-complete 只检查缺失文件，不自动下载补齐\n  --help            显示本帮助\n",
   "cli_prepare_failed": "准备失败: {0}",
   "cli_verify_failed": "校验失败: {0}",
   "cli_version": "版本 {0}",
@@ -173,5 +180,7 @@
   "cli_diagnostics_bundle": "诊断包: {0}（{1} 字节）",
   "cli_diagnostics_contents": "包含: 系统信息、{0}、{1} 末尾 128 KiB",
   "cli_no_versions": "在 {0} 下没有找到 26.x 版本",
+  "cli_remote_header": "远程目录 {1} 中共 {0} 个版本：",
+  "cli_version_not_in_catalog": "目录 {1} 中没有版本 {0}",
   "cli_progress": "  {0}%  {1}/{2} 个文件"
 }
