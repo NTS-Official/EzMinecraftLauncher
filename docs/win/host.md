@@ -45,3 +45,9 @@ D3D11CreateDevice(BGRA 支持)
 
 背景清成 alpha 0，Mica 才会透过来；上面叠 86% 不透明度的渐变
 （见 `system.applyBackdrop` 与 ui/theme）。
+## 图标
+
+窗口类注册时从 exe 资源 `AppIcon`（`resource.rc` 的 `AppIcon ICON
+"app.ico"`）加载 `hIcon`（`LoadIconW`）与 `hIconSm`（`LoadImageW`，按
+`SM_CXSMICON/SM_CYSMICON` 取小图标）。任务栏、Alt+Tab 与 exe 文件图标同源。
+资源名按字符串查找；HANDLE→HICON 转换处关闭运行时安全检查（句柄常为奇数）。

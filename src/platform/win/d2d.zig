@@ -140,6 +140,11 @@ pub const Renderer = struct {
     layers: [max_opacities]?*c.ID2D1Layer = @splat(null),
     opacity_stack: [max_opacities]f32 = undefined,
     opacity_top: usize = 0,
+    /// Image-drawing cache (drawImageRound): one bitmap + one brush reused
+    /// across frames; both belong to the device context, so they outlive
+    /// resize-driven target recreation and go away in deinit.
+    logo_bitmap: ?*c.struct_ID2D1Bitmap = null,
+    logo_brush: ?*c.struct_ID2D1BitmapBrush = null,
 
     pub fn init(composition: *host.Composition) !Renderer {
         var factory_ptr: ?*anyopaque = null;
@@ -214,6 +219,14 @@ pub const Renderer = struct {
             _ = self.formats[i].format.lpVtbl[0].Release.?(@ptrCast(self.formats[i].format));
         }
         self.format_count = 0;
+        if (self.logo_brush) |b| {
+            _ = b.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(b));
+            self.logo_brush = null;
+        }
+        if (self.logo_bitmap) |m| {
+            _ = m.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(m));
+            self.logo_bitmap = null;
+        }
         self.releaseTarget();
         _ = self.dwrite.lpVtbl[0].Release.?(@ptrCast(self.dwrite));
         _ = self.context.lpVtbl[0].Base.Base.Base.Release.?(@ptrCast(self.context));
@@ -334,6 +347,87 @@ pub const Renderer = struct {
         };
         self.setColor(color);
         self.context.lpVtbl[0].Base.FillRoundedRectangle.?(self.target(), &shape, @ptrCast(b));
+    }
+
+    /// Draws a BGRA8 image (rows top-down, straight alpha, expected opaque so
+    /// straight == premultiplied) scaled to fill `rect`, clipped to the rounded
+    /// rectangle. The bitmap is uploaded once and reused; a bitmap brush with
+    /// identity extend maps the image space onto `rect` via its transform.
+    pub fn drawImageRound(self: *Renderer, rect: Rect, radius: f32, pixels: []const u8, img_w: u32, img_h: u32) void {
+        if (self.target_bitmap == null) return;
+        const bitmap = self.logoBitmap(pixels, img_w, img_h) orelse return;
+        const brush = self.logoBrush(bitmap) orelse return;
+        const m = c.D2D1_MATRIX_3X2_F{
+            .unnamed_0 = .{
+                .unnamed_1 = .{
+                    ._11 = rect.w / @as(f32, @floatFromInt(img_w)),
+                    ._22 = rect.h / @as(f32, @floatFromInt(img_h)),
+                    ._31 = rect.x,
+                    ._32 = rect.y,
+                },
+            },
+        };
+        brush.lpVtbl[0].Base.SetTransform.?(@ptrCast(brush), &m);
+        const shape = c.D2D1_ROUNDED_RECT{
+            .rect = .{ .left = rect.x, .top = rect.y, .right = rect.right(), .bottom = rect.bottom() },
+            .radiusX = @max(radius, 0),
+            .radiusY = @max(radius, 0),
+        };
+        self.context.lpVtbl[0].Base.FillRoundedRectangle.?(self.target(), &shape, @ptrCast(brush));
+    }
+
+    fn logoBitmap(self: *Renderer, pixels: []const u8, img_w: u32, img_h: u32) ?*c.struct_ID2D1Bitmap {
+        if (self.logo_bitmap) |bitmap| return bitmap;
+        const props = c.D2D1_BITMAP_PROPERTIES{
+            .pixelFormat = .{
+                .format = c.DXGI_FORMAT_B8G8R8A8_UNORM,
+                .alphaMode = c.D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            .dpiX = 96,
+            .dpiY = 96,
+        };
+        var bitmap: ?*c.struct_ID2D1Bitmap = null;
+        const hr = self.context.lpVtbl[0].Base.CreateBitmap.?(
+            self.target(),
+            .{ .width = img_w, .height = img_h },
+            pixels.ptr,
+            img_w * 4,
+            &props,
+            @ptrCast(&bitmap),
+        );
+        if (hr < 0 or bitmap == null) {
+            std.log.warn("drawImageRound: CreateBitmap hr=0x{x:0>8} bitmap={}", .{ @as(u32, @bitCast(hr)), bitmap != null });
+            return null;
+        }
+        self.logo_bitmap = bitmap;
+        return bitmap;
+    }
+
+    fn logoBrush(self: *Renderer, bitmap: *c.struct_ID2D1Bitmap) ?*c.struct_ID2D1BitmapBrush {
+        if (self.logo_brush) |brush| return brush;
+        const brush_props = c.D2D1_BITMAP_BRUSH_PROPERTIES{
+            .extendModeX = c.D2D1_EXTEND_MODE_CLAMP,
+            .extendModeY = c.D2D1_EXTEND_MODE_CLAMP,
+            .interpolationMode = c.D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        };
+        const common: c.D2D1_BRUSH_PROPERTIES = .{
+            .opacity = 1,
+            .transform = identityMatrix(),
+        };
+        var brush: ?*c.struct_ID2D1BitmapBrush = null;
+        const hr = self.context.lpVtbl[0].Base.CreateBitmapBrush.?(
+            self.target(),
+            @ptrCast(bitmap),
+            &brush_props,
+            &common,
+            @ptrCast(&brush),
+        );
+        if (hr < 0 or brush == null) {
+            std.log.warn("drawImageRound: CreateBitmapBrush hr=0x{x:0>8}", .{@as(u32, @bitCast(hr))});
+            return null;
+        }
+        self.logo_brush = brush;
+        return brush;
     }
 
     /// Fill a rectangle whose top-left corner alone is rounded — the shape of

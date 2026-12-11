@@ -26,3 +26,14 @@ _ = system.applyBackdrop(hwnd, .mica);          // 返回是否成功
 
 窗口修饰的组合用法：`applyBackdrop` 开 Mica → `setDarkTitleBar` 跟随主题 →
 `setCorners(.round)` → `setBorderColor` 跟随强调色。
+## DPI 感知
+
+```zig
+system.setProcessDpiAwareness(aware: bool) void
+```
+
+`true` 应用 `PER_MONITOR_AWARE_V2` 上下文，`false` 应用 `UNAWARE`。必须在
+进程第一个窗口/HDC 之前调用且只调用一次（上下文不可二次设置）；失败时
+`true` 路径回退到 shcore `SetProcessDpiAwareness`（Windows 8.1–10 1507），
+`false` 路径本就是进程默认状态，无需回退。DPI_AWARENESS_CONTEXT 是负数
+常量的伪句柄，winuser 头里以宏定义，`system.zig` 手工构造。

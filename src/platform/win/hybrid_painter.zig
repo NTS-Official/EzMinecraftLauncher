@@ -6,9 +6,9 @@
 //! alpha zero remains transparent so the composition host can show Mica.
 
 const std = @import("std");
-const host = @import("host.zig");
 
 pub const c = @import("win32.zig").c;
+const host = @import("host.zig");
 
 pub fn windowDpi(hwnd: c.HWND) u32 {
     const dpi = c.GetDpiForWindow(hwnd);
@@ -96,6 +96,8 @@ pub const TextDrawFn = *const fn (
     rect: Rect,
     opts: TextOpts,
     transform: Transform,
+    /// Painter clip-stack intersection in device space.
+    clip: Rect,
 ) void;
 
 pub const TextMeasureFn = *const fn (
@@ -284,6 +286,26 @@ pub const Renderer = struct {
         }.contains, inner, inner_radius);
     }
 
+    /// Draws a BGRA8 image (rows top-down, straight alpha) scaled to fill
+    /// `rect`, clipped to the rounded rectangle. The CPU painter resamples
+    /// bilinearly into the surface DIB; edge coverage matches `fillRound`.
+    pub fn drawImageRound(self: *Renderer, rect: Rect, radius: f32, pixels: []const u8, img_w: u32, img_h: u32) void {
+        if (!self.hasTarget() or rect.w <= 0 or rect.h <= 0) return;
+        if (pixels.len < @as(usize, img_w) * @as(usize, img_h) * 4) return;
+        const bounds = transformedBounds(self.transform, rect);
+        self.forPixels(@floor(bounds.x), @floor(bounds.y), @ceil(bounds.right()), @ceil(bounds.bottom()), struct {
+            fn paint(renderer: *Renderer, x: u32, y: u32, source_rect: Rect, round_radius: f32, data: []const u8, width: u32, height: u32) void {
+                const pixel_x = @as(f32, @floatFromInt(x)) + 0.5;
+                const pixel_y = @as(f32, @floatFromInt(y)) + 0.5;
+                const local = renderer.transform.inversePoint(pixel_x, pixel_y) orelse return;
+                if (!roundedContains(source_rect, round_radius, local[0], local[1], false)) return;
+                const samp_u = clamp01((local[0] - source_rect.x) / @max(source_rect.w, 0.0001));
+                const samp_v = clamp01((local[1] - source_rect.y) / @max(source_rect.h, 0.0001));
+                renderer.blendAt(x, y, sampleImageBilinear(data, width, height, samp_u, samp_v));
+            }
+        }.paint, .{ rect, @max(radius, 0), pixels, img_w, img_h });
+    }
+
     pub fn fillVerticalGradient(self: *Renderer, rect: Rect, top: Color, bottom: Color) void {
         self.paintGradient(rect, top, bottom, false, 0);
     }
@@ -462,7 +484,7 @@ pub const Renderer = struct {
     pub fn text(self: *Renderer, text_value: []const u8, rect: Rect, opts: TextOpts) void {
         if (!self.hasTarget() or text_value.len == 0) return;
         if (self.text_backend.draw) |draw| {
-            draw(self.text_backend.context, self.surface(), text_value, rect, opts, self.transform);
+            draw(self.text_backend.context, self.surface(), text_value, rect, opts, self.transform, self.currentClip());
         }
     }
 
@@ -680,6 +702,51 @@ fn intersectRects(first: Rect, second: Rect) Rect {
     const right = @min(first.right(), second.right());
     const bottom = @min(first.bottom(), second.bottom());
     return .{ .x = left, .y = top, .w = @max(right - left, 0), .h = @max(bottom - top, 0) };
+}
+
+/// Bilinear resample of a BGRA8 image (straight alpha, rows top-down). The
+/// image must be opaque (alpha 255): the packed word goes straight to
+/// `blendAt`, which expects premultiplied source pixels.
+fn sampleImageBilinear(data: []const u8, width: u32, height: u32, u: f32, v: f32) u32 {
+    const wf = @as(f32, @floatFromInt(width));
+    const hf = @as(f32, @floatFromInt(height));
+    const fx = @max(0.0, @min(wf - 1.0, u * wf - 0.5));
+    const fy = @max(0.0, @min(hf - 1.0, v * hf - 0.5));
+    const x0: u32 = @intFromFloat(fx);
+    const y0: u32 = @intFromFloat(fy);
+    const x1 = @min(x0 + 1, width - 1);
+    const y1 = @min(y0 + 1, height - 1);
+    const tx: u32 = @intFromFloat((fx - @floor(fx)) * 255.0 + 0.5);
+    const ty: u32 = @intFromFloat((fy - @floor(fy)) * 255.0 + 0.5);
+    const w00: u32 = (255 - tx) * (255 - ty);
+    const w10: u32 = tx * (255 - ty);
+    const w01: u32 = (255 - tx) * ty;
+    const w11: u32 = tx * ty;
+    var packed_value: u32 = 0;
+    var shift: u5 = 0;
+    while (shift < 32) : (shift += 8) {
+        const s00 = dataRead(data, width, x0, y0, shift);
+        const s10 = dataRead(data, width, x1, y0, shift);
+        const s01 = dataRead(data, width, x0, y1, shift);
+        const s11 = dataRead(data, width, x1, y1, shift);
+        const mixed = (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11 + (255 * 255) / 2) / (255 * 255);
+        packed_value |= mixed << shift;
+    }
+    const alpha = (packed_value >> 24) & 0xFF;
+    const red = (packed_value >> 16) & 0xFF;
+    const green = (packed_value >> 8) & 0xFF;
+    const blue = packed_value & 0xFF;
+    // The source data is straight alpha; the blend stage expects premultiplied.
+    const premul = struct {
+        inline fn scale(channel: u32, a: u32) u32 {
+            return (channel * a + 127) / 255;
+        }
+    };
+    return premul.scale(blue, alpha) | (premul.scale(green, alpha) << 8) | (premul.scale(red, alpha) << 16) | (alpha << 24);
+}
+
+fn dataRead(data: []const u8, width: u32, x: u32, y: u32, shift: u5) u32 {
+    return @as(u32, data[(@as(usize, y) * width + x) * 4 + (shift / 8)]);
 }
 
 fn transformedBounds(transform: Transform, rect: Rect) Rect {

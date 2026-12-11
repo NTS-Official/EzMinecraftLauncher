@@ -11,8 +11,13 @@
 - `SurfaceSink`：表面 → 实际输出的策略（如把 DIB 画到窗口 DC）；
   `setSurfaceSink(sink)` 注入。
 - `TextBackend`：文本绘制/测量后端接口（`TextDrawFn` / `TextMeasureFn`），
-  `setTextBackend(backend)` 注入 DirectWrite 或其它实现——像素填充与
-  文本排印解耦。
+  `setTextBackend(backend)` 注入；本仓库的实现是 `gdi_text.zig`——
+  DrawTextW 画进蒙版 DIB，逐像素把蒙版 coverage 按 `opts.color` 混回
+  CPU 画布，支持变换、裁剪、对齐、换行与测量（见
+  [gdi_text.md](gdi_text.md)）。
+- `SurfaceSink`：表面 → 实际输出的策略；本仓库的实现是
+  `host.Composition.blitSurface`——staging 纹理 `Map(WRITE)` 按
+  `RowPitch` 逐行拷贝后 `CopyResource` 进交换链后台缓冲。
 
 ## Renderer
 

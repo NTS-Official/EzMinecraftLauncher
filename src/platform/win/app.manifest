@@ -16,23 +16,12 @@
         >
             <activeCodePage>UTF-8</activeCodePage>
             <!--
-              DPI awareness is declared here rather than left to the runtime call
-              in capy's backend: an awareness context can only be set once per
-              process, so declaring it in the manifest and then calling
-              SetProcessDpiAwarenessContext at startup fails with ERROR_ACCESS_DENIED
-              (capy logs "could not set dpi awareness mode").
-
-              We keep the manifest declaration because it applies before the first
-              window is created — no flash of a blurry, mis-scaled window — and
-              because it also covers code that runs before capy.init().
-              `core.platform.dpi_awareness` in docs/overview.md records the decision.
+              DPI awareness is NOT declared here: the process starts unaware and
+              applies the context from `settings.dpi_awareness` at startup
+              (platform/win/system.zig), before the first window or HDC exists.
+              A context can only be set once per process, so the manifest must
+              stay silent or the runtime call fails with ERROR_ACCESS_DENIED.
             -->
-            <dpiAware
-                xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings"
-            >true/pm</dpiAware>
-            <dpiAwareness
-                xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings"
-            >PerMonitorV2, PerMonitor</dpiAwareness>
             <gdiScaling
                 xmlns="http://schemas.microsoft.com/SMI/2017/WindowsSettings"
             >false</gdiScaling>

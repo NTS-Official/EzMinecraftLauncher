@@ -11,3 +11,7 @@
 // Writing the type as the number 24 makes resinator emit an integer type id,
 // which Windows picks up.
 1 24 "app.manifest"
+
+// Application icon: RT_GROUP_ICON id 1, loaded by WNDCLASSEX hIcon/hIconSm and
+// shown by Explorer/taskbar for the executable itself.
+AppIcon ICON "app.ico"

@@ -62,6 +62,12 @@ pub const Key = enum {
     btn_verify,
     btn_new_instance,
     btn_open_dir,
+    card_remote,
+    btn_download_latest,
+    remote_idle,
+    remote_fetching,
+    remote_done,
+    remote_failed,
 
     // Instances
     card_instances,
@@ -137,6 +143,7 @@ pub const Key = enum {
     // Java lines / misc
     java_behind,
     java_missing,
+    detail_need_java,
 
     // MFT captions / buttons area
     mft_idle_hint,
@@ -212,6 +219,8 @@ pub const Key = enum {
     cli_diagnostics_bundle,
     cli_diagnostics_contents,
     cli_no_versions,
+    cli_remote_header,
+    cli_version_not_in_catalog,
     cli_progress,
 };
 
@@ -747,6 +756,24 @@ pub fn cliProgress(buf: []u8, lang: Lang, percent: u8, done_files: usize, total_
         num(&n2, done_files),
         num(&n3, total_files),
     });
+}
+
+pub fn cliRemoteHeader(buf: []u8, lang: Lang, count: usize, url: []const u8) []const u8 {
+    var n: [24]u8 = undefined;
+    return render(buf, lang, .cli_remote_header, &.{ num(&n, count), url });
+}
+
+pub fn cliVersionNotInCatalog(buf: []u8, lang: Lang, id: []const u8, url: []const u8) []const u8 {
+    return render(buf, lang, .cli_version_not_in_catalog, &.{ id, url });
+}
+
+pub fn remoteDone(buf: []u8, lang: Lang, id: []const u8, files: usize) []const u8 {
+    var n: [24]u8 = undefined;
+    return render(buf, lang, .remote_done, &.{ id, num(&n, files) });
+}
+
+pub fn remoteFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
+    return render(buf, lang, .remote_failed, &.{err_name});
 }
 
 // ------------------------------------------------------------------- tests

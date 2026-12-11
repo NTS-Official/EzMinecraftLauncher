@@ -11,6 +11,7 @@ const d2d = @import("win32").d2d;
 const host = @import("win32").host;
 const system = @import("win32").system;
 const mft = @import("win32").mft;
+const gdi_text = @import("win32").gdi_text;
 const c = d2d.c;
 const tokens = @import("tokens.zig");
 const theme_mod = @import("theme.zig");
@@ -28,6 +29,12 @@ const java_mod = mcl.java;
 const Color = d2d.Color;
 const Rect = d2d.Rect;
 const Theme = theme_mod.Theme;
+
+/// App icon as a raw 64x64 BGRA8 image (opaque), generated from
+/// resources/icon.png; drawn in the title bar with the rounded-corner tile.
+const app_logo_bgra = @embedFile("assets/app_logo_64.bgra");
+const app_logo_width: u32 = 64;
+const app_logo_height: u32 = 64;
 
 pub const Page = enum {
     home,
@@ -133,6 +140,7 @@ const Hit = union(enum) {
     version_verify,
     version_launch,
     version_new_instance,
+    version_remote_install,
     /// A row inside the open ComboBox flyout (index into its option list).
     flyout_option: usize,
     /// Anywhere outside the flyout: light dismiss, as in WinUI.
@@ -315,6 +323,26 @@ pub const JavaDownload = struct {
     }
 };
 
+/// Status line of the remote version install on the 版本 page. The worker
+/// thread writes it under the mutex; the download itself reports through the
+/// launch pipeline's `progress`, which `pollWorker` already renders.
+pub const RemoteInstall = struct {
+    mutex: mcl.io.Mutex = .{},
+    message: [192]u8 = undefined,
+    message_len: usize = 0,
+
+    /// Same as `setMessage`, for text that was already localized at runtime.
+    pub fn setMessageText(self: *RemoteInstall, text_value: []const u8) void {
+        const len = @min(text_value.len, self.message.len);
+        @memcpy(self.message[0..len], text_value[0..len]);
+        self.message_len = len;
+    }
+
+    pub fn text(self: *const RemoteInstall) []const u8 {
+        return self.message[0..self.message_len];
+    }
+};
+
 /// Separate status/result channel so an opt-in MFT scan never replaces the
 /// routine Java-discovery line used on the Home and Instances pages.
 pub const MftSearch = struct {
@@ -399,6 +427,9 @@ fn mergeMftRuntimes(app: *App, result: *const mft.ScanResult) !MftMergeStats {
     app.runtimes = owned;
     app.runtimes_loaded = true;
     app.runtime_index = if (owned.len == 0) 0 else @min(app.runtime_index, owned.len - 1);
+    // Persist MFT discoveries the same way as a plain rescan: they are
+    // "pre-found JREs" for the next start.
+    app.rememberRuntimes(owned);
     return stats;
 }
 
@@ -693,6 +724,9 @@ pub const App = struct {
     /// User-triggered, read-only MFT enumeration; separate from auto-discovery.
     mft_search: MftSearch = .{},
     mft_worker: ?std.Thread = null,
+    /// Remote version install on the 版本 page; reuses the launch `progress`
+    /// while `running` is true, so `pollWorker` renders its stages unchanged.
+    remote_install: RemoteInstall = .{},
 
     // logging
     /// Allocated on the first visit to the 日志 page: the ring is 100 KiB of
@@ -714,6 +748,8 @@ pub const App = struct {
     progress: pipeline.Progress = .{},
     worker: ?std.Thread = null,
     running: bool = false,
+    /// True while `running` is a remote version install rather than a launch.
+    running_install: bool = false,
     game_pid: u32 = 0,
     /// Index of the instance the current launch came from (maxInt when the
     /// first launch ran without an instance).
@@ -729,6 +765,8 @@ pub const App = struct {
     has_composition: bool = false,
     renderer: d2d.Renderer = undefined,
     has_renderer: bool = false,
+    /// GDI text backend for the hybrid painter (unused in the D2D build).
+    hybrid_text: gdi_text.Backend = .{},
     dirty: bool = true,
     scale: f32 = 1,
     mica: bool = false,
@@ -1187,6 +1225,7 @@ pub const App = struct {
         logging.global = null;
         self.history.deinit(self.allocator);
         self.logger.deinit();
+        self.hybrid_text.deinit();
         if (self.has_renderer) self.renderer.deinit();
         if (self.has_composition) {
             self.composition.deinit();
@@ -1214,8 +1253,29 @@ pub const App = struct {
         field.* = copy;
     }
 
+    /// Adds a name to `[auth].offline_usernames` (schema: unique string array,
+    /// "storage for the offline accounts"). Already-present names stay put.
+    fn upsertOfflineUsername(self: *App, name: []const u8) void {
+        if (name.len == 0) return;
+        for (self.config.auth.offline_usernames) |existing| {
+            if (std.mem.eql(u8, existing, name)) return;
+        }
+        const copy = self.allocator.dupe(u8, name) catch return;
+        const grown = self.allocator.alloc([]const u8, self.config.auth.offline_usernames.len + 1) catch {
+            self.allocator.free(copy);
+            return;
+        };
+        @memcpy(grown[0..self.config.auth.offline_usernames.len], self.config.auth.offline_usernames);
+        grown[grown.len - 1] = copy;
+        if (self.config.auth.offline_usernames.len > 0) {
+            self.allocator.free(self.config.auth.offline_usernames);
+        }
+        self.config.auth.offline_usernames = grown;
+    }
+
     fn saveConfig(self: *App) void {
         self.setConfigString(&self.config.auth.selected_offline_username, self.username.slice());
+        self.upsertOfflineUsername(self.username.slice());
         self.config.settings.theme = switch (self.theme.request) {
             .system => .system,
             .light => .light,
@@ -1223,7 +1283,9 @@ pub const App = struct {
         };
         // `self.config.properties.language` already holds the request (`.system` included);
         // only `self.lang` is resolved, so there is nothing to write back here.
-        self.setConfigString(&self.config.launcher.game_root, self.dirs.root);
+        self.config.setActiveRoot(self.allocator, self.dirs.root) catch |err| {
+            self.logger.log(.warn, "config", "游戏目录写入失败: {s}", .{@errorName(err)});
+        };
         if (self.memory.toInt()) |value| {
             self.config.jvm.mem = std.math.cast(u16, value) orelse config_mod.max_memory_mb;
         }
@@ -1595,15 +1657,44 @@ pub const App = struct {
         self.invalidate();
     }
 
-    /// Re-scans every Java runtime installed on this machine.
+    /// Re-scans every Java runtime installed on this machine. `[jvm].paths`
+    /// seeds the list first (previously found runtimes, schema "storage for
+    /// pre-found JREs"); the full environment scan runs on top of it.
     fn reloadRuntimes(self: *App) void {
         if (self.runtimes.len > 0) {
             java_mod.freeRuntimes(self.allocator, self.runtimes);
             self.runtimes = &.{};
         }
-        self.runtimes = java_mod.scan(self.allocator) catch &.{};
-        self.logger.log(.info, "java", "检测到 {d} 个 Java 运行时", .{self.runtimes.len});
 
+        var merged: std.ArrayListUnmanaged(java_mod.Runtime) = .empty;
+        defer {
+            for (merged.items) |runtime| self.allocator.free(runtime.path);
+            merged.deinit(self.allocator);
+        }
+
+        for (self.config.jvm.paths) |path| {
+            const detected = java_mod.fromPath(self.allocator, path) catch continue;
+            defer detected.deinit(self.allocator);
+            if (detected.major == 0) continue;
+            _ = appendUniqueRuntime(self.allocator, &merged, .{
+                .path = detected.path,
+                .major = detected.major,
+            }) catch continue;
+        }
+        const scanned: []java_mod.Runtime = java_mod.scan(self.allocator) catch &.{};
+        defer if (scanned.len > 0) java_mod.freeRuntimes(self.allocator, scanned);
+        for (scanned) |runtime| {
+            _ = appendUniqueRuntime(self.allocator, &merged, runtime) catch continue;
+        }
+
+        std.mem.sort(java_mod.Runtime, merged.items, {}, struct {
+            fn lessThan(_: void, a: java_mod.Runtime, b: java_mod.Runtime) bool {
+                if (a.major != b.major) return a.major > b.major;
+                return std.mem.lessThan(u8, a.path, b.path);
+            }
+        }.lessThan);
+
+        self.runtimes = merged.toOwnedSlice(self.allocator) catch &.{};
         self.runtime_index = 0;
         if (self.config.jvm.selected.len > 0) {
             for (self.runtimes, 0..) |runtime, index| {
@@ -1613,6 +1704,35 @@ pub const App = struct {
                 }
             }
         }
+        self.rememberRuntimes(self.runtimes);
+        self.logger.log(.info, "java", "检测到 {d} 个 Java 运行时", .{self.runtimes.len});
+    }
+
+    /// Writes the currently known runtime exe paths back into `[jvm].paths`
+    /// (deduplicated, schema `array.unq_str`), so the next start seeds the
+    /// picker from disk instead of rescanning first.
+    fn rememberRuntimes(self: *App, runtimes: []const java_mod.Runtime) void {
+        var paths_list: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer paths_list.deinit(self.allocator);
+        for (runtimes) |runtime| {
+            var duplicate = false;
+            for (paths_list.items) |existing| {
+                if (std.ascii.eqlIgnoreCase(existing, runtime.path)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            const copy = self.allocator.dupe(u8, runtime.path) catch continue;
+            paths_list.append(self.allocator, copy) catch {
+                self.allocator.free(copy);
+                continue;
+            };
+        }
+
+        for (self.config.jvm.paths) |existing| self.allocator.free(existing);
+        if (self.config.jvm.paths.len > 0) self.allocator.free(self.config.jvm.paths);
+        self.config.jvm.paths = paths_list.toOwnedSlice(self.allocator) catch &.{};
     }
 
     /// Remembers the user's pick and refreshes the summary line.
@@ -1670,11 +1790,22 @@ pub const App = struct {
         self.logger.log(.info, "java", "使用 Java {d}: {s}", .{ runtime.major, runtime.path });
     }
 
-    /// Startup path: one probe of the best candidate. Enumerating every runtime
-    /// spawns a `java -version` per JDK on the machine, which is only worth doing
-    /// when the user actually looks at the settings page.
+    /// Startup path: prefer the remembered `[jvm].selected` (no machine-wide
+    /// probe needed), then one probe of the best candidate. Enumerating every
+    /// runtime spawns a `java -version` per JDK on the machine, which is only
+    /// worth doing when the user actually looks at the settings page.
     fn detectJava(self: *App) !void {
         if (self.java_line.len > 0) self.allocator.free(self.java_line);
+        if (self.config.jvm.selected.len > 0) {
+            const selected = java_mod.fromPath(self.allocator, self.config.jvm.selected) catch null;
+            if (selected) |detected| {
+                defer detected.deinit(self.allocator);
+                if (detected.major > 0) {
+                    self.applyRuntime(.{ .path = detected.path, .major = detected.major });
+                    return;
+                }
+            }
+        }
         var java = java_mod.find(self.allocator, self.requiredJavaMajor()) catch |err| {
             var java_buf: [192]u8 = undefined;
             self.java_line = try self.allocator.dupe(u8, l10n.javaMissing(&java_buf, self.lang, @errorName(err)));
@@ -1890,6 +2021,111 @@ pub const App = struct {
         state.total_bytes = total_bytes;
     }
 
+    // -------------------------------------------------------------- remote install
+
+    /// Installs the catalog's newest release in a worker thread. The install
+    /// itself drives `self.progress` — the same channel a launch uses — so the
+    /// stages and download bytes appear through `pollWorker` unchanged.
+    fn startRemoteInstall(self: *App) void {
+        if (self.running) return;
+
+        self.remote_install.mutex.lock();
+        self.remote_install.setMessageText(l10n.text(self.lang, .remote_fetching));
+        self.remote_install.mutex.unlock();
+
+        self.progress.mutex.lock();
+        self.progress.reset();
+        self.progress.mutex.unlock();
+
+        self.running = true;
+        self.running_install = true;
+        self.last_stage = .idle;
+        self.last_event_serial = 0;
+
+        const thread = std.Thread.spawn(.{}, remoteInstallWorker, .{self}) catch |err| {
+            self.running = false;
+            self.running_install = false;
+            self.remote_install.mutex.lock();
+            defer self.remote_install.mutex.unlock();
+            var fail_buf: [128]u8 = undefined;
+            self.remote_install.setMessageText(l10n.remoteFailed(&fail_buf, self.lang, @errorName(err)));
+            self.logger.log(.err, "versions", "无法创建安装线程: {s}", .{@errorName(err)});
+            return;
+        };
+        thread.detach();
+        self.invalidate();
+    }
+
+    fn remoteInstallWorker(self: *App) void {
+        const allocator = self.allocator;
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const url = mcl.installer.default_manifest_url;
+        const catalog = mcl.installer.listRemoteVersions(allocator, arena, url, &.{}) catch |err| {
+            self.finishRemoteInstall(arena, false, @errorName(err));
+            return;
+        };
+
+        // The button promises the newest release; resolve it to a catalog row.
+        const latest = catalog.latest_release orelse {
+            self.finishRemoteInstall(arena, false, "NoLatestRelease");
+            return;
+        };
+        const entry = mcl.version_manifest.findEntry(catalog, latest) orelse {
+            self.finishRemoteInstall(arena, false, "VersionNotInCatalog");
+            return;
+        };
+
+        const outcome = mcl.installer.install(arena, allocator, &self.dirs, entry.url, entry.sha1, &self.progress) catch |err| {
+            self.finishRemoteInstall(arena, false, @errorName(err));
+            return;
+        };
+
+        self.remote_install.mutex.lock();
+        defer self.remote_install.mutex.unlock();
+        var done_buf: [160]u8 = undefined;
+        self.remote_install.setMessageText(l10n.remoteDone(&done_buf, self.lang, outcome.version_id, outcome.prepared.downloaded));
+
+        self.progress.mutex.lock();
+        self.progress.stage = .done;
+        self.progress.ok = true;
+        self.progress.finished = true;
+        self.progress.mutex.unlock();
+    }
+
+    /// Marks the shared progress as finished — success or not — and leaves the
+    /// rendered words to `pollWorker`'s finish branch, which logs and refreshes
+    /// the installed list on the main thread.
+    fn finishRemoteInstall(self: *App, arena: std.mem.Allocator, ok: bool, err_name: []const u8) void {
+        if (!ok) {
+            self.remote_install.mutex.lock();
+            var fail_buf: [160]u8 = undefined;
+            self.remote_install.setMessageText(l10n.remoteFailed(&fail_buf, self.lang, err_name));
+            self.remote_install.mutex.unlock();
+        }
+        _ = arena;
+
+        self.progress.mutex.lock();
+        self.progress.ok = ok;
+        self.progress.finished = true;
+        self.progress.mutex.unlock();
+    }
+
+    /// Re-scans the versions directory after an install; the old ids are owned
+    /// by the list and freed together with it.
+    fn reloadVersions(self: *App) void {
+        const ids = self.dirs.listVersions(self.allocator, "26.") catch return;
+        for (self.version_ids.items) |id| self.allocator.free(id);
+        self.version_ids.deinit(self.allocator);
+        self.version_ids = ids;
+        if (self.version_ids.items.len > 0 and self.version_index >= self.version_ids.items.len) {
+            self.version_index = self.version_ids.items.len - 1;
+        }
+        self.invalidate();
+    }
+
     // ----------------------------------------------------------------------- frame
 
     fn tick(self: *App) void {
@@ -1981,6 +2217,13 @@ pub const App = struct {
         return std.meta.eql(left, right);
     }
 
+    /// `hybrid_painter.SurfaceSinkFn`: uploads the CPU canvas into the
+    /// swapchain back buffer right before the composition present.
+    fn surfaceSink(context: ?*anyopaque, surface: d2d.DibSurface) void {
+        const composition: *host.Composition = @ptrCast(@alignCast(context orelse return));
+        composition.blitSurface(surface.pixels, surface.width, surface.height);
+    }
+
     // ---------------------------------------------------------------------- paint
 
     fn paint(self: *App) void {
@@ -2025,7 +2268,15 @@ pub const App = struct {
         self.paintFlyout(u, size.w, size.h);
         if (r.end()) {
             // Composition has no implicit present: D2D only fills the back buffer.
-            if (self.has_composition) self.composition.present();
+            if (self.has_composition) {
+                // The hybrid painter presents through its surface sink, which
+                // uploads the CPU canvas into the swapchain first.
+                if (comptime @hasDecl(d2d.Renderer, "present")) {
+                    r.present();
+                } else {
+                    self.composition.present();
+                }
+            }
         } else {
             // D2D lost the device: drop the target so the next paint rebuilds it.
             r.beforeResize();
@@ -2068,8 +2319,7 @@ pub const App = struct {
 
         // App identity: tile + product name, entirely a drag region (no hit).
         const tile = Rect{ .x = burger.right() + 8 * u, .y = (h - 24 * u) / 2, .w = 24 * u, .h = 24 * u };
-        r.fillRound(tile, 5 * u, theme_mod.color(p.accent_fill));
-        widgets.label(r, &self.theme, tile, "Ez", tokens.typography.caption, theme_mod.color(p.text_on_accent), u, .center);
+        r.drawImageRound(tile, 5 * u, app_logo_bgra, app_logo_width, app_logo_height);
         const title = "EzMinecraftLauncher";
         const title_w = r.measure(title, tokens.typography.body_strong.size * u, true, .ui);
         const title_rect = Rect{ .x = tile.right() + 10 * u, .y = 0, .w = title_w + 2, .h = h };
@@ -2611,6 +2861,8 @@ pub const App = struct {
                 u,
                 .left,
             );
+            // No local version yet: the remote install is the way out.
+            self.paintRemoteRow(u, inner, inner.bottom() - 40 * u);
             return;
         }
 
@@ -2689,6 +2941,53 @@ pub const App = struct {
             self.pushHit(rect, action.hit);
             action_x = rect.right() + version_gap;
         }
+
+        self.paintRemoteRow(u, inner, button_y - 46 * u);
+    }
+
+    /// The 远程版本 row: title, live status text, and the install button for
+    /// the catalog's newest release. Shown on the 版本 page in both states
+    /// (with and without local versions) since it is the only way in when the
+    /// local list is empty.
+    fn paintRemoteRow(self: *App, u: f32, inner: Rect, y: f32) void {
+        const r = &self.renderer;
+        const p = &self.theme.palette;
+        const busy = self.running;
+        const btn_w = 170 * u;
+
+        self.cardTitle(r, .{ .x = inner.x, .y = y + 2 * u, .w = btn_w + 40 * u, .h = 22 * u }, l10n.text(self.lang, .card_remote), u);
+
+        // Status words: the worker's last message, or the live pipeline stage
+        // while the install is running.
+        const message = blk: {
+            if (self.running_install) {
+                self.progress.mutex.lock();
+                const stage = self.progress.stage;
+                self.progress.mutex.unlock();
+                if (stage != .idle) break :blk l10n.stageText(self.lang, stage);
+            }
+            self.remote_install.mutex.lock();
+            defer self.remote_install.mutex.unlock();
+            const current = self.remote_install.text();
+            if (current.len > 0) break :blk current;
+            break :blk l10n.text(self.lang, .remote_idle);
+        };
+
+        self.labelPathElided(
+            r,
+            .{ .x = inner.x, .y = y + 24 * u, .w = inner.w - btn_w - 12 * u, .h = 18 * u },
+            message,
+            tokens.typography.caption,
+            theme_mod.color(p.text_tertiary),
+            u,
+        );
+
+        const rect = Rect{ .x = inner.right() - btn_w, .y = y, .w = btn_w, .h = 32 * u };
+        widgets.button(r, &self.theme, rect, l10n.text(self.lang, .btn_download_latest), .standard, .{
+            .hovered = sameHit(self.hot, .version_remote_install),
+            .disabled = busy,
+        }, u);
+        self.pushHit(rect, .version_remote_install);
     }
 
     fn paintInstances(self: *App, u: f32, body: Rect) void {
@@ -3159,7 +3458,7 @@ pub const App = struct {
         self.pushHit(jvm_rect, .jvm_args);
 
         const check_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 118 * u, .w = 260 * u, .h = 28 * u };
-        widgets.checkbox(r, &self.theme, check_rect, self.config.launcher.check_assets, .{
+        widgets.checkbox(r, &self.theme, check_rect, self.config.launch.check_resources, .{
             .hovered = sameHit(self.hot, .check_assets),
             .pressed = sameHit(self.pressed, .check_assets),
         }, u);
@@ -3593,7 +3892,9 @@ pub const App = struct {
             .app = self,
             .username = self.allocator.dupe(u8, username) catch return,
             .version_id = undefined,
-            .check_assets = if (instance) |inst| inst.check_assets else self.config.launcher.check_assets,
+            .check_assets = if (instance) |inst| inst.check_assets else self.config.launch.check_resources,
+            .auto_complete = self.config.launch.auto_completion,
+            .concurrent_threads = self.config.settings.downloading_concurrent_threads,
             .dry_run = mode == .verify,
         };
         args.version_id = self.allocator.dupe(u8, version_id) catch {
@@ -3614,6 +3915,17 @@ pub const App = struct {
         }
         if (args.java_path == null and self.config.jvm.selected.len > 0) {
             args.java_path = self.allocator.dupe(u8, self.config.jvm.selected) catch null;
+        }
+        // `[jvm].auto` = 自动为选定实例挑一个合适的 JRE。关闭时不允许
+        // 静默回落到全机搜索：没有显式选择就直接拒绝启动。
+        if (args.java_path == null and !self.config.jvm.auto) {
+            self.allocator.free(args.username);
+            self.allocator.free(args.version_id);
+            if (args.game_dir) |dir| self.allocator.free(dir);
+            if (args.jvm_args.len > 0) self.allocator.free(args.jvm_args);
+            self.logger.log(.warn, "launch", "未选择 Java 运行时（jvm.auto = false）", .{});
+            self.setDetailText(l10n.text(self.lang, .detail_need_java));
+            return;
         }
         if (args.memory_mb == null) args.memory_mb = self.config.jvm.mem;
 
@@ -3702,7 +4014,15 @@ pub const App = struct {
 
         if (finished) {
             self.running = false;
-            if (ok) {
+            if (self.running_install) {
+                self.running_install = false;
+                if (ok) {
+                    self.logger.log(.info, "versions", "远程版本安装完成", .{});
+                    self.reloadVersions();
+                } else {
+                    self.logger.log(.err, "versions", "远程版本安装失败", .{});
+                }
+            } else if (ok) {
                 self.logger.log(.info, "launch", "启动流程完成", .{});
                 // A non-zero exit usually means a crash; the game writes its own
                 // report, so point at the folder instead of guessing.
@@ -3915,7 +4235,7 @@ pub const App = struct {
                 self.invalidate();
             },
             .check_assets => {
-                self.config.launcher.check_assets = !self.config.launcher.check_assets;
+                self.config.launch.check_resources = !self.config.launch.check_resources;
                 self.saveConfig();
                 self.invalidate();
             },
@@ -3983,6 +4303,7 @@ pub const App = struct {
                     self.invalidate();
                 }
             },
+            .version_remote_install => self.startRemoteInstall(),
             .instance => |index| {
                 if (index < self.instances.len) {
                     self.selected_instance = index;
@@ -4061,7 +4382,9 @@ pub const App = struct {
                 const dirs = paths.GameDirs.init(self.allocator, new_root) catch return;
                 self.dirs.deinit();
                 self.dirs = dirs;
-                self.setConfigString(&self.config.launcher.game_root, self.dirs.root);
+                self.config.setActiveRoot(self.allocator, self.dirs.root) catch |err| {
+                    self.logger.log(.warn, "config", "游戏目录写入失败: {s}", .{@errorName(err)});
+                };
                 self.saveConfig();
                 self.logger.log(.info, "config", "游戏目录改为 {s}", .{self.dirs.root});
             },
@@ -4074,6 +4397,7 @@ pub const App = struct {
             },
             .username => {
                 self.setConfigString(&self.config.auth.selected_offline_username, self.username.slice());
+                self.upsertOfflineUsername(self.username.slice());
                 self.saveConfig();
             },
             .instance_name => self.renameSelectedInstance(),
@@ -4229,8 +4553,18 @@ fn initApp(self: *App, allocator: std.mem.Allocator, options: Options) !void {
     logger.setMinLevel(@fromBackingInt(@min(@backingInt(loaded.settings.log_level), 3)));
     logger.disabled = !loaded.settings.log;
 
-    const root = if (options.root) |root| root else if (loaded.launcher.game_root.len > 0) loaded.launcher.game_root else try paths.defaultRoot(allocator);
-    defer if (options.root == null and loaded.launcher.game_root.len == 0) allocator.free(root);
+    // settings.dpi_awareness applies before the first window or device context
+    // exists: an awareness context can only be set once per process.
+    system.setProcessDpiAwareness(loaded.settings.dpi_awareness);
+
+    var root_owned: ?[]const u8 = null;
+    const root = if (options.root) |r| r else blk: {
+        if (loaded.instances.selected.len > 0) break :blk loaded.instances.selected;
+        if (loaded.instances.directories.len > 0) break :blk loaded.instances.directories[0];
+        root_owned = try paths.defaultRoot(allocator);
+        break :blk root_owned.?;
+    };
+    defer if (root_owned) |r| allocator.free(r);
     const dirs = try paths.GameDirs.init(allocator, root);
 
     self.* = App{
@@ -4327,6 +4661,22 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
 
     self.renderer = try d2d.Renderer.init(&self.composition);
     self.has_renderer = true;
+    // Hybrid painter seams: GDI text rasterization and the CPU-surface upload
+    // into the swapchain. The D2D renderer has neither declaration, so these
+    // blocks compile away in the D2D build.
+    if (comptime @hasDecl(d2d.Renderer, "setTextBackend")) {
+        d2d.Renderer.setTextBackend(&self.renderer, .{
+            .context = &self.hybrid_text,
+            .draw = gdi_text.draw,
+            .measure = gdi_text.measure,
+        });
+    }
+    if (comptime @hasDecl(d2d.Renderer, "setSurfaceSink")) {
+        d2d.Renderer.setSurfaceSink(&self.renderer, .{
+            .context = &self.composition,
+            .present = App.surfaceSink,
+        });
+    }
     // Startup record: which painter the binary carries and the DPI scale its
     // first frame will use. This is the fastest way to tell a hybrid build from
     // the D2D one when two installed binaries are in play.
@@ -4367,6 +4717,11 @@ const WorkerArgs = struct {
     jvm_args: []const u8 = "",
     memory_mb: ?u32 = null,
     check_assets: bool = true,
+    /// Launch page "auto completion": fetch missing files during launch.
+    auto_complete: bool = true,
+    /// Fixed download pool size (0 = scheduler default), from
+    /// `settings.downloading_concurrent_threads`.
+    concurrent_threads: u32 = 0,
     /// Stop before spawning java: the "校验并修复" path runs the whole
     /// preparation (check, repair, assets, natives) and reports instead.
     dry_run: bool = false,
@@ -4395,6 +4750,8 @@ fn workerMain(args: WorkerArgs) void {
         .extra_jvm_args = args.jvm_args,
         .memory_mb = args.memory_mb,
         .check_assets = args.check_assets,
+        .auto_complete = args.auto_complete,
+        .concurrent_threads = args.concurrent_threads,
         .dry_run = args.dry_run,
     }, &self.progress) catch |err| {
         const name = @errorName(err);

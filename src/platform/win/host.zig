@@ -25,6 +25,9 @@ pub const dcomp = @import("dcomp.zig");
 pub const Window = struct {
     hwnd: c.HWND = null,
 
+    /// `AppIcon` resource name, null-terminated UTF-16.
+    const app_icon_name = [_]u16{ 'A', 'p', 'p', 'I', 'c', 'o', 'n', 0 };
+
     /// Registers the class (once per process) and creates the top level.
     /// `width`/`height` are *client* pixels; the window is created with the
     /// frame that style implies and the caller resizes it afterwards.
@@ -51,6 +54,29 @@ pub const Window = struct {
         // resource id 32512, so make the integer pointer by hand.
         const arrow_cursor: c.LPCWSTR = @ptrFromInt(@as(usize, 32512));
         wc.hCursor = c.LoadCursorW(null, arrow_cursor);
+        // The app icon ships as `AppIcon ICON "app.ico"` (RT_GROUP_ICON, string
+        // name). Resource names are null-terminated UTF-16 MAKEINTRESOURCE
+        // strings; a numeric id would be the same integer-pointer trick, but
+        // odd ids fail Zig's `[*c]const c_ushort` alignment check.
+        const app_icon: c.LPCWSTR = @ptrCast(&app_icon_name);
+        wc.hIcon = c.LoadIconW(instance, app_icon);
+        const image_icon: c_uint = 1; // IMAGE_ICON
+        const lr_shared: c_uint = 0x00008000;
+        // LoadImageW returns HANDLE; the class field wants HICON. Icon handles
+        // are synthesized by USER32 and commonly odd, so no pointer cast can
+        // keep the alignment check: disable safety for this one conversion.
+        const small_icon: ?*anyopaque = c.LoadImageW(
+            instance,
+            app_icon,
+            image_icon,
+            c.GetSystemMetrics(c.SM_CXSMICON),
+            c.GetSystemMetrics(c.SM_CYSMICON),
+            lr_shared,
+        );
+        wc.hIconSm = blk: {
+            @setRuntimeSafety(false);
+            break :blk @ptrFromInt(@intFromPtr(small_icon));
+        };
         wc.lpszClassName = &class_buf;
 
         if (c.RegisterClassExW(&wc) == 0) {
@@ -140,6 +166,10 @@ pub const Composition = struct {
     /// True when the swapchain carries alpha, i.e. DWM's Mica can show through
     /// the pixels we leave transparent.
     alpha: bool = true,
+    /// Cached CPU-readback texture for the hybrid painter's upload path.
+    staging: ?*c.ID3D11Texture2D = null,
+    staging_width: u32 = 0,
+    staging_height: u32 = 0,
 
     pub fn init(hwnd: c.HWND, width: u32, height: u32) !Composition {
         var d3d_device: ?*c.ID3D11Device = null;
@@ -302,6 +332,83 @@ pub const Composition = struct {
         return bitmap.?;
     }
 
+    /// CPU-painter upload path: copies a BGRA8 premultiplied frame into the
+    /// swapchain back buffer through a cached staging texture. Row strides are
+    /// honored, since the driver may pad the mapped rows.
+    pub fn blitSurface(self: *Composition, pixels: []const u32, width: u32, height: u32) void {
+        const pixel_count = @as(usize, width) * height;
+        if (width == 0 or height == 0 or pixels.len < pixel_count) return;
+
+        var buffer: ?*anyopaque = null;
+        const got = self.swapchain.lpVtbl[0].GetBuffer.?(
+            self.swapchain,
+            0,
+            &c.IID_ID3D11Texture2D,
+            &buffer,
+        );
+        if (got < 0 or buffer == null) return;
+        const back_buffer: *c.ID3D11Texture2D = @ptrCast(@alignCast(buffer.?));
+        defer _ = back_buffer.lpVtbl[0].Release.?(back_buffer);
+
+        if (self.staging == null or self.staging_width != width or self.staging_height != height) {
+            self.releaseStaging();
+            var desc = std.mem.zeroes(c.D3D11_TEXTURE2D_DESC);
+            desc.Width = width;
+            desc.Height = height;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = c.DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = c.D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = c.D3D11_CPU_ACCESS_WRITE;
+            var created: ?*c.ID3D11Texture2D = null;
+            const made = self.d3d_device.lpVtbl[0].CreateTexture2D.?(self.d3d_device, &desc, null, &created);
+            if (made < 0 or created == null) return;
+            self.staging = created;
+            self.staging_width = width;
+            self.staging_height = height;
+        }
+        const staging = self.staging.?;
+        const context = self.d3d_context;
+        const resource: *c.ID3D11Resource = @ptrCast(staging);
+
+        var mapped = std.mem.zeroes(c.D3D11_MAPPED_SUBRESOURCE);
+        const mapped_hr = context.lpVtbl[0].Map.?(
+            context,
+            resource,
+            0,
+            c.D3D11_MAP_WRITE,
+            0,
+            &mapped,
+        );
+        if (mapped_hr < 0 or mapped.pData == null) {
+            if (mapped_hr >= 0) context.lpVtbl[0].Unmap.?(context, resource, 0);
+            return;
+        }
+        const row_bytes = @as(usize, width) * @sizeOf(u32);
+        const dst: [*]u8 = @ptrCast(mapped.pData.?);
+        const src: [*]const u8 = @ptrCast(pixels.ptr);
+        var y: usize = 0;
+        while (y < height) : (y += 1) {
+            const dst_row = dst + y * @as(usize, @intCast(mapped.RowPitch));
+            const src_row = src + y * row_bytes;
+            @memcpy(dst_row[0..row_bytes], src_row[0..row_bytes]);
+        }
+        context.lpVtbl[0].Unmap.?(context, resource, 0);
+        context.lpVtbl[0].CopyResource.?(
+            context,
+            @ptrCast(back_buffer),
+            resource,
+        );
+    }
+
+    fn releaseStaging(self: *Composition) void {
+        if (self.staging) |texture| _ = texture.lpVtbl[0].Release.?(texture);
+        self.staging = null;
+        self.staging_width = 0;
+        self.staging_height = 0;
+    }
+
     /// Shows the frame: flip the swapchain, then commit the composition tree.
     pub fn present(self: *Composition) void {
         const hr = self.swapchain.lpVtbl[0].Present.?(self.swapchain, 1, 0);
@@ -315,6 +422,7 @@ pub const Composition = struct {
     }
 
     pub fn deinit(self: *Composition) void {
+        self.releaseStaging();
         self.visual.release();
         self.target.release();
         self.device.release();

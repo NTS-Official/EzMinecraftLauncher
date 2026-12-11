@@ -260,6 +260,30 @@ pub fn frameExtent(dpi: u32) i32 {
     return frame + @max(padding, 0);
 }
 
+/// DPI_AWARENESS_CONTEXT handles are negative constants in winuser.h that
+/// translate-c does not expand; build the opaque pointers by hand.
+const dpi_context_unaware: ?*anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
+const dpi_context_per_monitor_v2: ?*anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -4))));
+
+extern "user32" fn SetProcessDpiAwarenessContext(value: ?*anyopaque) callconv(.c) c_int;
+extern "shcore" fn SetProcessDpiAwareness(value: c_int) callconv(.c) HRESULT;
+
+/// PROCESS_PER_MONITOR_DPI_AWARE (shcore.h); used when the user32 context API
+/// is missing (Windows 8.1 up to 10 1507).
+const PROCESS_PER_MONITOR_DPI_AWARE = 2;
+
+/// Applies the process-wide DPI awareness. `true` selects per-monitor-v2
+/// (what the removed manifest declaration used to pin), `false` leaves the
+/// process unaware so DWM bitmap-scales the whole window. Must run before the
+/// first window or device context is created, and only once per process.
+pub fn setProcessDpiAwareness(aware: bool) void {
+    const ok = SetProcessDpiAwarenessContext(if (aware) dpi_context_per_monitor_v2 else dpi_context_unaware) != 0;
+    if (ok or !aware) return;
+    // Windows 8.1–10 1507 has no SetProcessDpiAwarenessContext; shcore is the
+    // closest available control (per-monitor or nothing at all).
+    _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+}
+
 extern "shell32" fn ShellExecuteW(
     hwnd: ?*anyopaque,
     operation: [*:0]const u16,

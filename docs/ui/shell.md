@@ -14,7 +14,7 @@ try mcl.shell.run(allocator, .{ .version = "", .username = "", .root = null });
 | 页面 | 内容 |
 | --- | --- |
 | 主页 | 选实例、填用户名、启动/取消（游戏运行中变"结束游戏"），阶段与进度 |
-| 版本 | 列出 `versions\` 下 26.x；启动、校验并修复、开新实例、打开版本目录 |
+| 版本 | 列出 `versions\` 下 26.x；启动、校验并修复、开新实例、打开版本目录；底部「远程版本」行可从 Mojang 目录安装最新正式版 |
 | 实例 | 左列实例列表，右列编辑名称/内存/Java/资源校验/JVM 参数；复制、设为默认、删除 |
 | 设置 | 外观（主题+强调色）、账户、游戏（目录/内存/资源校验）、Java 运行时、日志与诊断 |
 | 日志 | 启动与运行日志，可清空、自动滚动；UTC 记录按本地时区显示 |
@@ -29,13 +29,16 @@ try mcl.shell.run(allocator, .{ .version = "", .username = "", .root = null });
 - `MftSearch`：MFT 深度搜索的独立状态（与 `JavaDownload` 分开，
   深度扫描不会覆盖常规检测的状态行）；持有一个 `std.atomic.Value(bool)`
   取消标志，同一按钮在扫描中变为"停止扫描"。
+- `RemoteInstall`：远程版本安装的状态行（互斥消息缓冲）。安装复用启动的
+  `progress` + `running` 通道：`running_install` 标记当前工作线程是安装，
+  `pollWorker` 的结束分支据此写日志并 `reloadVersions()` 刷新列表。
 
 ## 线程模型
 
 - 主线程：消息泵 + 渲染（`tick` 驱动补间与轮询）。
-- 工作线程：`pipeline`（启动/校验）、Java 下载、MFT 扫描——都通过互斥快照
-  与 `app.requestRedraw()` 向主线程单向汇报；关闭窗口时先把取消标志置位
-  再 join，避免退出卡在长任务上。
+- 工作线程：`pipeline`（启动/校验）、远程版本安装、Java 下载、MFT 扫描——都
+  通过互斥快照与 `app.requestRedraw()` 向主线程单向汇报；关闭窗口时先把
+  取消标志置位再 join，避免退出卡在长任务上。
 
 输入：`WM_CHAR` 经 `text_field.insertCodeUnit` 重组 UTF-16 代理对后进
 `TextField`（中文可正常输入）；命中测试与键盘焦点在 `App` 内自管。
