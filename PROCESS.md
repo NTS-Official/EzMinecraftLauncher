@@ -137,3 +137,19 @@ launcher.toml 迁移路径。
 - 仓库根新增 `taplo.toml`：`launcher.toml` 与示例文件关联到
   `launcher.schema.json`。
 - 文档：overview.md、docs/history/updates-schema.md 同步。
+
+## 2026-12-11 编辑器配置（Zed tasks / debug）
+
+- `.zed/tasks.json` 六个任务：`zig build`、`zig build run`、`zig build test`
+  （`--summary all`）、`zig build (ReleaseSafe)`、`zig fmt (current file)`、
+  `zig fmt --check`；cwd 统一 `$ZED_WORKTREE_ROOT`，运行前 `save: all`，
+  `run` 用独立终端，其余复用当前终端并保留输出。
+- `.zed/debug.json` 两个 CodeLLDB 配置：`Debug EzMinecraftLauncher`
+  （`build` 先执行 `zig build` 产出 Debug 版 exe 再 launch，指定 program/cwd）
+  与 `Attach to EzMinecraftLauncher`（按 program 附加到运行中的实例）。
+- 文档：overview.md「构建与运行」增加「编辑器（Zed）」小节，列任务与调试配置。
+- 验证：两份 JSON 经 `ConvertFrom-Json` 解析通过（6 / 2 条）；任务命令实测
+  `zig build test --summary all` 8/8 steps、`zig fmt --check build.zig src` 退出 0；
+  `zig-out\bin\EzMinecraftLauncher.exe` 存在，与 debug 配置路径一致。
+- 未验证：GUI 断点在 Zed 内实际命中（需要编辑器会话）；CodeLLDB 在 ARM64
+  Windows 不可用（x64 不受影响）。

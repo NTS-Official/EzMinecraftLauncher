@@ -20,6 +20,24 @@ zig build test            # 核心 + UI 单元测试，无需窗口
 （`build.zig.zon` 声明，构建时自动拉取）；Win32 头文件由构建系统自带的 `addTranslateC`
 在构建期翻译（`src/platform/win/win32.h` → `win32_c` 模块）。
 
+### 编辑器（Zed）
+
+`.zed/tasks.json` 提供六个任务（命令面板 `task: spawn` 或 `F4`）：
+`zig build`、`zig build run`、`zig build test`（`--summary all`）、
+`zig build (ReleaseSafe)`、`zig fmt (current file)`、`zig fmt --check`。
+任务的工作目录固定为仓库根，运行前保存缓冲区；`zig build run` 独占新终端，
+便于按 Ctrl-C 结束游戏进程。
+
+`.zed/debug.json` 用 CodeLLDB 提供两个调试配置：
+
+| 配置 | 作用 |
+| --- | --- |
+| `Debug EzMinecraftLauncher` | 先跑 `zig build`（默认 Debug，带 PDB），再以 `zig-out\bin\EzMinecraftLauncher.exe` 启动，可下断点、单步 |
+| `Attach to EzMinecraftLauncher` | 附加到已由 `zig build run` 启动的实例，不重启进程 |
+
+注意 `zig build (ReleaseSafe)` 会覆盖同一个可执行文件；之后调试时 `Debug`
+配置会重新构建 Debug 版。CodeLLDB 在 ARM64 Windows 上无法下载，x64 正常。
+
 ### 命令行
 
 | 参数 | 说明 |

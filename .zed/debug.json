@@ -1,0 +1,22 @@
+[
+  {
+    "label": "Debug EzMinecraftLauncher",
+    "adapter": "CodeLLDB",
+    "request": "launch",
+    "build": {
+      "command": "zig",
+      "args": ["build"],
+      "cwd": "$ZED_WORKTREE_ROOT"
+    },
+    "program": "$ZED_WORKTREE_ROOT/zig-out/bin/EzMinecraftLauncher.exe",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "args": []
+  },
+  {
+    "label": "Attach to EzMinecraftLauncher",
+    "adapter": "CodeLLDB",
+    "request": "attach",
+    "program": "$ZED_WORKTREE_ROOT/zig-out/bin/EzMinecraftLauncher.exe",
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]
