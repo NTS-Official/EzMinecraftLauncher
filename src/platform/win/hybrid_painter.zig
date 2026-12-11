@@ -723,14 +723,14 @@ fn sampleImageBilinear(data: []const u8, width: u32, height: u32, u: f32, v: f32
     const w01: u32 = (255 - tx) * ty;
     const w11: u32 = tx * ty;
     var packed_value: u32 = 0;
-    var shift: u5 = 0;
+    var shift: u6 = 0;
     while (shift < 32) : (shift += 8) {
         const s00 = dataRead(data, width, x0, y0, shift);
         const s10 = dataRead(data, width, x1, y0, shift);
         const s01 = dataRead(data, width, x0, y1, shift);
         const s11 = dataRead(data, width, x1, y1, shift);
         const mixed = (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11 + (255 * 255) / 2) / (255 * 255);
-        packed_value |= mixed << shift;
+        packed_value |= mixed << @as(u5, @intCast(shift));
     }
     const alpha = (packed_value >> 24) & 0xFF;
     const red = (packed_value >> 16) & 0xFF;
@@ -745,7 +745,7 @@ fn sampleImageBilinear(data: []const u8, width: u32, height: u32, u: f32, v: f32
     return premul.scale(blue, alpha) | (premul.scale(green, alpha) << 8) | (premul.scale(red, alpha) << 16) | (alpha << 24);
 }
 
-fn dataRead(data: []const u8, width: u32, x: u32, y: u32, shift: u5) u32 {
+fn dataRead(data: []const u8, width: u32, x: u32, y: u32, shift: u6) u32 {
     return @as(u32, data[(@as(usize, y) * width + x) * 4 + (shift / 8)]);
 }
 
@@ -863,4 +863,19 @@ test "renderer paints into a transparent premultiplied surface" {
     try std.testing.expectEqual(@as(u32, 0), pixels[0]);
     try std.testing.expect((pixels[9] >> 24) != 0);
     try std.testing.expect((pixels[33] >> 24) != 0);
+}
+
+test "sampleImageBilinear reads all four channels and premultiplies" {
+    // 1x1 straight-alpha BGRA: B=200 G=200 R=200 A=128.
+    var image: [4]u8 = .{ 200, 200, 200, 128 };
+    const pixel = sampleImageBilinear(&image, 1, 1, 0.5, 0.5);
+    const alpha = (pixel >> 24) & 0xFF;
+    const red = (pixel >> 16) & 0xFF;
+    const green = (pixel >> 8) & 0xFF;
+    const blue = pixel & 0xFF;
+    try std.testing.expectEqual(@as(u32, 128), alpha);
+    const expected = (200 * 128 + 127) / 255;
+    try std.testing.expectEqual(@as(u32, expected), red);
+    try std.testing.expectEqual(@as(u32, expected), green);
+    try std.testing.expectEqual(@as(u32, expected), blue);
 }

@@ -11,6 +11,12 @@
 两模式 + 测试退出 0；`Icon.ToBitmap` 与 `ExtractIcon(exe)` 提取均为
 圆角渲染。详见 `docs/history/win-icon-dpi.md`。
 
+随圆角资产首次进入 4 通道采样路径，暴露上一轮 `sampleImageBilinear`
+计数器 `u5` 在 `shift < 32` 下的溢出 panic（退出码 3）：计数器改 `u6`、
+移位量 `@intCast`，补 1×1 四通道预乘单测。`PrintWindow` 按窗口句柄
+验证 hybrid 窗口标题栏圆角 logo 与激活后稳定性。详见
+`docs/history/hybrid-renderer.md`。
+
 
 ## 2026-12-11 混合渲染器文本后端与图像绘制修复
 
