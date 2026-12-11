@@ -65,7 +65,7 @@ src/
 | 文档 | 内容 |
 | --- | --- |
 | [core/base](core/base.md) | io 注入、文件封装、跨平台扫描原语、结构化日志 |
-| [core/storage](core/storage.md) | 目录布局、config.json、实例存储 |
+| [core/storage](core/storage.md) | 目录布局、launcher.toml、实例存储 |
 | [core/net](core/net.md) | 抓取、元数据缓存、镜像路由、校验下载、并发调度 |
 | [core/game](core/game.md) | 版本解析、资源索引、本地库、Mojang 运行时 |
 | [core/java](core/java.md) | release 元数据探测、有界扫描、安装去重 |
@@ -117,12 +117,35 @@ src/
 
 | 内容 | 路径 |
 | --- | --- |
-| 配置 | `<启动器数据目录>\config.json` |
+| 配置 | `<启动器数据目录>\launcher.toml` |
 | 日志 | `<启动器数据目录>\launcher.log`（轮转最多 5 个 × 2 MiB） |
 | 诊断包 | 设置 → 日志与诊断 → 导出诊断包 |
 | 运行时 | `<启动器数据目录>\runtimes\<组件>\` |
 | 实例 | `<启动器数据目录>\instances\<id>\instance.json`，游戏目录为同级 `minecraft\` |
 | 游戏数据 | 默认 `%APPDATA%\.minecraft`，实例则使用各自的 `minecraft\` |
+
+## 资源与清单文件
+
+`resources\` 随源码分发（i18n 由构建安装到 `zig-out\resources\i18n\`）：
+
+| 文件 | 作用 |
+| --- | --- |
+| `i18n/zh_cn.json`、`i18n/en_us.json` | 全部界面与命令行文案（[docs/ui/l10n.md](ui/l10n.md)） |
+| `schemas/launcher.schema.toml` / `launcher.schema.json` | launcher.toml 的模式定义与编辑器校验 |
+| `schemas/i18n.schema.json` | 文案键清单的编辑器校验 |
+| `schemas/updates.schema.json` | `updates.json`（更新检查清单）的结构定义 |
+| `examples/launcher.toml` | launcher.toml 示例 |
+
+`updates.json` 是启动器检查更新用的清单，发布时托管在更新源上，
+结构与 `schemas/updates.schema.json` 对应：`latest`（最新版）、
+`recommended`（推荐稳定版）、`history`（历史版本，键为版本号），
+每个版本都是 `{version, date, desc}`。当前没有发布版，仅定义了结构，
+代码尚未接入检查逻辑。
+
+三个 JSON Schema 的 `$id` 与编辑器解析地址均指向
+`https://raw.githubusercontent.com/NTS-Official/EzMinecraftLauncher/main/resources/schemas/<名字>.json`；
+仓库根的 `taplo.toml` 把 `launcher.toml` 关联到 `launcher.schema.json`
+（launcher.schema.toml 是 toml-schema DSL，不是 JSON Schema，Taplo 用 JSON 镜像）。
 
 ## 已知限制（后续工作）
 

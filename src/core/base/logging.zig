@@ -62,6 +62,9 @@ pub const Logger = struct {
     file: ?io_fs.File = null,
     file_size: u64 = 0,
     min_level: Level = .info,
+    /// Master switch for the launcher's own log. When off nothing reaches
+    /// the file; listeners still receive records so the UI log page works.
+    disabled: bool = false,
     max_bytes: usize = default_max_bytes,
     keep_files: usize = default_keep_files,
     listeners: std.ArrayListUnmanaged(Listener) = .empty,
@@ -159,13 +162,15 @@ pub const Logger = struct {
         self.mutex.lock();
         {
             if (self.file) |file| {
-                file.writeAll(line) catch |err| {
-                    // Losing the file must never take the launcher down.
-                    self.file = null;
-                    file.close();
-                    std.debug.print("logging: file write failed: {s}\n", .{@errorName(err)});
-                };
-                if (self.file != null) self.file_size += @intCast(line.len);
+                if (!self.disabled) {
+                    file.writeAll(line) catch |err| {
+                        // Losing the file must never take the launcher down.
+                        self.file = null;
+                        file.close();
+                        std.debug.print("logging: file write failed: {s}\n", .{@errorName(err)});
+                    };
+                    if (self.file != null) self.file_size += @intCast(line.len);
+                }
             }
 
             if (self.max_bytes > 0 and self.file_size > self.max_bytes) self.rotateLocked();
@@ -455,9 +460,9 @@ test "diagnostics bundle contains config and log tail" {
     const dir = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(dir);
 
-    const config_path = try std.fs.path.join(a, &.{ dir, "config.json" });
+    const config_path = try std.fs.path.join(a, &.{ dir, "launcher.toml" });
     defer a.free(config_path);
-    try io_fs.cwd().writeFile(.{ .sub_path = config_path, .data = "{\"username\":\"Diag\"}" });
+    try io_fs.cwd().writeFile(.{ .sub_path = config_path, .data = "[auth]\nselected_offline_username = \"Diag\"" });
 
     var logger = try Logger.init(a, dir, .info);
     defer logger.deinit();

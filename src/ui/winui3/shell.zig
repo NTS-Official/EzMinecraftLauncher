@@ -68,15 +68,16 @@ pub const Page = enum {
     }
 };
 
-/// `config.language` stores what the user picked; `.system` follows the UI
-/// language Windows itself runs in.
+/// `config.properties.language` stores what the user picked; `.system`
+/// follows the UI language Windows itself runs in. `zh_tw` and `zh_cn_gpt`
+/// reuse the zh_cn strings until dedicated translations exist.
 fn resolveLang(request: config_mod.Language) l10n.Lang {
     return switch (request) {
         .system => switch (system.userLanguage()) {
             .zh_cn => .zh_cn,
             .en_us => .en_us,
         },
-        .zh_cn => .zh_cn,
+        .zh_cn, .zh_tw, .zh_cn_gpt => .zh_cn,
         .en_us => .en_us,
     };
 }
@@ -1214,22 +1215,24 @@ pub const App = struct {
     }
 
     fn saveConfig(self: *App) void {
-        self.setConfigString(&self.config.username, self.username.slice());
-        self.config.theme = switch (self.theme.request) {
+        self.setConfigString(&self.config.auth.selected_offline_username, self.username.slice());
+        self.config.settings.theme = switch (self.theme.request) {
             .system => .system,
             .light => .light,
             .dark => .dark,
         };
-        // `self.config.language` already holds the request (`.system` included);
+        // `self.config.properties.language` already holds the request (`.system` included);
         // only `self.lang` is resolved, so there is nothing to write back here.
-        self.setConfigString(&self.config.game_root, self.dirs.root);
-        self.config.memory_mb = self.memory.toInt() orelse self.config.memory_mb;
-        self.config.log_level = @fromBackingInt(@intCast(@min(self.log_level, 3)));
+        self.setConfigString(&self.config.launcher.game_root, self.dirs.root);
+        if (self.memory.toInt()) |value| {
+            self.config.jvm.mem = std.math.cast(u16, value) orelse config_mod.max_memory_mb;
+        }
+        self.config.settings.log_level = @fromBackingInt(@intCast(@min(self.log_level, 3)));
         // Only trust the list once it has been loaded; otherwise this would write
         // an empty selection over the stored one.
         if (self.instances_loaded) {
             if (self.selectedInstance()) |inst| {
-                self.setConfigString(&self.config.selected_instance, inst.id);
+                self.setConfigString(&self.config.launcher.selected_instance, inst.id);
             }
         }
         config_mod.save(self.allocator, self.config, self.config_path) catch |err| {
@@ -1239,7 +1242,7 @@ pub const App = struct {
 
     fn resetMemoryField(self: *App) !void {
         var buf: [32]u8 = undefined;
-        const text = try std.fmt.bufPrint(&buf, "{d}", .{self.config.memory_mb});
+        const text = try std.fmt.bufPrint(&buf, "{d}", .{self.config.jvm.mem});
         self.memory.set(text);
     }
 
@@ -1280,7 +1283,7 @@ pub const App = struct {
     }
 
     fn memoryLabel(self: *App) []const u8 {
-        const value = self.memory.toInt() orelse self.config.memory_mb;
+        const value = self.memory.toInt() orelse self.config.jvm.mem;
         return std.fmt.bufPrint(&self.memory_label_buf, "{d} MB", .{value}) catch "2048 MB";
     }
 
@@ -1360,9 +1363,9 @@ pub const App = struct {
         }
 
         self.selected_instance = 0;
-        if (self.config.selected_instance.len > 0) {
+        if (self.config.launcher.selected_instance.len > 0) {
             for (self.instances, 0..) |inst, index| {
-                if (std.mem.eql(u8, inst.id, self.config.selected_instance)) {
+                if (std.mem.eql(u8, inst.id, self.config.launcher.selected_instance)) {
                     self.selected_instance = index;
                     break;
                 }
@@ -1372,7 +1375,7 @@ pub const App = struct {
             self.version.set(inst.version_id);
             self.instance_name.set(inst.name);
             self.instance_jvm.set(inst.jvm_args);
-            self.setConfigString(&self.config.selected_instance, inst.id);
+            self.setConfigString(&self.config.launcher.selected_instance, inst.id);
         }
     }
 
@@ -1435,7 +1438,7 @@ pub const App = struct {
         };
         defer created.deinit(self.allocator);
         self.logger.log(.info, "instances", "已创建实例 {s}（{s}）", .{ created.id, version_id });
-        self.setConfigString(&self.config.selected_instance, created.id);
+        self.setConfigString(&self.config.launcher.selected_instance, created.id);
         const id = self.allocator.dupe(u8, created.id) catch "";
         defer if (id.len > 0) self.allocator.free(id);
         self.reloadInstances();
@@ -1528,7 +1531,7 @@ pub const App = struct {
     /// 内存: 0 means "inherit the global value"; stepping pins it for this instance.
     fn instanceMemoryStep(self: *App, delta: i32) void {
         const inst = self.selectedInstance() orelse return;
-        const current: i32 = @intCast(if (inst.memory_mb > 0) inst.memory_mb else self.config.memory_mb);
+        const current: i32 = @intCast(if (inst.memory_mb > 0) inst.memory_mb else self.config.jvm.mem);
         const next: u32 = @intCast(std.math.clamp(current + delta * 512, 512, 65536));
         inst.memory_mb = next;
         self.logger.log(.info, "instances", "{s} 内存设为 {d} MB", .{ inst.id, next });
@@ -1555,7 +1558,7 @@ pub const App = struct {
             return;
         };
         self.logger.log(.info, "instances", "已删除实例 {s}", .{id_copy});
-        self.setConfigString(&self.config.selected_instance, "");
+        self.setConfigString(&self.config.launcher.selected_instance, "");
         self.reloadInstances();
         self.saveConfig();
         self.invalidate();
@@ -1586,7 +1589,7 @@ pub const App = struct {
         defer self.allocator.free(new_id);
 
         self.logger.log(.info, "instances", "已复制实例 {s} → {s}", .{ inst.id, new_id });
-        self.setConfigString(&self.config.selected_instance, new_id);
+        self.setConfigString(&self.config.launcher.selected_instance, new_id);
         self.reloadInstances();
         self.saveConfig();
         self.invalidate();
@@ -1602,9 +1605,9 @@ pub const App = struct {
         self.logger.log(.info, "java", "检测到 {d} 个 Java 运行时", .{self.runtimes.len});
 
         self.runtime_index = 0;
-        if (self.config.java_path.len > 0) {
+        if (self.config.jvm.selected.len > 0) {
             for (self.runtimes, 0..) |runtime, index| {
-                if (std.ascii.eqlIgnoreCase(runtime.path, self.config.java_path)) {
+                if (std.ascii.eqlIgnoreCase(runtime.path, self.config.jvm.selected)) {
                     self.runtime_index = index;
                     break;
                 }
@@ -1617,7 +1620,7 @@ pub const App = struct {
         if (index >= self.runtimes.len) return;
         const runtime = self.runtimes[index];
         self.runtime_index = index;
-        self.setConfigString(&self.config.java_path, runtime.path);
+        self.setConfigString(&self.config.jvm.selected, runtime.path);
         self.saveConfig();
         self.applyRuntime(runtime);
     }
@@ -1815,7 +1818,7 @@ pub const App = struct {
         }
 
         self.logger.log(.info, "java", "Java 运行时已安装: {s}", .{path_buf[0..path_len]});
-        self.setConfigString(&self.config.java_path, path_buf[0..path_len]);
+        self.setConfigString(&self.config.jvm.selected, path_buf[0..path_len]);
         self.reloadRuntimes();
         self.applyRuntime(self.runtimes[self.runtime_index]);
         self.saveConfig();
@@ -2752,7 +2755,7 @@ pub const App = struct {
                 var subtitle_buf: [192]u8 = undefined;
                 const subtitle = std.fmt.bufPrint(&subtitle_buf, "{s} · {s}", .{
                     inst.version_id,
-                    if (std.mem.eql(u8, inst.id, self.config.selected_instance)) l10n.text(self.lang, .badge_default) else l10n.text(self.lang, .badge_isolated),
+                    if (std.mem.eql(u8, inst.id, self.config.launcher.selected_instance)) l10n.text(self.lang, .badge_default) else l10n.text(self.lang, .badge_isolated),
                 }) catch "";
                 widgets.label(
                     r,
@@ -3067,7 +3070,7 @@ pub const App = struct {
         var lang_x = look_inner.x + 76 * u;
         for (language_requests) |entry| {
             const rect = Rect{ .x = lang_x, .y = look_inner.y + 72 * u, .w = language_row_w, .h = 32 * u };
-            const checked = self.config.language == entry.request;
+            const checked = self.config.properties.language == entry.request;
             widgets.radio(r, &self.theme, rect, checked, .{
                 .hovered = sameHit(self.hot, .{ .language = entry.request }),
                 .pressed = sameHit(self.pressed, .{ .language = entry.request }),
@@ -3156,7 +3159,7 @@ pub const App = struct {
         self.pushHit(jvm_rect, .jvm_args);
 
         const check_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 118 * u, .w = 260 * u, .h = 28 * u };
-        widgets.checkbox(r, &self.theme, check_rect, self.config.check_assets, .{
+        widgets.checkbox(r, &self.theme, check_rect, self.config.launcher.check_assets, .{
             .hovered = sameHit(self.hot, .check_assets),
             .pressed = sameHit(self.pressed, .check_assets),
         }, u);
@@ -3590,7 +3593,7 @@ pub const App = struct {
             .app = self,
             .username = self.allocator.dupe(u8, username) catch return,
             .version_id = undefined,
-            .check_assets = if (instance) |inst| inst.check_assets else self.config.check_assets,
+            .check_assets = if (instance) |inst| inst.check_assets else self.config.launcher.check_assets,
             .dry_run = mode == .verify,
         };
         args.version_id = self.allocator.dupe(u8, version_id) catch {
@@ -3599,9 +3602,9 @@ pub const App = struct {
         };
 
         const jvm_source = if (instance) |inst|
-            (if (inst.jvm_args.len > 0) inst.jvm_args else self.config.jvm_args)
+            (if (inst.jvm_args.len > 0) inst.jvm_args else self.config.jvm.custom_args)
         else
-            self.config.jvm_args;
+            self.config.jvm.custom_args;
         if (jvm_source.len > 0) args.jvm_args = self.allocator.dupe(u8, jvm_source) catch "";
 
         if (instance) |inst| {
@@ -3609,10 +3612,10 @@ pub const App = struct {
             if (inst.java_path.len > 0) args.java_path = self.allocator.dupe(u8, inst.java_path) catch null;
             if (inst.memory_mb > 0) args.memory_mb = inst.memory_mb;
         }
-        if (args.java_path == null and self.config.java_path.len > 0) {
-            args.java_path = self.allocator.dupe(u8, self.config.java_path) catch null;
+        if (args.java_path == null and self.config.jvm.selected.len > 0) {
+            args.java_path = self.allocator.dupe(u8, self.config.jvm.selected) catch null;
         }
-        if (args.memory_mb == null) args.memory_mb = self.config.memory_mb;
+        if (args.memory_mb == null) args.memory_mb = self.config.jvm.mem;
 
         self.progress.mutex.lock();
         self.progress.reset();
@@ -3906,13 +3909,13 @@ pub const App = struct {
                 self.invalidate();
             },
             .language => |request| {
-                self.config.language = request;
+                self.config.properties.language = request;
                 self.lang = resolveLang(request);
                 self.saveConfig();
                 self.invalidate();
             },
             .check_assets => {
-                self.config.check_assets = !self.config.check_assets;
+                self.config.launcher.check_assets = !self.config.launcher.check_assets;
                 self.saveConfig();
                 self.invalidate();
             },
@@ -3987,14 +3990,14 @@ pub const App = struct {
                     self.version.set(inst.version_id);
                     self.instance_name.set(inst.name);
                     self.instance_jvm.set(inst.jvm_args);
-                    self.setConfigString(&self.config.selected_instance, inst.id);
+                    self.setConfigString(&self.config.launcher.selected_instance, inst.id);
                     self.saveConfig();
                     self.invalidate();
                 }
             },
             .instance_default => {
                 if (self.selectedInstance()) |inst| {
-                    self.setConfigString(&self.config.selected_instance, inst.id);
+                    self.setConfigString(&self.config.launcher.selected_instance, inst.id);
                     self.saveConfig();
                     self.logger.log(.info, "instances", "默认实例: {s}", .{inst.name});
                     self.invalidate();
@@ -4036,7 +4039,7 @@ pub const App = struct {
     }
 
     fn adjustMemory(self: *App, delta: i32) void {
-        const current: i32 = @intCast(self.memory.toInt() orelse self.config.memory_mb);
+        const current: i32 = @intCast(self.memory.toInt() orelse self.config.jvm.mem);
         var next = current + delta;
         next = @max(next, @as(i32, @intCast(config_mod.min_memory_mb)));
         next = @min(next, @as(i32, @intCast(config_mod.max_memory_mb)));
@@ -4044,7 +4047,7 @@ pub const App = struct {
         var buf: [16]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "{d}", .{@as(u32, @intCast(next))}) catch return;
         self.memory.set(text);
-        self.config.memory_mb = @intCast(next);
+        self.config.jvm.mem = @intCast(next);
         self.saveConfig();
         self.invalidate();
     }
@@ -4058,25 +4061,25 @@ pub const App = struct {
                 const dirs = paths.GameDirs.init(self.allocator, new_root) catch return;
                 self.dirs.deinit();
                 self.dirs = dirs;
-                self.setConfigString(&self.config.game_root, self.dirs.root);
+                self.setConfigString(&self.config.launcher.game_root, self.dirs.root);
                 self.saveConfig();
                 self.logger.log(.info, "config", "游戏目录改为 {s}", .{self.dirs.root});
             },
             .memory => {
                 if (self.memory.toInt()) |value| {
-                    self.config.memory_mb = std.math.clamp(value, config_mod.min_memory_mb, config_mod.max_memory_mb);
+                    self.config.jvm.mem = @intCast(std.math.clamp(value, config_mod.min_memory_mb, config_mod.max_memory_mb));
                 }
                 self.resetMemoryField() catch {};
                 self.saveConfig();
             },
             .username => {
-                self.setConfigString(&self.config.username, self.username.slice());
+                self.setConfigString(&self.config.auth.selected_offline_username, self.username.slice());
                 self.saveConfig();
             },
             .instance_name => self.renameSelectedInstance(),
             .instance_jvm => self.saveSelectedJvmArgs(),
             .jvm_args => {
-                self.setConfigString(&self.config.jvm_args, self.jvm_args.slice());
+                self.setConfigString(&self.config.jvm.custom_args, self.jvm_args.slice());
                 self.saveConfig();
             },
             .none => {},
@@ -4222,8 +4225,12 @@ fn initApp(self: *App, allocator: std.mem.Allocator, options: Options) !void {
 
     errdefer loaded.deinit(allocator);
 
-    const root = if (options.root) |root| root else if (loaded.game_root.len > 0) loaded.game_root else try paths.defaultRoot(allocator);
-    defer if (options.root == null and loaded.game_root.len == 0) allocator.free(root);
+    // settings.log / settings.log_level govern the launcher's own log only.
+    logger.setMinLevel(@fromBackingInt(@min(@backingInt(loaded.settings.log_level), 3)));
+    logger.disabled = !loaded.settings.log;
+
+    const root = if (options.root) |root| root else if (loaded.launcher.game_root.len > 0) loaded.launcher.game_root else try paths.defaultRoot(allocator);
+    defer if (options.root == null and loaded.launcher.game_root.len == 0) allocator.free(root);
     const dirs = try paths.GameDirs.init(allocator, root);
 
     self.* = App{
@@ -4233,21 +4240,21 @@ fn initApp(self: *App, allocator: std.mem.Allocator, options: Options) !void {
         .config_path = config_path,
         .launcher_dir = launcher_dir,
         .logger = logger,
-        .theme = Theme.init(switch (loaded.theme) {
+        .theme = Theme.init(switch (loaded.settings.theme) {
             .system => .system,
             .light => .light,
             .dark => .dark,
         }),
-        .lang = resolveLang(loaded.language),
+        .lang = resolveLang(loaded.properties.language),
         .motion_mode = if (system.prefersReducedMotion()) .reduced else .full,
-        .log_level = @backingInt(loaded.log_level),
-        .username = TextField.init(if (options.username.len > 0) options.username else loaded.username),
+        .log_level = @backingInt(loaded.settings.log_level),
+        .username = TextField.init(if (options.username.len > 0) options.username else loaded.auth.selected_offline_username),
         .version = TextField.init(options.version),
         .game_root = TextField.init(dirs.root),
         .memory = TextField.init("2048"),
         .instance_name = TextField.init(""),
         .instance_jvm = TextField.init(""),
-        .jvm_args = TextField.init(loaded.jvm_args),
+        .jvm_args = TextField.init(loaded.jvm.custom_args),
     };
 }
 

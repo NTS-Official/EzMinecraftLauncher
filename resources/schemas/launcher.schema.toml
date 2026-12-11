@@ -1,0 +1,142 @@
+title = "EMCL Configuration"
+
+[toml-schema]
+version = "1.0.0"
+
+# Pre-defined types used in [elements]
+[types]
+    # Utils
+    [types.u4]
+    type = "integer"
+    min = 0
+    max = 63
+
+    [types.u16]
+    type = "integer"
+    min = 0
+    max = 65535
+
+    [types.f16_norm]
+    type = "float"
+    min = 0.0
+    max = 1.0
+
+    # Properties
+    [types.properties]
+    type = "table"
+        [types.properties.language]
+        type = "string"
+        allowedvalues = ["zh_cn", "zh_tw", "en_us", "zh_cn_gpt"]
+
+        [types.properties.schema_version]
+        type = "integer"
+        min = 0
+
+    # Settings
+    [types.settings]
+    type = "table"
+        [types.settings.theme]
+        type = "string"
+        allowedvalues = ["light", "dark", "system"]
+
+        [types.settings.render_mode]
+        type = "string"
+        allowedvalues = ["hybrid", "gdi"]
+
+        [types.settings.log_level]
+        type = "string"
+        allowedvalues = ["DEBUG", "INFO", "WARN", "ERROR"]
+
+    # Authentication
+    [types.auth]
+    type = "table"
+        [types.auth.mode]
+        type = "string"
+        allowedvalues = ["offline", "microsoft", "third_party"]
+
+    # JVM
+    [types.jvm]
+    type = "table"
+
+
+
+# Elements used in EMCL
+[elements]
+    # Properties
+    [elements.properties]
+    typeof = "properties"
+        [elements.properties.language]
+        typeof = "properties.language"
+
+        [elements.properties.schema_version]
+        typeof = "properties.schema_version"
+
+    # Settings
+    [elements.settings]
+    typeof = "settings"
+        [elements.settings.theme]
+        typeof = "settings.theme"
+
+        [elements.settings.render_mode]
+        typeof = "settings.render_mode"
+
+        [elements.setting.dpi_awareness]
+        type = "boolean"
+
+        [elements.settings.log]
+        type = "boolean"
+
+        [elements.settings.log_level]
+        type = "settings.log_level"
+
+        [elements.settings.auto_update]
+        type = "boolean"
+
+        [elements.settings.auto_checkupdate]
+        type = "boolean"
+
+        [elements.settings.downloading_concurrent_threads]
+        typeof = "u4"
+
+        [elements.settings.use_discrete_settings]
+        type = "boolean"
+
+    # Authentication
+    [elements.auth]
+    typeof = "auth"
+        [elements.auth.mode]
+        typeof = "auth.mode"
+
+        [elements.auth.dont_bother_me_pls]
+        type = "boolean"
+
+        [elements.auth.offline_usernames]
+        type = "array"
+        itemtype = "string"
+        uniqueitems = true
+
+        [elements.auth.selected_offline_username]
+        type = "string"
+
+    # JVM & launch settings
+    [elements.jvm]
+    typeof = "jvm"
+        [elements.jvm.auto]
+        type = "boolean"
+
+        [elements.jvm.use_discrete_settings]
+        type = "boolean"
+
+        [elements.jvm.mem]
+        typeof = "u16"
+
+        [elements.jvm.paths]
+        type = "array"
+        itemtype = "string"
+        uniqueitems = true
+
+        [elements.jvm.selected]
+        type = "string"
+
+        [elements.jvm.custom_args]
+        type = "string"

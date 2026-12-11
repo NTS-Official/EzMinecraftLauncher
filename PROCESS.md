@@ -1,95 +1,139 @@
 # PROCESS
 
 进度记录：每轮更改完成后在此追加一节（日期、内容、验证）。
+历史完成的实施进度归档在 `docs\history\`（按功能/修复分块）。
 
-## 2026-12-10 DPI 感知清单、指示条 DIP 几何与齿轮按压
+## 2026-12-11 本地化 JSON 统一管理
 
-- `build.zig`：固定 `exe.use_llvm = true`。自托管（`-fno-llvm`）后端会静默跳过
-  `addWin32ResourceFile`，exe 中缺失 RT_MANIFEST，进程按 DPI 不感知运行，
-  Windows 位图拉伸窗口，150% 缩放下界面发虚。
-- `src/platform/win/app.manifest`：`assemblyIdentity` 版本补成四段 `0.1.0.0`；
-  三段版本会让 SxS 拒绝加载，进程报并行配置错误后直接退出。
-- `src/ui/winui3/shell.zig`：指示条锚点从像素换成 DIP 中心，绘制时扣除
-  8 DIP 半高，飞行与静止都对齐行中心；齿轮改为按下 `-20°`、松开 `360°`
-  的状态机（`gear_pressed` / `gear_press_start_ms` / `gear_spin_start_ms`、
-  `beginGearPress` / `beginGearSpin`）。
-- 文档：`docs/win/platform.md` 记录构建后端与资源嵌入限制，`docs/ui/anim.md`
-  补充指示条单位与齿轮状态机，`docs/history/ui-animation.md` 记录修正过程。
-- 验证：`zig fmt --check`、`zig build`、`zig build test`（44/44）、
-  `zig build -Dhybrid=true -Doptimize=Debug` 全部通过；启动日志确认
-  `DPI=144 scale=1.50`（修复前为 96/1.00）；视觉核对待维护者运行确认。
+目标：把 `src/ui/winui3/l10n.zig` 内写死的双语字符串改为从
+`resources/i18n/zh_cn.json` 与 `resources/i18n/en_us.json` 读取，JSON 作为
+文案唯一来源；并按用户要求补 `resources/schemas/i18n.schema.json` 供校验与
+编辑器集成。
 
-## 2026-12-10 UI 动效按 WinUI 源码 1:1 复刻
+- `resources/i18n/zh_cn.json`、`en_us.json`：全部 168 个键（简单文案 +
+  带参数模板），占位符 `{0}`…`{9}`，字面花括号 `{{`/`}}`；两语言词序差异
+  由模板占位符编号表达（如 `java_behind` 英译交换版本与需求顺序）。
+- `resources/schemas/i18n.schema.json`：draft 2020-12，全键清单 +
+  `additionalProperties: false`（未知键拒绝、缺键允许回退），供编辑器
+  补全与校验。
+- `src/ui/winui3/l10n.zig` 重写：`Key` 枚举不变并新增 51 个模板键；
+  `Table` 双语言矩阵；`fillTable`/`loadTable` 用 `jsonz` 解析进调用方 arena；
+  `boot(arena)` 从 exe 同目录 `resources/i18n/` 读取（构建安装步骤会复制），
+  失败退回内嵌副本，再失败退回 `@tagName(key)`；`install(?*const Table)`
+  可整体替换；`substitute` 运行时填模板（越界占位符原样保留，溢出截断）；
+  全部格式化自由函数签名不变，改为预格式化数字 + `render`。
+- 内嵌副本：`@embedFile` 不能跨模块根目录，`build.zig` 用 WriteFiles 步骤把
+  两份 JSON 复制进生成目录并生成 `embedded.zig` 引用；JSON 更改会随构建
+  自动重新嵌入。
+- `build.zig`：winui 模块导入 `jsonz` 与生成的 `i18n_embed` 模块；
+  安装步骤新增 `resources/i18n/` → `zig-out/resources/i18n/`。
+- `src/main.zig`：`mcl.io.install` 之后立即 `l10n.boot(arena)`。
+- `docs/ui/l10n.md` 重写为 JSON 用法；`docs/history/localization.md` 等四个
+  历史文件归档此前的完成轮次；`PROCESS.md` 精简为仅当前轮。
+- 测试：键/表对齐（内嵌 JSON 覆盖全部枚举键）、两语言非空且不同、
+  占位符定位/转义/越界/截断、`javaBehind` 英文词序、`install` 覆盖与
+  缺键回退；原有 UI 测试全部保留通过。
+- 验证：`zig fmt --check`、`zig build test`（通过）、`zig build`（退出 0）；
+  `zig-out\bin\EzMinecraftLauncher.exe --help` 实测从磁盘 JSON 输出中文用法。
+- 遗留：`zh_cn_gpt.json` 为空占位文件（用户草稿），未纳入 schema 也不参与
+  加载；schema 中占位符格式仅作 description 约定，不做 pattern 强校验。
 
-- `src/platform/win/d2d.zig`、`src/platform/win/hybrid_painter.zig`：新增 `Point`、
-  `pushOpacity`/`popOpacity`、`fillContours`（D2D 走 `ID2D1Layer`，混合走预乘快照回混 +
-  偶奇扫描线）。
-- `src/ui/winui3/anim.zig`：曲线精度修正；新增 `Ease`/`Keyframe`/`Track`/`curved`/`stepped`、
-  `Mode`，以及 indicator/page/pane/popup/scrollbar/toggle/progress_ring/progress_bar/
-  icon.hamburger/icon.gear 具名规格。
-- `src/ui/winui3/shell.zig`：指示条双视觉、页面进出场（旧页隔断命中）、SplitView 窗格
-  200/100ms、飞出层 50 DIP 位移、汉堡键三导轨按压回弹、齿轮 -20°→360°、滚动条自动
-  展宽/收回、开关滑块尺寸补间、减少动态效果（`motion_mode` + `motionMs`）。
-- `src/ui/winui3/widgets.zig`：`buttonIconBackground`、`toggleSwitch` 新签名
-  （零时长位移 + `expand` 尺寸）、`scrollbar` 增加 `expand` 参数。
-- 文档：`docs/ui/anim.md`、`docs/ui/shell.md`、`docs/ui/widgets.md`、
-  `docs/win/d2d.md`、`docs/win/hybrid_painter.md` 同步；`docs/history/ui-animation.md`
-  记录完成进度。
-- 验证：`zig fmt --check`、`zig build`、`zig build test`（43/43）、
-  `zig build -Dhybrid=true -Doptimize=Debug` 全部通过；视觉核对待维护者运行确认。
+## 2026-12-11 配置迁移到 launcher.toml
 
-## 2026-12-10 文档按源码目录拆分
+目标：把 `src/core/storage/config.zig` 的扁平 `config.json` 换成
+`launcher.toml` 文档体系，结构对齐 `resources/schemas/launcher.schema.toml`。
 
-按 `AGENTS.md` 第 6 节规定的 `docs\` 层级（`core\`、`ui\`、`linux\`、`win\`、`overview.md`）
-把各模块用法拆分到对应文件夹，每篇详述该目录内文件的用法：
+- `build.zig.zon` 新增依赖 `toml`（sam701/zig-toml，zig-0.17 分支，
+  commit 4a13e49）；`build.zig` 给 emcl 模块加导入。
+- `config.zig` 重写为四个模式组 + 一个扩展组：
+  `[properties]`（language、schema_version）、`[settings]`（theme、render_mode、
+  dpi_awareness、auto_update、auto_checkupdate、concurrent_threads、
+  use_discrete_settings）、`[auth]`（mode、dont_bother_me_pls、
+  offline_usernames、selected_offline_username）、`[jvm]`（auto、use_discrete、
+  mem、paths、selected、custom_args）、`[launcher]`（game_root、
+  selected_instance、check_assets、log_level，模式未覆盖的启动器自有字段）。
+  新增枚举 `Language`（补 zh_tw/zh_cn_gpt）、`AuthMode`、`RenderMode`。
+- `load`：文件缺失先一次性迁移同目录旧 `config.json`（损坏同样回退默认值）；
+  未知键忽略；读入后 `sanitize` 钳制（mem 512–65535、concurrent_threads
+  0–63、schema_version 0 修复为 1）。`save` 仍为 tmp + 原子替换；写出由
+  模块直出（toml 库序列化器对字符串列表只写首个元素，弃用）。
+- 调用点改名：`shell.zig` 全部改为 `cfg.auth.*`/`cfg.settings.*`/
+  `cfg.jvm.*`/`cfg.properties.*`/`cfg.launcher.*`；`main.zig` 诊断包与
+  `logging.zig` 诊断测试改用 `launcher.toml`。
+- 文档：`docs/core/storage.md`、`docs/overview.md`、`docs/core/java.md` 更新；
+  `docs/history/config-toml.md` 归档本节。
+- 验证：`zig build test`（176 通过）、`zig build`（退出 0）、
+  `zig fmt --check` 通过。
 
-- `docs/core/`：base.md（io/io_fs/win_fs/logging）、storage.md（paths/config/instances）、
-  net.md（http/http_meta/mirror/download/scheduler/win_http）、game.md
-  （version/assets/natives/runtime）、java.md、auth.md、launch.md（args/launch/pipeline）。
-- `docs/ui/`：winui3.md（总览）+ tokens.md、theme.md、anim.md、widgets.md、
-  shell.md、text_field.md、logfmt.md、l10n.md。
-- `docs/win/`：platform.md（总览）+ win32.md、host.md、dcomp.md、d2d.md、
-  hybrid_painter.md、system.md、mft.md。
-- `docs/linux/root.md`：非 Windows 占位后端。
-- `docs/overview.md` 精简为总览：架构树带各分文档链接、命令行、页面、
-  Java 三条路径概要、数据位置、已知限制；细节全部指向分文档。
-- 各分文档均基于源码核对过的 API 签名编写，仅记录用法。
+## 2026-12-11 launcher.schema.toml 的 JSON 版本
 
-## 2026-12-10 注释与文档规范化
+目标：为 tombi/taplo 语言服务器生成 `launcher.schema.toml` 的 JSON Schema
+版本（两者只认 JSON Schema）。
 
-按 `AGENTS.md` 第 6 节注释与文档规范整理：
+- 新增 `resources/schemas/launcher.schema.json`（draft-07，taplo 明确支持
+  的版本）：`$defs` 保留 toml-schema 的可复用类型（u4、u16、f16_norm、
+  四个组），根属性 `$ref` 到各组；DSL 的 `allowedvalues`→`enum`、
+  `min/max`→`minimum/maximum`、`itemtype`→`items`、`uniqueitems`→
+  `uniqueItems`；注释转 description。根对象保持开放（未关
+  additionalProperties），便于 `[launcher]` 扩展组与未来字段。
+- `setting.dpi_awareness` 的表名笔误在 JSON 版里归位到 `settings` 组。
+- 发现与实现的差异（schema 本轮有改动，暂未改代码）：
+  settings 组新增 `log`、`log_level`（DEBUG/INFO/WARN/ERROR 大写）、
+  `downloading_concurrent_threads`（u4）；`jvm.use_discrete_settings`；
+  而 `config.zig` 目前写 `settings.concurrent_threads`、`jvm.use_discrete`、
+  `[launcher] log_level`（小写枚举）。需要下一轮对齐时再动代码。
 
-- `src/ui/winui3/theme.zig:12`：注释 `/// What the user asked for in the settings page.`
-  改写为 `/// The theme the user selects on the settings page.`（代码注释不得出现用户要求）。
-- 全仓扫描代码注释：其余注释只描述当前行为与设计取舍，未发现提及用户要求的表述。
-- `docs/overview.md` 全面更新，仅记录用法：
-  - 修正过时事实：`jsonz` 是唯一外部依赖；Java 探测读 `release` 元数据（不再逐个跑
-    `-version`）；单元测试总数描述改为"核心 + UI"。
-  - 删除按规范不允许的叙述：历史行为对比（"之前每帧解析一次"、"旧版 `ID2D1HwndRenderTarget`
-    那次 +68 MiB"、`resizeToDesignSize` 的挪动过程）。
-  - 补充缺失内容：`--launch` 命令行参数；`platform/win/mft.zig`、`hybrid_painter.zig`、
-    `ui/winui3/anim.zig`、`l10n.zig` 的架构条目；「NTFS MFT 深度搜索」一节
-    （只读、固定缓冲、候选上限、协作取消、release 校验、并入检测结果）；
-    数据位置改为 `%LOCALAPPDATA%\EzMinecraftLauncher\` 与 portable 模式
-    （可执行文件名含 `portable` 时用 `<exe 目录>\data\`）；已知限制补充 Java 发现范围与
-    MFT 的卷类型限制。
-- 验证：`zig fmt --check`、`zig build test`、`zig build` 全部通过（见下）。
+## 2026-12-11 配置按 schema 对齐
 
-## 2026-12-10 core 按职责分组重构
+目标：把 `config.zig` 对齐到当前 `launcher.schema.toml`；并明确
+`dont_bother_me_pls` 的语义（禁用 Prism 式启动前正版账号检查，该检查尚未
+实现，先保留开关）与 `settings.log`/`log_level` 的作用域（启动器自身日志，
+与游戏日志无关）。
 
-- `src/core` 全部文件 `git mv` 进 `base/ storage/ net/ game/ java/ auth/ launch/` 七个分组；
-  组内相对 import 更新；`src/core/root.zig` 保持平面导出，`mcl.*` 公开 API 不变。
-- `docs/overview.md` 的 core 目录树同步。
-- 验证：157/157 单元测试、`zig fmt --check`、`zig build` 通过；`zig fmt` 顺带把
-  `@intFromEnum` 统一为 0.17 的 `@backingInt`。
+- `Settings` 新增 `log`（默认 true）、`log_level`（`LogLevel`，默认 INFO）；
+  `LogLevel` 枚举标签改为模式中的大写 `DEBUG/INFO/WARN/ERROR`，toml 字符串
+  直接映射；`log_level` 从 `[launcher]` 移入 `[settings]`。
+- `Jvm.use_discrete` 更名 `use_discrete_settings`；`Launcher` 不再存
+  `log_level`。旧 `config.json` 迁移用 `LegacyLogLevel`（小写）+ 映射函数
+  转大写；旧数值超宽（schema_version u4、mem u16）用 `std.math.cast`
+  兜底。
+- 行为接线：`shell.zig` 启动时把 `settings.log_level` 写入
+  `Logger.setMinLevel`；`settings.log` 关闭时 `Logger.disabled = true`，
+  日志文件停写、UI 日志页实时监听不受影响。`jvm.mem` 改为 u16 后 UI 写入
+  点用 `std.math.cast`/`@intCast(clamp)` 适配。
+- `launcher.schema.json` 的 `dont_bother_me_pls`、`log`、`log_level`
+  description 按上述语义更新。
+- 文档：`docs/core/storage.md` 字段表同步；`docs/history/config-toml.md`
+  追加对齐节。
+- 验证：`zig build test`（176 通过）、`zig build`（退出 0）、
+  `zig fmt --check` 通过。
 
-## 2026-12-03 Java 发现、MFT 深度搜索与 portable 存储
+## 2026-12-11 移除旧配置迁移
 
-- Java 探测改为读 JRE/JDK `release` 元数据（`JAVA_VERSION`，兼容 `1.x`），常规发现限定为
-  环境变量 → PATH → Program Files 有界扫描；候选按安装目录身份去重（真实路径解析）。
-- 新增 `src/platform/win/mft.zig`：内存有界的只读 NTFS MFT 搜索（`FSCTL_ENUM_USN_DATA` +
-  父目录 FRN 解析），供设置页手动触发，支持协作取消。
-- 引入外部依赖 `jsonz` v0.11.0 替换全部 `std.json` 使用。
-- 启动器数据目录默认 `%LOCALAPPDATA%\EzMinecraftLauncher`，可执行文件名含 `portable`
-  时用 `<exe 目录>\data`。
-- 验证：`zig fmt --check`、`zig build test`、`zig build` 通过。
+用户确认：启动器没有发行版，近期也没有发布打算，无需 config.json →
+launcher.toml 迁移路径。
+
+- `config.zig` 删除 `loadLegacyOrDefaults`/`loadLegacyJson`/`LegacyConfig`/
+  `LegacyLogLevel`/`modernLogLevel` 与 `jsonz` 导入；`load` 缺文件或空文件
+  直接返回默认值。
+- 删除两个迁移测试；文档（storage.md、overview.md）同步去掉迁移说明。
+- 验证：`zig build test`、`zig build`、`zig fmt --check` 通过。
+
+## 2026-12-11 更新清单 schema
+
+- `resources/schemas/updates.schema.json`：按 updates.json 结构定义
+  （latest / recommended / history，release = {version, date, desc}，
+  history 键即版本号），draft-07，风格对齐 launcher.schema.json。
+- 文档：docs/overview.md 新增"资源与清单文件"节；
+  docs/history/updates-schema.md 记录结构与状态（无发布版，未接入代码）。
+
+## 2026-12-11 Schema 地址改 raw.githubusercontent + 编辑器接入
+
+- 三个 Schema（launcher / updates / i18n）的 `$id` 改为
+  `https://raw.githubusercontent.com/NTS-Official/EzMinecraftLauncher/main/resources/schemas/*.json`
+  （无独立 dev 站点）。
+- Zed `settings.json` 的 `lsp.json-language-server` 增加 schema 映射：
+  `**/updates.json`、`**/resources/i18n/*.json`，启用 `schemaDownload`。
+- 仓库根新增 `taplo.toml`：`launcher.toml` 与示例文件关联到
+  `launcher.schema.json`。
+- 文档：overview.md、docs/history/updates-schema.md 同步。

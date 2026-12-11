@@ -1,0 +1,327 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/NTS-Official/EzMinecraftLauncher/main/resources/schemas/i18n.schema.json",
+  "title": "EzMinecraftLauncher i18n resources",
+  "description": "Localization table for resources/i18n/*.json. One flat object; each property name is a l10n.Key enum name (src/ui/winui3/l10n.zig) and each value is the translated text. Text may contain positional placeholders {0}..{9} (arguments are supplied by l10n.zig) and literal braces written as {{ or }}. Keys missing from a file fall back to the embedded translations; unknown keys are ignored at runtime, so they are rejected here.",
+  "type": "object",
+  "propertyNames": {
+    "pattern": "^[a-z][a-z0-9_]*$"
+  },
+  "additionalProperties": false,
+  "properties": {
+    "nav_home": { "type": "string" },
+    "nav_versions": { "type": "string" },
+    "nav_instances": { "type": "string" },
+    "nav_settings": { "type": "string" },
+    "nav_logs": { "type": "string" },
+    "subtitle_home": { "type": "string" },
+    "subtitle_versions": { "type": "string" },
+    "subtitle_instances": { "type": "string" },
+    "subtitle_settings": { "type": "string" },
+    "subtitle_logs": { "type": "string" },
+    "card_launch": { "type": "string" },
+    "label_username": { "type": "string" },
+    "placeholder_username": { "type": "string" },
+    "label_version": { "type": "string" },
+    "placeholder_version": { "type": "string" },
+    "btn_launch": { "type": "string" },
+    "btn_cancel": { "type": "string" },
+    "btn_stop_game": { "type": "string" },
+    "card_env": { "type": "string" },
+    "env_java": { "type": "string" },
+    "env_memory": { "type": "string" },
+    "env_dir": { "type": "string" },
+    "card_versions": { "type": "string" },
+    "versions_empty": { "type": "string" },
+    "versions_none": { "type": "string" },
+    "status_undownloaded": { "type": "string" },
+    "prop_dir": { "type": "string" },
+    "prop_client_jar": { "type": "string" },
+    "btn_verify": { "type": "string" },
+    "btn_new_instance": { "type": "string" },
+    "btn_open_dir": { "type": "string" },
+    "card_instances": { "type": "string" },
+    "btn_new": { "type": "string" },
+    "instances_empty": { "type": "string" },
+    "badge_default": { "type": "string" },
+    "badge_isolated": { "type": "string" },
+    "badge_running": { "type": "string" },
+    "detail_none": { "type": "string" },
+    "placeholder_instance_name": { "type": "string" },
+    "follow_global": { "type": "string" },
+    "check_on": { "type": "string" },
+    "check_off": { "type": "string" },
+    "label_check": { "type": "string" },
+    "btn_toggle": { "type": "string" },
+    "placeholder_inst_jvm": { "type": "string" },
+    "btn_start_instance": { "type": "string" },
+    "btn_duplicate": { "type": "string" },
+    "btn_set_default": { "type": "string" },
+    "btn_delete": { "type": "string" },
+    "card_look": { "type": "string" },
+    "label_theme": { "type": "string" },
+    "theme_system": { "type": "string" },
+    "theme_light": { "type": "string" },
+    "theme_dark": { "type": "string" },
+    "card_account": { "type": "string" },
+    "label_memory_mb": { "type": "string" },
+    "label_global_jvm": { "type": "string" },
+    "placeholder_jvm": { "type": "string" },
+    "check_verify_assets": { "type": "string" },
+    "card_java": { "type": "string" },
+    "btn_stop_scan": { "type": "string" },
+    "btn_stopping": { "type": "string" },
+    "btn_collect": { "type": "string" },
+    "btn_scan_mft": { "type": "string" },
+    "btn_refind": { "type": "string" },
+    "placeholder_no_java": { "type": "string" },
+    "btn_downloading": { "type": "string" },
+    "btn_download_java": { "type": "string" },
+    "placeholder_pick_runtime": { "type": "string" },
+    "card_diag": { "type": "string" },
+    "label_level": { "type": "string" },
+    "level_debug": { "type": "string" },
+    "level_info": { "type": "string" },
+    "level_warn": { "type": "string" },
+    "level_err": { "type": "string" },
+    "btn_export_diag": { "type": "string" },
+    "label_language": { "type": "string" },
+    "lang_system": { "type": "string" },
+    "lang_zh": { "type": "string" },
+    "lang_en": { "type": "string" },
+    "btn_clear": { "type": "string" },
+    "label_autoscroll": { "type": "string" },
+    "status_done": { "type": "string" },
+    "status_failed": { "type": "string" },
+    "status_ready": { "type": "string" },
+    "stage_idle": { "type": "string" },
+    "stage_reading": { "type": "string" },
+    "stage_verifying": { "type": "string" },
+    "stage_downloading": { "type": "string" },
+    "stage_assets": { "type": "string" },
+    "stage_extracting": { "type": "string" },
+    "stage_launching": { "type": "string" },
+    "stage_running": { "type": "string" },
+    "stage_launched": { "type": "string" },
+    "java_behind": {
+      "type": "string",
+      "description": "Placeholders: {0} detected Java major, {1} version id, {2} required major, {3} runtime path."
+    },
+    "java_missing": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "mft_idle_hint": { "type": "string" },
+    "mft_scanning": { "type": "string" },
+    "mft_stopping_batch": { "type": "string" },
+    "mft_stop_requested": { "type": "string" },
+    "mft_stopped_reading": { "type": "string" },
+    "mft_done_reading": { "type": "string" },
+    "mft_stopped": { "type": "string" },
+    "mft_done": { "type": "string" },
+    "mft_limit_note": { "type": "string" },
+    "default_instance_name": { "type": "string" },
+    "default_instance_fallback": { "type": "string" },
+    "instance_copy_suffix": {
+      "type": "string",
+      "description": "Placeholder: {0} source instance name."
+    },
+    "java_install_done": { "type": "string" },
+    "card_game": { "type": "string" },
+    "label_inst_jvm": { "type": "string" },
+    "detail_need_version": { "type": "string" },
+    "cli_install_hint": { "type": "string" },
+    "footer_installed": {
+      "type": "string",
+      "description": "Placeholder: {0} installed version count."
+    },
+    "accent_swatch": {
+      "type": "string",
+      "description": "Placeholder: {0} accent colour as #RRGGBB."
+    },
+    "download_java_major": {
+      "type": "string",
+      "description": "Placeholder: {0} Java major."
+    },
+    "log_count": {
+      "type": "string",
+      "description": "Placeholder: {0} line count."
+    },
+    "bytes_progress": {
+      "type": "string",
+      "description": "Placeholders: {0} downloaded MiB, {1} total MiB, {2} percent."
+    },
+    "mft_caption": {
+      "type": "string",
+      "description": "Placeholder: {0} live MFT status text."
+    },
+    "mft_start": { "type": "string" },
+    "mft_summary": {
+      "type": "string",
+      "description": "Placeholders: {0} completion word, {1} new installs, {2} identified, {3} candidates, {4} volumes, {5} limit note."
+    },
+    "mft_failed": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "mft_probe_failed": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "mft_thread_fail": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "java_progress": {
+      "type": "string",
+      "description": "Placeholders: {0} component, {1} percent, {2} files done, {3} files total."
+    },
+    "java_manifest_fail": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "java_download_fail": {
+      "type": "string",
+      "description": "Placeholder: {0} error name. Also used by the CLI download failure line."
+    },
+    "java_line": {
+      "type": "string",
+      "description": "Placeholders: {0} Java major, {1} runtime path. Language independent."
+    },
+    "detail_rename_failed": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "detail_create_failed": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "detail_version_required": { "type": "string" },
+    "detail_create_version_required": { "type": "string" },
+    "detail_delete_failed": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "detail_duplicate_failed": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "detail_version_not_found": {
+      "type": "string",
+      "description": "Placeholders: {0} versions directory, {1} version id."
+    },
+    "detail_failed": {
+      "type": "string",
+      "description": "Placeholder: {0} error name. Also used for the pipeline .failed event."
+    },
+    "launched_version": {
+      "type": "string",
+      "description": "Placeholder: {0} version id. Also used for the pipeline .launched event."
+    },
+    "event_reading_version": {
+      "type": "string",
+      "description": "Placeholder: {0} version id."
+    },
+    "event_need_download": {
+      "type": "string",
+      "description": "Placeholders: {0} file count, {1} MiB."
+    },
+    "event_verifying_assets": {
+      "type": "string",
+      "description": "Placeholder: {0} asset index name."
+    },
+    "event_verify_skipped": {
+      "type": "string",
+      "description": "Placeholder: {0} reason."
+    },
+    "event_game_running": {
+      "type": "string",
+      "description": "Placeholder: {0} PID."
+    },
+    "event_command_ready": {
+      "type": "string",
+      "description": "Placeholder: {0} command size in bytes."
+    },
+    "event_game_exited": {
+      "type": "string",
+      "description": "Placeholder: {0} exit code."
+    },
+    "event_assets_missing": {
+      "type": "string",
+      "description": "Placeholders: {0} missing objects, {1} total objects."
+    },
+    "event_assets_failed": {
+      "type": "string",
+      "description": "Placeholders: {0} failed objects, {1} total objects."
+    },
+    "cli_usage": {
+      "type": "string",
+      "description": "Multiline CLI help; newlines are \\n."
+    },
+    "cli_prepare_failed": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "cli_verify_failed": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "cli_version": {
+      "type": "string",
+      "description": "Placeholder: {0} version id."
+    },
+    "cli_java": {
+      "type": "string",
+      "description": "Placeholders: {0} runtime path, {1} Java major."
+    },
+    "cli_java_only": {
+      "type": "string",
+      "description": "Placeholder: {0} runtime path."
+    },
+    "cli_verify_summary": {
+      "type": "string",
+      "description": "Placeholders: {0} downloaded files, {1} asset objects, {2} missing objects."
+    },
+    "cli_verify_done": { "type": "string" },
+    "cli_launcher_dir_failed": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "cli_component_manifest": {
+      "type": "string",
+      "description": "Placeholder: {0} component name."
+    },
+    "cli_manifest_failed": {
+      "type": "string",
+      "description": "Placeholder: {0} error name."
+    },
+    "cli_runtime_plan": {
+      "type": "string",
+      "description": "Placeholders: {0} component, {1} runtime version, {2} file count, {3} MiB."
+    },
+    "cli_install_done": {
+      "type": "string",
+      "description": "Placeholder: {0} runtime directory."
+    },
+    "cli_read_failed": {
+      "type": "string",
+      "description": "Placeholders: {0} path, {1} error name."
+    },
+    "cli_diagnostics_bundle": {
+      "type": "string",
+      "description": "Placeholders: {0} bundle path, {1} size in bytes."
+    },
+    "cli_diagnostics_contents": {
+      "type": "string",
+      "description": "Placeholders: {0} config path, {1} log path."
+    },
+    "cli_no_versions": {
+      "type": "string",
+      "description": "Placeholder: {0} versions directory."
+    },
+    "cli_progress": {
+      "type": "string",
+      "description": "Placeholders: {0} percent (width 3), {1} files done, {2} files total."
+    }
+  }
+}

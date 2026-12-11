@@ -1,14 +1,18 @@
-//! Localization: every string the shell paints comes from here.
+//! Localization: every string the shell and the CLI paint lives in the JSON
+//! resources `resources/i18n/zh_cn.json` and `resources/i18n/en_us.json` — one
+//! flat object per language, key = `Key` name, value = the translated text.
+//! `{0}`…`{9}` are positional placeholders, `{{` / `}}` are literal braces.
 //!
-//! Data-oriented layout: one `Key` per message, two parallel tables (one per
-//! language) in the same key order — the lookup is a plain index, no search.
-//! Formatted messages cannot live in tables (Zig's `bufPrint` needs a
-//! comptime format string), so they are small free functions below, one per
-//! message, switching on the language at compile time.
+//! `boot` reads the files next to the executable at startup; when they are
+//! absent it falls back to copies embedded at compile time, so the binary
+//! always renders complete text. Editing the JSON changes every string — the
+//! static labels, the CLI (`--help`) and the formatted messages — without
+//! touching code.
 
 const std = @import("std");
 const mcl = @import("emcl");
 const core_pipeline = mcl.pipeline;
+const jsonz = @import("jsonz");
 
 /// UI languages. `config.language` may say `.system`; resolving that to a
 /// concrete value needs platform code (`system.userDefaultLang`), so this
@@ -20,8 +24,7 @@ pub const Lang = enum {
     pub const count: usize = 2;
 };
 
-/// One key per UI message. The tables below MUST stay in this exact order —
-/// `sameOrder` test locks that.
+/// One key per UI message. The JSON object key must match this name exactly.
 pub const Key = enum {
     // Navigation / pages
     nav_home,
@@ -157,293 +160,205 @@ pub const Key = enum {
     label_inst_jvm,
     detail_need_version,
     cli_install_hint,
-};
 
-const zh_cn_table = [key_count][]const u8{
-    // Navigation / pages
-    "主页",
-    "版本",
-    "实例",
-    "设置",
-    "日志",
-    "离线模式 · Minecraft 26.x",
-    "已安装的版本：校验、修复、开新实例",
-    "管理已安装的版本与隔离目录",
-    "外观、账户、Java 与日志",
-    "启动过程与运行日志",
-
-    // Home
-    "启动游戏",
-    "用户名",
-    "离线用户名",
-    "游戏版本",
-    "选择版本",
-    "启动游戏",
-    "取消",
-    "结束游戏",
-    "运行环境",
-    "Java 版本",
-    "内存",
-    "游戏目录",
-
-    // Versions
-    "已安装版本",
-    "在游戏目录下没有找到 26.x 版本",
-    "（没有版本）",
-    "未下载",
-    "目录",
-    "客户端 jar",
-    "校验并修复",
-    "新建实例",
-    "打开目录",
-
-    // Instances
-    "实例",
-    "新建",
-    "还没有实例：在主页填好版本后点“新建”",
-    "默认",
-    "已隔离",
-    "运行中",
-    "（没有实例）",
-    "实例名称",
-    "跟随全局",
-    "启动时校验",
-    "跳过",
-    "资源校验",
-    "切换",
-    "沿用全局（例如 -XX:+UseG1GC）",
-    "启动此实例",
-    "复制",
-    "设为默认",
-    "删除",
-
-    // Settings
-    "外观",
-    "主题",
-    "跟随系统",
-    "浅色",
-    "深色",
-    "账户",
-    "内存 (MB)",
-    "全局 JVM",
-    "例如 -XX:+UseG1GC",
-    "启动前校验资源文件",
-    "Java 运行时",
-    "停止扫描",
-    "正在停止…",
-    "整理结果…",
-    "扫描全部 NTFS（MFT）",
-    "重新检测",
-    "未检测到 Java",
-    "下载中…",
-    "下载 Java",
-    "选择运行时",
-    "日志与诊断",
-    "级别",
-    "调试",
-    "信息",
-    "警告",
-    "错误",
-    "导出诊断包",
-    "语言",
-    "跟随系统",
-    "简体中文",
-    "English",
-
-    // Logs
-    "清空",
-    "自动滚动",
-
-    // Status / detail
-    "已完成",
-    "失败",
-    "就绪",
-    "就绪",
-    "读取版本信息",
-    "检查本地文件",
-    "下载缺失文件",
-    "校验资源文件",
-    "解压本地库",
-    "启动游戏",
-    "游戏运行中",
-    "已启动",
-
-    // Java lines / misc
-    "Java {d}（低于 {s} 需要的 {d}）· {s}",
-    "未找到可用的 Java（{s}）",
-
-    // MFT
-    "可手动扫描本机 NTFS 卷；不会在启动时运行",
-    "正在扫描 NTFS MFT…",
-    "正在停止当前 MFT 批次…",
-    "已请求停止；正在结束当前 MFT 批次…",
-    "扫描已停止，正在读取已找到候选的 release 元数据…",
-    "扫描完成，正在读取 release 元数据…",
-    "已停止",
-    "完成",
-    "；已达候选上限",
-
-    // Instance names created by the shell
-    "默认实例",
-    "实例",
-    "{s} 副本",
-
-    // Java card second line
-    "安装完成",
-    "游戏",
-    "JVM 参数",
-    "请先用上方的下拉框选择一个版本",
-    "可在设置页用它作为全局 Java 运行时",
-};
-
-const en_us_table = [key_count][]const u8{
-    // Navigation / pages
-    "Home",
-    "Versions",
-    "Instances",
-    "Settings",
-    "Logs",
-    "Offline mode · Minecraft 26.x",
-    "Installed versions: verify, repair, new instance",
-    "Manage installed versions and isolated directories",
-    "Appearance, account, Java and logs",
-    "Launch progress and game logs",
-
-    // Home
-    "Launch game",
-    "Username",
-    "Offline username",
-    "Game version",
-    "Select a version",
-    "Launch game",
-    "Cancel",
-    "Stop game",
-    "Environment",
-    "Java",
-    "Memory",
-    "Game directory",
-
-    // Versions
-    "Installed versions",
-    "No 26.x versions found in the game directory",
-    "(no versions)",
-    "not downloaded",
-    "Directory",
-    "Client jar",
-    "Verify and repair",
-    "New instance",
-    "Open folder",
-
-    // Instances
-    "Instances",
-    "New",
-    "No instances yet: fill in a version on Home and click New",
-    "Default",
-    "Isolated",
-    "Running",
-    "(no instance)",
-    "Instance name",
-    "Follow global",
-    "Verify on launch",
-    "Skip",
-    "Asset check",
-    "Toggle",
-    "Inherit global (e.g. -XX:+UseG1GC)",
-    "Launch instance",
-    "Duplicate",
-    "Set default",
-    "Delete",
-
-    // Settings
-    "Appearance",
-    "Theme",
-    "Follow system",
-    "Light",
-    "Dark",
-    "Account",
-    "Memory (MB)",
-    "Global JVM",
-    "e.g. -XX:+UseG1GC",
-    "Verify assets before launch",
-    "Java runtime",
-    "Stop scan",
-    "Stopping…",
-    "Collecting results…",
-    "Scan all NTFS (MFT)",
-    "Re-detect",
-    "No Java detected",
-    "Downloading…",
-    "Download Java",
-    "Select a runtime",
-    "Logs and diagnostics",
-    "Level",
-    "Debug",
-    "Info",
-    "Warning",
-    "Error",
-    "Export diagnostics",
-    "Language",
-    "Follow system",
-    "简体中文",
-    "English",
-
-    // Logs
-    "Clear",
-    "Auto-scroll",
-
-    // Status / detail
-    "Done",
-    "Failed",
-    "Ready",
-    "Ready",
-    "Reading version info",
-    "Checking local files",
-    "Downloading missing files",
-    "Verifying assets",
-    "Extracting libraries",
-    "Launching game",
-    "Game running",
-    "Launched",
-
-    // Java lines / misc
-    "Java {d} (below the {d} this {s} needs) · {s}",
-    "No usable Java found ({s})",
-
-    // MFT
-    "Scan local NTFS volumes manually; never runs at launch",
-    "Scanning NTFS MFT…",
-    "Stopping the current MFT batch…",
-    "Stop requested; finishing the current MFT batch…",
-    "Scan stopped; reading release metadata of the found candidates…",
-    "Scan complete; reading release metadata…",
-    "stopped",
-    "complete",
-    "; candidate limit reached",
-
-    // Instance names created by the shell
-    "Default instance",
-    "Instance",
-    "{s} copy",
-
-    // Java card second line
-    "Install complete",
-    "Game",
-    "JVM arguments",
-    "Pick a version from the list above first",
-    "Use it as the global Java runtime in Settings",
+    // Templated messages (positional placeholders)
+    footer_installed,
+    accent_swatch,
+    download_java_major,
+    log_count,
+    bytes_progress,
+    mft_caption,
+    mft_start,
+    mft_summary,
+    mft_failed,
+    mft_probe_failed,
+    mft_thread_fail,
+    java_progress,
+    java_manifest_fail,
+    java_download_fail,
+    java_line,
+    detail_rename_failed,
+    detail_create_failed,
+    detail_version_required,
+    detail_create_version_required,
+    detail_delete_failed,
+    detail_duplicate_failed,
+    detail_version_not_found,
+    detail_failed,
+    launched_version,
+    event_reading_version,
+    event_need_download,
+    event_verifying_assets,
+    event_verify_skipped,
+    event_game_running,
+    event_command_ready,
+    event_game_exited,
+    event_assets_missing,
+    event_assets_failed,
+    cli_usage,
+    cli_prepare_failed,
+    cli_verify_failed,
+    cli_version,
+    cli_java,
+    cli_java_only,
+    cli_verify_summary,
+    cli_verify_done,
+    cli_launcher_dir_failed,
+    cli_component_manifest,
+    cli_manifest_failed,
+    cli_runtime_plan,
+    cli_install_done,
+    cli_read_failed,
+    cli_diagnostics_bundle,
+    cli_diagnostics_contents,
+    cli_no_versions,
+    cli_progress,
 };
 
 pub const key_count: usize = @typeInfo(Key).@"enum".field_names.len;
-comptime {
-    if (en_us_table.len != key_count) @compileError("l10n tables out of sync");
+
+/// Two rows of `key_count` strings, one row per language. An empty string
+/// means "this language has no entry for the key"; `text` falls through.
+pub const Table = struct {
+    strings: [Lang.count][key_count][]const u8,
+
+    pub const empty: Table = .{
+        .strings = .{
+            @splat(""),
+            @splat(""),
+        },
+    };
+};
+
+/// Compile-time copies of the translations, generated by the build script from
+/// `resources/i18n/` (`@embedFile` cannot reach outside the module root).
+const embedded = @import("i18n_embed");
+const embedded_zh = embedded.zh_cn;
+const embedded_en = embedded.en_us;
+
+/// Upper bound for one i18n JSON file read from disk.
+const max_i18n_bytes: usize = 1024 * 1024;
+
+// ------------------------------------------------------------- table loading
+
+pub const LoadError = error{ InvalidJson, WrongShape, OutOfMemory };
+
+/// Map a JSON object key to its enum index; unknown keys are skipped so a
+/// newer resource file can carry extra entries without breaking the build.
+fn keyIndex(name: []const u8) ?usize {
+    for (@typeInfo(Key).@"enum".field_names, 0..) |field_name, i| {
+        if (std.mem.eql(u8, field_name, name)) return i;
+    }
+    return null;
 }
 
-/// The string for `key` in `lang`.
-pub fn text(lang: Lang, key: Key) []const u8 {
-    return switch (lang) {
-        .zh_cn => zh_cn_table[@backingInt(key)],
-        .en_us => en_us_table[@backingInt(key)],
+/// Merge one JSON object into `table` under `lang`. Every value must be a
+/// string; placeholders inside it are plain text, substituted later.
+fn fillTable(arena: std.mem.Allocator, table: *Table, lang: Lang, json_text: []const u8) LoadError!void {
+    const document = jsonz.dom.parse(arena, json_text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
     };
+    const root = document.root();
+    if (!root.isObject()) return error.WrongShape;
+    var it = root.objectIterator() catch return error.WrongShape;
+    const row = &table.strings[@backingInt(lang)];
+    while (it.next()) |entry| {
+        const value = entry.value.asString() orelse continue;
+        const index = keyIndex(entry.key) orelse continue;
+        row[index] = value;
+    }
+}
+
+/// Parse both language files into one table whose strings borrow `arena`.
+/// Pass `null` for a language to leave that row empty (falls back in `text`).
+pub fn loadTable(arena: std.mem.Allocator, zh_text: ?[]const u8, en_text: ?[]const u8) LoadError!*Table {
+    const table = try arena.create(Table);
+    table.* = Table.empty;
+    if (zh_text) |t| try fillTable(arena, table, .zh_cn, t);
+    if (en_text) |t| try fillTable(arena, table, .en_us, t);
+    return table;
+}
+
+// --------------------------------------------------- default table (static)
+
+/// Fixed buffer backing the lazily parsed embedded table. The two embedded
+/// files are a few kilobytes each; 256 KiB leaves generous room for the DOM.
+const default_buffer_size: usize = 256 * 1024;
+var default_buffer: [default_buffer_size]u8 = undefined;
+var default_table: Table = undefined;
+var default_ready: bool = false;
+
+fn defaultTable() *const Table {
+    if (!default_ready) {
+        default_ready = true;
+        var fba = std.heap.FixedBufferAllocator.init(&default_buffer);
+        const arena = fba.allocator();
+        default_table = Table.empty;
+        fillTable(arena, &default_table, .zh_cn, embedded_zh) catch {};
+        fillTable(arena, &default_table, .en_us, embedded_en) catch {};
+    }
+    return &default_table;
+}
+
+// --------------------------------------------------------- install and boot
+
+/// The table installed by `boot`, or `null` while only the embedded defaults
+/// are active.
+var g_installed: ?*const Table = null;
+
+/// Point the process at a parsed table; `null` reverts to the embedded
+/// defaults. The table must outlive every `text` call afterwards.
+pub fn install(table: ?*const Table) void {
+    g_installed = table;
+}
+
+/// Read `<executable dir>/resources/i18n/zh_cn.json` and `en_us.json` when
+/// they exist and install them; otherwise install the embedded defaults.
+/// Strings borrow `arena`, so call it once at startup with a process-lifetime
+/// arena.
+pub fn boot(arena: std.mem.Allocator) void {
+    const table = loadFromExecutableDir(arena) catch null;
+    install(table orelse defaultTable());
+}
+
+fn loadFromExecutableDir(arena: std.mem.Allocator) LoadError!?*Table {
+    const exe_path = std.process.executablePathAlloc(mcl.io.get(), arena) catch return null;
+    const dir = std.fs.path.dirname(exe_path) orelse return null;
+    const zh_path = try std.fs.path.join(arena, &.{ dir, "resources", "i18n", "zh_cn.json" });
+    const en_path = try std.fs.path.join(arena, &.{ dir, "resources", "i18n", "en_us.json" });
+    const zh_text: ?[]u8 = mcl.io_fs.cwd().readFileAlloc(arena, zh_path, max_i18n_bytes) catch null;
+    const en_text: ?[]u8 = mcl.io_fs.cwd().readFileAlloc(arena, en_path, max_i18n_bytes) catch null;
+    if (zh_text == null and en_text == null) return null;
+    return try loadTable(arena, zh_text, en_text);
+}
+
+// ------------------------------------------------------------------ lookup
+
+/// The string for `key` in `lang`. Falls back to the embedded translation of
+/// the requested language, then the embedded other language, then the
+/// installed other language, then the key name itself — a hand-edited JSON
+/// file can never blank the interface.
+pub fn text(lang: Lang, key: Key) []const u8 {
+    const key_index = @backingInt(key);
+    const lang_index = @backingInt(lang);
+    const other: Lang = if (lang == .zh_cn) .en_us else .zh_cn;
+    const other_index = @backingInt(other);
+
+    if (g_installed) |t| {
+        const s = t.strings[lang_index][key_index];
+        if (s.len > 0) return s;
+    }
+    const d = defaultTable();
+    const d_self = d.strings[lang_index][key_index];
+    if (d_self.len > 0) return d_self;
+    const d_other = d.strings[other_index][key_index];
+    if (d_other.len > 0) return d_other;
+    if (g_installed) |t| {
+        const s_other = t.strings[other_index][key_index];
+        if (s_other.len > 0) return s_other;
+    }
+    return @tagName(key);
 }
 
 /// The stage names the pipeline walks through, localized for the status line.
@@ -462,454 +377,416 @@ pub fn stageText(lang: Lang, stage: anytype) []const u8 {
     };
 }
 
-// ------------------------------------------------------------ formatted texts
+// ------------------------------------------------------ template rendering
 //
-// `bufPrint` requires a comptime format string, so every templated message is
-// its own function with the two variants inline. Each returns the printed
-// slice of `buf`, or a plain fallback on overflow.
+// Zig's `std.mem.print` needs a comptime format string, so the JSON templates
+// carry plain `{0}`…`{9}` placeholders instead. Each formatted function below
+// preformats its arguments with comptime specifiers (same widths as before)
+// into small stack buffers, then copies the template once at runtime.
 
-/// "已安装 {d} 个 26.x 版本" / "{d} 26.x versions installed"
+/// Copy `template` into `buf`, replacing `{0}`…`{9}` with `args[index]`;
+/// `{{` and `}}` become literal braces; out-of-range placeholders and their
+/// braces are copied verbatim. Returns the written prefix of `buf` and stops
+/// at the buffer end.
+pub fn substitute(buf: []u8, template: []const u8, args: []const []const u8) []const u8 {
+    var out: usize = 0;
+    var i: usize = 0;
+    while (i < template.len) {
+        const c = template[i];
+        // Doubled braces are literal braces.
+        if (i + 1 < template.len and template[i + 1] == c and (c == '{' or c == '}')) {
+            if (out == buf.len) return buf[0..out];
+            buf[out] = c;
+            out += 1;
+            i += 2;
+            continue;
+        }
+        // A placeholder is `{` + digits + `}`.
+        if (c == '{') {
+            var j = i + 1;
+            var index: usize = 0;
+            var digits: usize = 0;
+            while (j < template.len and template[j] >= '0' and template[j] <= '9') : (j += 1) {
+                index = index * 10 + (template[j] - '0');
+                digits += 1;
+            }
+            if (digits > 0 and j < template.len and template[j] == '}' and index < args.len) {
+                for (args[index]) |b| {
+                    if (out == buf.len) return buf[0..out];
+                    buf[out] = b;
+                    out += 1;
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        // Anything else is copied verbatim, including an out-of-range
+        // placeholder such as `{9}`, which stays visible.
+        if (out == buf.len) return buf[0..out];
+        buf[out] = c;
+        out += 1;
+        i += 1;
+    }
+    return buf[0..out];
+}
+
+fn render(buf: []u8, lang: Lang, key: Key, args: []const []const u8) []const u8 {
+    return substitute(buf, text(lang, key), args);
+}
+
+/// Integer to decimal text for use as a template argument.
+fn num(buf: []u8, value: anytype) []const u8 {
+    return std.mem.print(buf, "{d}", .{value}) catch "";
+}
+
+// ------------------------------------------------------------ formatted texts
+
 pub fn footerInstalled(buf: []u8, lang: Lang, count: usize) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "已安装 {d} 个 26.x 版本", .{count}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "{d} 26.x versions installed", .{count}) catch "",
-    };
+    var n: [24]u8 = undefined;
+    return render(buf, lang, .footer_installed, &.{num(&n, count)});
 }
 
 /// The accent swatch caption next to the colour chip.
 pub fn accentSwatch(buf: []u8, lang: Lang, rgb: u32) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "强调色 #{X:0>6}", .{rgb}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Accent #{X:0>6}", .{rgb}) catch "",
-    };
+    var hex: [8]u8 = undefined;
+    const hex_text = std.mem.print(&hex, "#{X:0>6}", .{rgb}) catch "";
+    return render(buf, lang, .accent_swatch, &.{hex_text});
 }
 
-/// The "下载 Java {d}" button when no runtime is new enough.
+/// The "下载 Java {0}" button when no runtime is new enough.
 pub fn downloadJava(buf: []u8, lang: Lang, major: u32) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "下载 Java {d}", .{major}) catch text(lang, .btn_download_java),
-        .en_us => std.fmt.bufPrint(buf, "Download Java {d}", .{major}) catch text(lang, .btn_download_java),
-    };
+    var n: [24]u8 = undefined;
+    return render(buf, lang, .download_java_major, &.{num(&n, major)});
 }
 
-/// "{d} 行 · 滚轮查看" under the log pane.
 pub fn logCount(buf: []u8, lang: Lang, lines: usize) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "{d} 行 · 滚轮查看", .{lines}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "{d} lines · scroll to view", .{lines}) catch "",
-    };
+    var n: [24]u8 = undefined;
+    return render(buf, lang, .log_count, &.{num(&n, lines)});
 }
 
 /// The byte progress under the launch button.
 pub fn bytesProgress(buf: []u8, lang: Lang, mib: f64, total_mib: f64, percent: u64) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "{d:.1} / {d:.1} MiB（{d}%）", .{ mib, total_mib, percent }) catch "",
-        .en_us => std.fmt.bufPrint(buf, "{d:.1} / {d:.1} MiB ({d}%)", .{ mib, total_mib, percent }) catch "",
-    };
+    var n1: [40]u8 = undefined;
+    var n2: [40]u8 = undefined;
+    var n3: [24]u8 = undefined;
+    return render(buf, lang, .bytes_progress, &.{
+        std.mem.print(&n1, "{d:.1}", .{mib}) catch "",
+        std.mem.print(&n2, "{d:.1}", .{total_mib}) catch "",
+        num(&n3, percent),
+    });
 }
 
-/// "{s} 副本" — the default name of a duplicated instance.
+/// The default name of a duplicated instance.
 pub fn instanceCopy(buf: []u8, lang: Lang, name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "{s} 副本", .{name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "{s} copy", .{name}) catch "",
-    };
+    return render(buf, lang, .instance_copy_suffix, &.{name});
 }
 
-/// "{s}：深度搜索" caption with the live MFT text.
+/// The MFT card caption with the live status text.
 pub fn mftCaption(buf: []u8, lang: Lang, status: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "深度搜索：{s}", .{status}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Deep search: {s}", .{status}) catch "",
-    };
+    return render(buf, lang, .mft_caption, &.{status});
 }
 
 /// The pipeline's MFT start notice (no arguments).
 pub fn mftStart(lang: Lang) []const u8 {
-    return switch (lang) {
-        .zh_cn => "正在枚举 NTFS 卷…",
-        .en_us => "Enumerating NTFS volumes…",
-    };
+    return text(lang, .mft_start);
 }
 
-/// "{s}：新增 {d} 个 Java（识别 {d}），候选 {d} 个，扫描 {d} 个卷{s}"
 pub fn mftSummary(buf: []u8, lang: Lang, when: []const u8, new: usize, identified: usize, candidates: usize, volumes: usize, limit_note: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "{s}：新增 {d} 个 Java（识别 {d}），候选 {d} 个，扫描 {d} 个卷{s}", .{ when, new, identified, candidates, volumes, limit_note }) catch "",
-        .en_us => std.fmt.bufPrint(buf, "{s}: {d} new Java installs ({d} identified), {d} candidates, {d} volumes scanned{s}", .{ when, new, identified, candidates, volumes, limit_note }) catch "",
-    };
+    var n1: [24]u8 = undefined;
+    var n2: [24]u8 = undefined;
+    var n3: [24]u8 = undefined;
+    var n4: [24]u8 = undefined;
+    return render(buf, lang, .mft_summary, &.{
+        when,
+        num(&n1, new),
+        num(&n2, identified),
+        num(&n3, candidates),
+        num(&n4, volumes),
+        limit_note,
+    });
 }
 
 pub fn mftFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "MFT 搜索失败：{s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "MFT search failed: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .mft_failed, &.{err_name});
 }
 
 pub fn mftProbeFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "解析候选 Java 失败：{s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Failed to probe candidate Java: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .mft_probe_failed, &.{err_name});
 }
 
 pub fn mftThreadFail(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "无法启动搜索线程：{s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Cannot start the search thread: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .mft_thread_fail, &.{err_name});
 }
 
 pub fn javaProgress(buf: []u8, lang: Lang, component: []const u8, percent: u32, done_files: usize, total_files: usize) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "正在下载 {s}：{d}% · {d}/{d} 个文件", .{ component, percent, done_files, total_files }) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Downloading {s}: {d}% · {d}/{d} files", .{ component, percent, done_files, total_files }) catch "",
-    };
+    var n1: [24]u8 = undefined;
+    var n2: [24]u8 = undefined;
+    var n3: [24]u8 = undefined;
+    return render(buf, lang, .java_progress, &.{
+        component,
+        num(&n1, percent),
+        num(&n2, done_files),
+        num(&n3, total_files),
+    });
 }
 
 pub fn javaManifestFail(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "获取清单失败: {s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Failed to fetch the manifest: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .java_manifest_fail, &.{err_name});
 }
 
 pub fn javaDownloadFail(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "下载失败: {s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Download failed: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .java_download_fail, &.{err_name});
 }
 
-/// "Java {d}（低于 {s} 需要的 {d}）· {s}"
+/// Arguments: major, version id, required major, runtime path. The English
+/// template reorders them via its placeholder indices.
 pub fn javaBehind(buf: []u8, lang: Lang, major: u32, version_id: []const u8, required: u32, path: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "Java {d}（低于 {s} 需要的 {d}）· {s}", .{ major, version_id, required, path }) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Java {d} (below the {d} {s} needs) · {s}", .{ major, required, version_id, path }) catch "",
-    };
+    var n1: [24]u8 = undefined;
+    var n2: [24]u8 = undefined;
+    return render(buf, lang, .java_behind, &.{
+        num(&n1, major),
+        version_id,
+        num(&n2, required),
+        path,
+    });
 }
 
+/// Language-independent Java line.
 pub fn javaLine(buf: []u8, major: u32, path: []const u8) []const u8 {
-    return std.fmt.bufPrint(buf, "Java {d} · {s}", .{ major, path }) catch "";
+    var n: [24]u8 = undefined;
+    return render(buf, .zh_cn, .java_line, &.{ num(&n, major), path });
 }
 
 pub fn javaMissing(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "未找到可用的 Java（{s}）", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "No usable Java found ({s})", .{err_name}) catch "",
-    };
+    return render(buf, lang, .java_missing, &.{err_name});
 }
 
 // ------------------------------------------------------- detail diagnostics
-//
-// `setDetail` prints with its own runtime buffer, so these only need to pick
-// the comptime format string for the language.
 
-/// "重命名失败: {s}" etc. — the small failure captions under the launch button.
 pub fn detailRenameFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "重命名失败: {s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Rename failed: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .detail_rename_failed, &.{err_name});
 }
 
 pub fn detailCreateFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "创建实例失败: {s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Failed to create instance: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .detail_create_failed, &.{err_name});
 }
 
 pub fn detailNeedVersion(lang: Lang) []const u8 {
-    return switch (lang) {
-        .zh_cn => "请输入版本号，例如 26.3",
-        .en_us => "Enter a version id first, e.g. 26.3",
-    };
+    return text(lang, .detail_version_required);
 }
 
 pub fn detailCreateNeedVersion(lang: Lang) []const u8 {
-    return switch (lang) {
-        .zh_cn => "先输入版本号，例如 26.3",
-        .en_us => "Type a version id first, e.g. 26.3",
-    };
+    return text(lang, .detail_create_version_required);
 }
 
 pub fn detailDeleteFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "删除实例失败: {s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Failed to delete instance: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .detail_delete_failed, &.{err_name});
 }
 
 pub fn detailDuplicateFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "复制实例失败: {s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Failed to duplicate instance: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .detail_duplicate_failed, &.{err_name});
 }
 
 pub fn detailVersionNotFound(buf: []u8, lang: Lang, versions_dir: []const u8, version_id: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "找不到 {s}/{s}.json", .{ versions_dir, version_id }) catch "",
-        .en_us => std.fmt.bufPrint(buf, "{s}/{s}.json not found", .{ versions_dir, version_id }) catch "",
-    };
+    return render(buf, lang, .detail_version_not_found, &.{ versions_dir, version_id });
 }
 
 pub fn detailFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "失败: {s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Failed: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .detail_failed, &.{err_name});
 }
 
 pub fn launched(buf: []u8, lang: Lang, version_id: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "已启动 {s}", .{version_id}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Launched {s}", .{version_id}) catch "",
-    };
+    return render(buf, lang, .launched_version, &.{version_id});
 }
 
 /// The pipeline's event as a sentence for the detail line. The pipeline itself
 /// never formats text: it publishes data, the shell owns the words.
 pub fn eventText(buf: []u8, lang: Lang, event: *const core_pipeline.Event) []const u8 {
     return switch (event.*) {
-        .reading_version => |s| switch (lang) {
-            .zh_cn => std.fmt.bufPrint(buf, "读取版本 {s}", .{s.slice()}) catch "",
-            .en_us => std.fmt.bufPrint(buf, "Reading version {s}", .{s.slice()}) catch "",
-        },
+        .reading_version => |s| render(buf, lang, .event_reading_version, &.{s.slice()}),
         .checking_local => text(lang, .stage_verifying),
-        .need_download => |d| switch (lang) {
-            .zh_cn => std.fmt.bufPrint(buf, "需要下载 {d} 个文件（{d} MiB）", .{ d.files, d.mib }) catch "",
-            .en_us => std.fmt.bufPrint(buf, "{d} files to download ({d} MiB)", .{ d.files, d.mib }) catch "",
+        .need_download => |d| blk: {
+            var n1: [24]u8 = undefined;
+            var n2: [40]u8 = undefined;
+            break :blk render(buf, lang, .event_need_download, &.{
+                num(&n1, d.files),
+                std.mem.print(&n2, "{d}", .{d.mib}) catch "",
+            });
         },
-        .verifying_assets => |s| switch (lang) {
-            .zh_cn => std.fmt.bufPrint(buf, "校验资源 {s}", .{s.slice()}) catch "",
-            .en_us => std.fmt.bufPrint(buf, "Verifying assets {s}", .{s.slice()}) catch "",
-        },
-        .verify_skipped => |s| switch (lang) {
-            .zh_cn => std.fmt.bufPrint(buf, "跳过资源校验: {s}", .{s.slice()}) catch "",
-            .en_us => std.fmt.bufPrint(buf, "Skipped the asset check: {s}", .{s.slice()}) catch "",
-        },
+        .verifying_assets => |s| render(buf, lang, .event_verifying_assets, &.{s.slice()}),
+        .verify_skipped => |s| render(buf, lang, .event_verify_skipped, &.{s.slice()}),
         .extracting_libs => text(lang, .stage_extracting),
         .assembling_args => text(lang, .stage_launching),
-        .game_running => |g| switch (lang) {
-            .zh_cn => std.fmt.bufPrint(buf, "游戏运行中（PID {d}）", .{g.pid}) catch "",
-            .en_us => std.fmt.bufPrint(buf, "Game running (PID {d})", .{g.pid}) catch "",
+        .game_running => |g| blk: {
+            var n: [24]u8 = undefined;
+            break :blk render(buf, lang, .event_game_running, &.{num(&n, g.pid)});
         },
-        .command_ready => |c| switch (lang) {
-            .zh_cn => std.fmt.bufPrint(buf, "已生成启动命令（{d} 字节）", .{c.bytes}) catch "",
-            .en_us => std.fmt.bufPrint(buf, "Launch command ready ({d} bytes)", .{c.bytes}) catch "",
+        .command_ready => |c| blk: {
+            var n: [24]u8 = undefined;
+            break :blk render(buf, lang, .event_command_ready, &.{num(&n, c.bytes)});
         },
-        .game_exited => |g| switch (lang) {
-            .zh_cn => std.fmt.bufPrint(buf, "游戏已退出（退出码 {d}）", .{g.code}) catch "",
-            .en_us => std.fmt.bufPrint(buf, "Game exited (code {d})", .{g.code}) catch "",
+        .game_exited => |g| blk: {
+            var n: [24]u8 = undefined;
+            break :blk render(buf, lang, .event_game_exited, &.{num(&n, g.code)});
         },
-        .assets_missing => |a| switch (lang) {
-            .zh_cn => std.fmt.bufPrint(buf, "资源缺少 {d}/{d} 个对象", .{ a.missing, a.total }) catch "",
-            .en_us => std.fmt.bufPrint(buf, "{d}/{d} asset objects missing", .{ a.missing, a.total }) catch "",
+        .assets_missing => |a| blk: {
+            var n1: [24]u8 = undefined;
+            var n2: [24]u8 = undefined;
+            break :blk render(buf, lang, .event_assets_missing, &.{ num(&n1, a.missing), num(&n2, a.total) });
         },
-        .assets_failed => |a| switch (lang) {
-            .zh_cn => std.fmt.bufPrint(buf, "资源下载失败 {d}/{d} 个对象", .{ a.failed, a.total }) catch "",
-            .en_us => std.fmt.bufPrint(buf, "{d}/{d} asset objects failed to download", .{ a.failed, a.total }) catch "",
+        .assets_failed => |a| blk: {
+            var n1: [24]u8 = undefined;
+            var n2: [24]u8 = undefined;
+            break :blk render(buf, lang, .event_assets_failed, &.{ num(&n1, a.failed), num(&n2, a.total) });
         },
-        .launched => |s| switch (lang) {
-            .zh_cn => std.fmt.bufPrint(buf, "已启动 {s}", .{s.slice()}) catch "",
-            .en_us => std.fmt.bufPrint(buf, "Launched {s}", .{s.slice()}) catch "",
-        },
-        .failed => |s| switch (lang) {
-            .zh_cn => std.fmt.bufPrint(buf, "失败: {s}", .{s.slice()}) catch "",
-            .en_us => std.fmt.bufPrint(buf, "Failed: {s}", .{s.slice()}) catch "",
-        },
+        .launched => |s| render(buf, lang, .launched_version, &.{s.slice()}),
+        .failed => |s| render(buf, lang, .detail_failed, &.{s.slice()}),
     };
 }
 
 // -------------------------------------------------------------- console (CLI)
 //
-// The CLI renders with the same table so `--help` and the progress lines follow
-// the Windows UI language too. The GUI never calls these.
+// The CLI renders with the same JSON resources so `--help` and the progress
+// lines follow the Windows UI language too. The GUI never calls these.
 
 pub fn usageText(lang: Lang) []const u8 {
-    return switch (lang) {
-        .zh_cn =>
-        \\EzMinecraftLauncher - 离线 Minecraft 启动器示例
-        \\
-        \\用法:
-        \\  EzMinecraftLauncher                         打开图形界面
-        \\  EzMinecraftLauncher --print-command <版本> [用户名]
-        \\                                              打印启动命令但不启动游戏
-        \\  EzMinecraftLauncher --list-versions         列出已安装的 26.x 版本
-        \\  EzMinecraftLauncher --verify <版本> [用户名]
-        \\                                              校验并修复版本文件，不启动游戏
-        \\
-        \\选项:
-        \\  --install-java <组件|auto> [版本]
-        \\                                              下载 Mojang 提供的 Java 运行时
-        \\  --root <目录>     覆盖 .minecraft 根目录（默认 %APPDATA%\.minecraft）
-        \\  --no-assets       跳过资源文件校验
-        \\  --help            显示本帮助
-        \\
-        ,
-        .en_us =>
-        \\EzMinecraftLauncher - offline Minecraft launcher demo
-        \\
-        \\Usage:
-        \\  EzMinecraftLauncher                         open the graphical interface
-        \\  EzMinecraftLauncher --print-command <version> [username]
-        \\                                              print the launch command, do not start
-        \\  EzMinecraftLauncher --list-versions         list installed 26.x versions
-        \\  EzMinecraftLauncher --verify <version> [username]
-        \\                                              verify and repair the version files
-        \\
-        \\Options:
-        \\  --install-java <component|auto> [version]
-        \\                                              download a Java runtime from Mojang
-        \\  --root <dir>      override the .minecraft root (%APPDATA%\.minecraft)
-        \\  --no-assets       skip asset verification
-        \\  --help            show this help
-        \\
-        ,
-    };
+    return text(lang, .cli_usage);
 }
 
 pub fn cliPrepareFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "准备失败: {s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Preparation failed: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .cli_prepare_failed, &.{err_name});
 }
 
 pub fn cliVerifyFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "校验失败: {s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Verification failed: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .cli_verify_failed, &.{err_name});
 }
 
 pub fn cliVersion(buf: []u8, lang: Lang, version_id: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "版本 {s}", .{version_id}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Version {s}", .{version_id}) catch "",
-    };
+    return render(buf, lang, .cli_version, &.{version_id});
 }
 
 pub fn cliJava(buf: []u8, lang: Lang, path: []const u8, major: u32) []const u8 {
-    _ = lang;
-    return std.fmt.bufPrint(buf, "java: {s} ({d})", .{ path, major }) catch "";
+    var n: [24]u8 = undefined;
+    return render(buf, lang, .cli_java, &.{ path, num(&n, major) });
 }
 
 pub fn cliJavaOnly(buf: []u8, lang: Lang, path: []const u8) []const u8 {
-    _ = lang;
-    return std.fmt.bufPrint(buf, "java: {s}", .{path}) catch "";
+    return render(buf, lang, .cli_java_only, &.{path});
 }
+
 pub fn cliVerifySummary(buf: []u8, lang: Lang, downloaded: usize, assets_total: usize, assets_missing: usize) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "下载 {d} 个文件，资源 {d} 个对象（缺失 {d}）", .{ downloaded, assets_total, assets_missing }) catch "",
-        .en_us => std.fmt.bufPrint(buf, "{d} files downloaded, {d} asset objects ({d} missing)", .{ downloaded, assets_total, assets_missing }) catch "",
-    };
+    var n1: [24]u8 = undefined;
+    var n2: [24]u8 = undefined;
+    var n3: [24]u8 = undefined;
+    return render(buf, lang, .cli_verify_summary, &.{
+        num(&n1, downloaded),
+        num(&n2, assets_total),
+        num(&n3, assets_missing),
+    });
 }
 
 pub fn cliVerifyDone(buf: []u8, lang: Lang) []const u8 {
     _ = buf;
-    return switch (lang) {
-        .zh_cn => "校验完成",
-        .en_us => "Verification complete",
-    };
+    return text(lang, .cli_verify_done);
 }
 
 pub fn cliLauncherDirFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "无法确定启动器目录: {s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Cannot resolve the launcher directory: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .cli_launcher_dir_failed, &.{err_name});
 }
 
 pub fn cliComponentManifest(buf: []u8, lang: Lang, component: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "组件 {s}：读取运行时清单……", .{component}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Component {s}: reading the runtime manifest…", .{component}) catch "",
-    };
+    return render(buf, lang, .cli_component_manifest, &.{component});
 }
 
 pub fn cliManifestFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "获取清单失败: {s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Fetching the manifest failed: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .cli_manifest_failed, &.{err_name});
 }
 
 pub fn cliRuntimePlan(buf: []u8, lang: Lang, component: []const u8, version_name: []const u8, files: usize, mib: f64) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "运行时 {s}（{s}）：{d} 个文件，{d:.1} MiB", .{ component, version_name, files, mib }) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Runtime {s} ({s}): {d} files, {d:.1} MiB", .{ component, version_name, files, mib }) catch "",
-    };
+    var n1: [24]u8 = undefined;
+    var n2: [40]u8 = undefined;
+    return render(buf, lang, .cli_runtime_plan, &.{
+        component,
+        version_name,
+        num(&n1, files),
+        std.mem.print(&n2, "{d:.1}", .{mib}) catch "",
+    });
 }
 
 pub fn cliDownloadFailed(buf: []u8, lang: Lang, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "下载失败: {s}", .{err_name}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Download failed: {s}", .{err_name}) catch "",
-    };
+    return render(buf, lang, .java_download_fail, &.{err_name});
 }
 
 pub fn cliInstallDone(buf: []u8, lang: Lang, runtime_dir: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "安装完成: {s}", .{runtime_dir}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Install complete: {s}", .{runtime_dir}) catch "",
-    };
+    return render(buf, lang, .cli_install_done, &.{runtime_dir});
 }
 
 pub fn cliReadFailed(buf: []u8, lang: Lang, path: []const u8, err_name: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "读取 {s} 失败: {s}", .{ path, err_name }) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Reading {s} failed: {s}", .{ path, err_name }) catch "",
-    };
+    return render(buf, lang, .cli_read_failed, &.{ path, err_name });
 }
 
 pub fn cliDiagnosticsBundle(buf: []u8, lang: Lang, path: []const u8, size: u64) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "诊断包: {s}（{d} 字节）", .{ path, size }) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Diagnostics bundle: {s} ({d} bytes)", .{ path, size }) catch "",
-    };
+    var n: [24]u8 = undefined;
+    return render(buf, lang, .cli_diagnostics_bundle, &.{ path, num(&n, size) });
 }
 
 pub fn cliDiagnosticsContents(buf: []u8, lang: Lang, config_path: []const u8, log_path: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "包含: 系统信息、{s}、{s} 末尾 128 KiB", .{ config_path, log_path }) catch "",
-        .en_us => std.fmt.bufPrint(buf, "Contains: system info, {s}, last 128 KiB of {s}", .{ config_path, log_path }) catch "",
-    };
+    return render(buf, lang, .cli_diagnostics_contents, &.{ config_path, log_path });
 }
 
 pub fn cliNoVersions(buf: []u8, lang: Lang, versions_dir: []const u8) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "在 {s} 下没有找到 26.x 版本", .{versions_dir}) catch "",
-        .en_us => std.fmt.bufPrint(buf, "No 26.x versions found under {s}", .{versions_dir}) catch "",
-    };
+    return render(buf, lang, .cli_no_versions, &.{versions_dir});
 }
 
 pub fn cliProgress(buf: []u8, lang: Lang, percent: u8, done_files: usize, total_files: usize) []const u8 {
-    return switch (lang) {
-        .zh_cn => std.fmt.bufPrint(buf, "  {d:>3}%  {d}/{d} 个文件", .{ percent, done_files, total_files }) catch "",
-        .en_us => std.fmt.bufPrint(buf, "  {d:>3}%  {d}/{d} files", .{ percent, done_files, total_files }) catch "",
-    };
+    var n1: [8]u8 = undefined;
+    var n2: [24]u8 = undefined;
+    var n3: [24]u8 = undefined;
+    return render(buf, lang, .cli_progress, &.{
+        std.mem.print(&n1, "{d:>3}", .{percent}) catch "",
+        num(&n2, done_files),
+        num(&n3, total_files),
+    });
 }
+
 // ------------------------------------------------------------------- tests
 
 const testing = std.testing;
 
-test "tables stay aligned with the key enum" {
-    try testing.expectEqual(key_count, en_us_table.len);
-    // Every key must resolve to a non-empty string in both languages.
+test "embedded translations cover every key" {
     inline for (@typeInfo(Key).@"enum".field_names) |name| {
         const key: Key = @field(Key, name);
-        try testing.expect(text(.zh_cn, key).len > 0);
-        try testing.expect(text(.en_us, key).len > 0);
+        const zh = text(.zh_cn, key);
+        const en = text(.en_us, key);
+        try testing.expect(zh.len > 0);
+        try testing.expect(en.len > 0);
+        // A value equal to the key name means the lookup fell all the way
+        // through the fallback chain, i.e. the translation is missing.
+        try testing.expect(!std.mem.eql(u8, zh, name));
+        try testing.expect(!std.mem.eql(u8, en, name));
     }
 }
 
 test "some known pairs differ between languages" {
     try testing.expect(!std.mem.eql(u8, text(.zh_cn, .nav_home), text(.en_us, .nav_home)));
     try testing.expect(!std.mem.eql(u8, text(.zh_cn, .btn_launch), text(.en_us, .btn_launch)));
+}
+
+test "embedded json matches the key enum" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ embedded_zh, embedded_en }) |json_text| {
+        const document = try jsonz.dom.parse(arena, json_text, .{});
+        var it = try document.root().objectIterator();
+        var seen: [key_count]bool = @splat(false);
+        while (it.next()) |entry| {
+            const index = keyIndex(entry.key);
+            try testing.expect(index != null);
+            seen[index.?] = true;
+        }
+        for (seen) |s| try testing.expect(s);
+    }
 }
 
 test "stage text covers every stage" {
@@ -926,4 +803,54 @@ test "stageText maps every stage name" {
     const S = pipelineStagePlaceholder();
     try testing.expectEqualStrings("就绪", stageText(.zh_cn, S.idle));
     try testing.expectEqualStrings("Verifying assets", stageText(.en_us, S.assets));
+}
+
+test "substitute fills positional placeholders" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("a=1, b=two", substitute(&buf, "a={0}, b={1}", &.{ "1", "two" }));
+    try testing.expectEqualStrings("brace{", substitute(&buf, "brace{{", &.{}));
+    try testing.expectEqualStrings("brace}", substitute(&buf, "brace}}", &.{}));
+    // Out-of-range placeholders stay visible verbatim.
+    try testing.expectEqualStrings("x{9}y", substitute(&buf, "x{9}y", &.{}));
+    try testing.expectEqualStrings("x{0}y", substitute(&buf, "x{0}y", &.{}));
+}
+
+test "substitute truncates at the buffer end" {
+    var tiny: [5]u8 = undefined;
+    try testing.expectEqualStrings("01234", substitute(&tiny, "0123456789", &.{}));
+    try testing.expectEqualStrings("a=123", substitute(&tiny, "a={0}", &.{"123456789"}));
+}
+
+test "formatted messages" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings("已安装 3 个 26.x 版本", footerInstalled(&buf, .zh_cn, 3));
+    try testing.expectEqualStrings("3 26.x versions installed", footerInstalled(&buf, .en_us, 3));
+    try testing.expectEqualStrings("强调色 #0A1B2C", accentSwatch(&buf, .zh_cn, 0x0A1B2C));
+    try testing.expectEqualStrings("Accent #0A1B2C", accentSwatch(&buf, .en_us, 0x0A1B2C));
+    try testing.expectEqualStrings("10.0 / 120.0 MiB（42%）", bytesProgress(&buf, .zh_cn, 10.0, 120.0, 42));
+    try testing.expectEqualStrings("10.0 / 120.0 MiB (42%)", bytesProgress(&buf, .en_us, 10.0, 120.0, 42));
+}
+
+test "javaBehind reorders arguments per language" {
+    var buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(
+        "Java 17（低于 26.3 需要的 21）· C:\\java",
+        javaBehind(&buf, .zh_cn, 17, "26.3", 21, "C:\\java"),
+    );
+    try testing.expectEqualStrings(
+        "Java 17 (below the 21 26.3 needs) · C:\\java",
+        javaBehind(&buf, .en_us, 17, "26.3", 21, "C:\\java"),
+    );
+}
+
+test "install overrides text and null reverts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const table = try loadTable(arena, "{\"nav_home\":\"我的主页\"}", null);
+    install(table);
+    defer install(null);
+    try testing.expectEqualStrings("我的主页", text(.zh_cn, .nav_home));
+    // Missing keys fall through to the embedded defaults.
+    try testing.expectEqualStrings("Home", text(.en_us, .nav_home));
 }

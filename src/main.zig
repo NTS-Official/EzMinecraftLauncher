@@ -38,6 +38,7 @@ const Options = struct {
 
 pub fn main(init: std.process.Init) !void {
     mcl.io.install(init.io, init.minimal.environ);
+    l10n.boot(init.arena.allocator());
     const allocator = init.gpa;
     const args = try std.process.Args.toSlice(init.minimal.args, init.arena.allocator());
 
@@ -380,7 +381,7 @@ fn exportDiagnostics(allocator: std.mem.Allocator, options: Options) !void {
     };
     defer allocator.free(launcher_dir);
 
-    const config_path = try std.fs.path.join(allocator, &.{ launcher_dir, "config.json" });
+    const config_path = try std.fs.path.join(allocator, &.{ launcher_dir, "launcher.toml" });
     defer allocator.free(config_path);
     const log_path = try std.fs.path.join(allocator, &.{ launcher_dir, "launcher.log" });
     defer allocator.free(log_path);

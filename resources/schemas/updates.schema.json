@@ -1,0 +1,50 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/NTS-Official/EzMinecraftLauncher/main/resources/schemas/updates.schema.json",
+  "title": "EMCL Update Manifest",
+  "description": "EzMinecraftLauncher 更新检查清单（updates.json）。latest 为最新版本（可含预发布），recommended 为推荐的稳定版，history 为各历史版本（键为版本号，子块与 release 同构）。",
+  "type": "object",
+  "properties": {
+    "latest": {
+      "description": "最新发布的版本。",
+      "$ref": "#/$defs/release"
+    },
+    "recommended": {
+      "description": "推荐用户使用的稳定版本。",
+      "$ref": "#/$defs/release"
+    },
+    "history": {
+      "description": "历史版本：键为版本号，每个子块与 release 同构。",
+      "type": "object",
+      "propertyNames": {
+        "description": "版本号，如 1.2.3。",
+        "pattern": "^\\d+(\\.\\d+)*([-+][0-9A-Za-z.]+)?$"
+      },
+      "additionalProperties": { "$ref": "#/$defs/release" }
+    }
+  },
+  "$defs": {
+    "release": {
+      "description": "单个版本的发布信息。",
+      "type": "object",
+      "properties": {
+        "version": {
+          "description": "版本号，如 1.2.3。",
+          "type": "string",
+          "pattern": "^\\d+(\\.\\d+)*([-+][0-9A-Za-z.]+)?$"
+        },
+        "date": {
+          "description": "发布日期，ISO 8601（YYYY-MM-DD）。",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "desc": {
+          "description": "描述 / 更新日志。",
+          "type": "string"
+        }
+      },
+      "required": ["version", "date", "desc"],
+      "additionalProperties": false
+    }
+  }
+}

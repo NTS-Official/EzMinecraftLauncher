@@ -1,0 +1,151 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/NTS-Official/EzMinecraftLauncher/main/resources/schemas/launcher.schema.json",
+  "title": "EMCL Configuration",
+  "description": "EzMinecraftLauncher 配置文档（launcher.toml）。与 resources/schemas/launcher.schema.toml 的 toml-schema 定义一一对应；tombi/taplo 用本文件做补全与校验。",
+  "type": "object",
+  "properties": {
+    "properties": { "$ref": "#/$defs/properties" },
+    "settings": { "$ref": "#/$defs/settings" },
+    "auth": { "$ref": "#/$defs/auth" },
+    "jvm": { "$ref": "#/$defs/jvm" }
+  },
+  "$defs": {
+    "u4": {
+      "description": "u4：0–63 的整数。",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 63
+    },
+    "u16": {
+      "description": "u16：0–65535 的整数。",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "f16_norm": {
+      "description": "f16_norm：0.0–1.0 的小数。",
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "properties": {
+      "description": "文档元信息。",
+      "type": "object",
+      "properties": {
+        "language": {
+          "description": "界面语言。",
+          "type": "string",
+          "enum": ["zh_cn", "zh_tw", "en_us", "zh_cn_gpt"]
+        },
+        "schema_version": {
+          "description": "配置文档版本。",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "settings": {
+      "description": "启动器设置。",
+      "type": "object",
+      "properties": {
+        "theme": {
+          "description": "主题。",
+          "type": "string",
+          "enum": ["light", "dark", "system"]
+        },
+        "render_mode": {
+          "description": "渲染模式。",
+          "type": "string",
+          "enum": ["hybrid", "gdi"]
+        },
+        "dpi_awareness": {
+          "description": "启用 DPI 感知。",
+          "type": "boolean"
+        },
+        "log": {
+          "description": "启动器自身日志（launcher.log）的开关，与游戏日志无关。",
+          "type": "boolean"
+        },
+        "log_level": {
+          "description": "启动器自身日志的级别，与游戏日志无关。",
+          "type": "string",
+          "enum": ["DEBUG", "INFO", "WARN", "ERROR"]
+        },
+        "auto_update": {
+          "description": "启动器自动更新。",
+          "type": "boolean"
+        },
+        "auto_checkupdate": {
+          "description": "启动时检查更新。",
+          "type": "boolean"
+        },
+        "downloading_concurrent_threads": {
+          "description": "下载并发线程数。",
+          "$ref": "#/$defs/u4"
+        },
+        "use_discrete_settings": {
+          "description": "使用独立显卡。",
+          "type": "boolean"
+        }
+      }
+    },
+    "auth": {
+      "description": "账户设置。",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "登录方式。",
+          "type": "string",
+          "enum": ["offline", "microsoft", "third_party"]
+        },
+        "dont_bother_me_pls": {
+          "description": "禁用 Prism 式的启动前正版账号检查（该检查尚未实现，先保留开关）。",
+          "type": "boolean"
+        },
+        "offline_usernames": {
+          "description": "离线用户名列表。",
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "selected_offline_username": {
+          "description": "当前选择的离线用户名。",
+          "type": "string"
+        }
+      }
+    },
+    "jvm": {
+      "description": "JVM 与启动设置。",
+      "type": "object",
+      "properties": {
+        "auto": {
+          "description": "自动选择 Java。",
+          "type": "boolean"
+        },
+        "use_discrete_settings": {
+          "description": "JVM 使用独立配置。",
+          "type": "boolean"
+        },
+        "mem": {
+          "description": "内存上限（MiB）。",
+          "$ref": "#/$defs/u16"
+        },
+        "paths": {
+          "description": "候选 Java 路径。",
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        },
+        "selected": {
+          "description": "当前选择的 Java 路径。",
+          "type": "string"
+        },
+        "custom_args": {
+          "description": "自定义 JVM 参数。",
+          "type": "string"
+        }
+      }
+    }
+  }
+}

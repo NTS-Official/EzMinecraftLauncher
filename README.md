@@ -59,6 +59,6 @@ Asides playing around Zig, Win32 and Direct3D, this pet project is built to show
 
 These awesome practical examples were referenced during the development period, thanking them and their all contributors:
 
-- [PrismLauncher][https://github.com/PrismLauncher/PrismLauncher]
+- [PrismLauncher](https://github.com/PrismLauncher/PrismLauncher)
 - [HMCL](https://github.com/HMCL-dev/HMCL)
 - [SJMCL](https://github.com/UNIkeEN/SJMCL)

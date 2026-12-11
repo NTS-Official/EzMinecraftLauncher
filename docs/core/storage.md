@@ -1,7 +1,7 @@
 # core/storage
 
-启动器自有数据的持久化：目录布局、config.json、实例存储。
-依赖：`core/base`（io、io_fs、logging）。
+启动器自有数据的持久化：目录布局、launcher.toml、实例存储。
+依赖：`core/base`（io、io_fs、logging）、外部 `toml`（解析）。
 
 ## paths.zig
 
@@ -18,7 +18,7 @@
 
 | 数据 | 位置 |
 | --- | --- |
-| 配置 | `<启动器数据目录>\config.json` |
+| 配置 | `<启动器数据目录>\launcher.toml` |
 | 日志 | `<启动器数据目录>\launcher.log` |
 | 运行时 | `<启动器数据目录>\runtimes\<组件>\` |
 | 实例 | `<启动器数据目录>\instances\<id>\` |
@@ -26,32 +26,54 @@
 
 ## config.zig
 
-config.json 的读写：原子写入、未知字段容忍、数值钳制。
+launcher.toml 的读写：原子写入、未知键容忍、数值钳制。
+文档结构对齐 `resources/schemas/launcher.schema.toml`：四个模式组
+`[properties]`、`[settings]`、`[auth]`、`[jvm]`，外加尚未纳入模式的
+`[launcher]` 组。
 
 ```zig
 var cfg = try mcl.config.load(allocator, config_path);
 defer cfg.deinit(allocator);
-cfg.memory_mb = 4096;
-try mcl.config.save(allocator, &cfg, config_path);
+cfg.jvm.mem = 4096;
+try mcl.config.save(allocator, cfg, config_path);
 ```
 
-| 字段 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `schema` | 整数 | 1 | 模式版本 |
-| `theme` | `Theme` | `.system` | `system` / `light` / `dark` |
-| `language` | `Language` | `.system` | `system` / `zh_cn` / `en_us` |
-| `game_root` | 字符串 | `""` | 空 = `%APPDATA%\.minecraft` |
-| `username` | 字符串 | `"Player"` | 离线用户名 |
-| `selected_instance` | 字符串 | `""` | 实例 id |
-| `java_path` | 字符串 | `""` | 空 = 自动选择 |
-| `memory_mb` | 整数 | 2048 | 钳制到 512–65536 |
-| `jvm_args` | 字符串 | `""` | 空格分隔，引号内保留原样 |
-| `check_assets` | 布尔 | `true` | 资源文件校验 |
-| `log_level` | `LogLevel` | `.info` | `debug` / `info` / `warn` / `err` |
+`Config` 按组访问，字段与模式一一对应：
+
+| 组 | 字段 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- | --- |
+| properties | `language` | `Language` | `.system` | `system` / `zh_cn` / `zh_tw` / `en_us` / `zh_cn_gpt`；`zh_tw`、`zh_cn_gpt` 暂用 zh_cn 文案 |
+| properties | `schema_version` | 整数 | 1 | 文档版本，0 读入后修复 |
+| settings | `theme` | `Theme` | `.system` | `system` / `light` / `dark` |
+| settings | `render_mode` | `RenderMode` | `.hybrid` | `hybrid` / `gdi` |
+| settings | `dpi_awareness` | 布尔 | `true` | |
+| settings | `log` | 布尔 | `true` | 启动器自身日志开关，与游戏日志无关 |
+| settings | `log_level` | `LogLevel` | `.INFO` | `DEBUG` / `INFO` / `WARN` / `ERROR`（启动器自身） |
+| settings | `auto_update` | 布尔 | `false` | |
+| settings | `auto_checkupdate` | 布尔 | `true` | |
+| settings | `downloading_concurrent_threads` | 整数 | 0 | 模式 u4，钳制到 0–63 |
+| settings | `use_discrete_settings` | 布尔 | `false` | |
+| auth | `mode` | `AuthMode` | `.offline` | `offline` / `microsoft` / `third_party` |
+| auth | `dont_bother_me_pls` | 布尔 | `true` | 禁用 Prism 式启动前正版账号检查（该检查尚未实现，先保留开关） |
+| auth | `offline_usernames` | 字符串列表 | `[]` | 离线用户名列表 |
+| auth | `selected_offline_username` | 字符串 | `"Player"` | 离线用户名 |
+| jvm | `auto` | 布尔 | `true` | |
+| jvm | `use_discrete_settings` | 布尔 | `true` | |
+| jvm | `mem` | 整数 | 2048 | MiB，钳制到 512–65535 |
+| jvm | `paths` | 字符串列表 | `[]` | 候选 java 路径 |
+| jvm | `selected` | 字符串 | `""` | 空 = 自动选择 |
+| jvm | `custom_args` | 字符串 | `""` | 空格分隔，引号内保留原样 |
+| launcher | `game_root` | 字符串 | `""` | 空 = `%APPDATA%\.minecraft` |
+| launcher | `selected_instance` | 字符串 | `""` | 实例 id |
+| launcher | `check_assets` | 布尔 | `true` | 资源文件校验 |
 
 - `defaults()`：默认配置；`sanitize()`：读取后钳制越界值。
-- `load`：文件缺失返回默认值；`save`：`<path>.tmp` + 原子替换；未知 JSON 字段忽略。
-- `configPath(allocator, dir)`：`<dir>\config.json` 拼接。
+- `load`：文件缺失或为空返回默认值；`save`：`<path>.tmp` + 原子替换；
+  未知 TOML 键忽略。
+- `configPath(allocator, dir)`：`<dir>\launcher.toml` 拼接。
+- `settings.log` 关闭时 `Logger` 不再写 `launcher.log`（UI 日志页的实时
+  监听不受影响）；`settings.log_level` 映射为 `Logger.min_level`。
+- 写出由本模块直出（外部 `toml` 序列化器会丢失字符串列表的后续元素）。
 
 ## instances.zig
 

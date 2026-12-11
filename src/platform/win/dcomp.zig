@@ -188,12 +188,12 @@ fn load() ?CreateDeviceFn {
 
     const dll = c.LoadLibraryW(std.unicode.utf8ToUtf16LeStringLiteral("dcomp.dll"));
     if (dll == null) {
-        std.log.warn("dcomp: 无法加载 dcomp.dll", .{});
+        std.log.warn("dcomp: failed to load dcomp.dll", .{});
         return null;
     }
     const proc = c.GetProcAddress(dll, "DCompositionCreateDevice");
     if (proc == null) {
-        std.log.warn("dcomp: dcomp.dll 缺少 DCompositionCreateDevice", .{});
+        std.log.warn("dcomp: dcomp.dll has no DCompositionCreateDevice", .{});
         return null;
     }
     create_device_fn = @ptrCast(proc);

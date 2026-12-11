@@ -1,55 +1,117 @@
-//! Persistent launcher configuration.
+//! Persistent launcher configuration in `launcher.toml`.
 //!
 //! The file lives in the per-user launcher data directory
-//! (`%LOCALAPPDATA%\EzMinecraftLauncher\config.json`, or beside a portable build) and is written atomically
-//! (temporary file + rename) so a crash mid-write cannot corrupt it. Unknown
-//! fields are ignored on read to stay forward compatible, and every string
-//! field is owned by the allocator passed to `load`, released by `deinit`.
+//! (`%LOCALAPPDATA%\EzMinecraftLauncher\launcher.toml`, or beside a portable
+//! build) and is written atomically (temporary file + rename) so a crash
+//! mid-write cannot corrupt it. The document mirrors
+//! `resources/schemas/launcher.schema.toml`: the four schema groups
+//! `[properties]`, `[settings]`, `[auth]`, `[jvm]`, plus a `[launcher]` group
+//! for values the schema does not cover yet. Reads go through the external
+//! `toml` parser into grouped structs (unknown keys are ignored to stay
+//! forward compatible); writes are emitted directly so string lists survive
+//! verbatim. Every string field is owned by the allocator passed to `load`,
+//! released by `deinit`.
 
 const std = @import("std");
-const jsonz = @import("jsonz");
+const toml = @import("toml");
 const paths = @import("paths.zig");
 const io_fs = @import("../base/io_fs.zig");
 
-/// Bumped whenever the on-disk meaning of a field changes; `migrate` is the
-/// single place that knows how to move older files forward.
+/// Bumped whenever the on-disk meaning of a field changes; `sanitize` is the
+/// single place that repairs older values on load.
 pub const schema_version: u32 = 1;
 
 pub const Theme = enum { system, light, dark };
-pub const Language = enum { system, zh_cn, en_us };
-pub const LogLevel = enum { debug, info, warn, err };
+/// Schema `properties.language` allows `zh_cn`, `zh_tw`, `en_us`,
+/// `zh_cn_gpt`; `system` is this launcher's extension meaning "follow the
+/// platform UI language". `zh_tw` and `zh_cn_gpt` reuse the zh_cn strings
+/// until dedicated translations exist.
+pub const Language = enum { system, zh_cn, zh_tw, en_us, zh_cn_gpt };
+/// Log verbosity. Tags mirror the schema's uppercase `log_level` values
+/// (`DEBUG`, `INFO`, `WARN`, `ERROR`) so the toml strings map directly.
+pub const LogLevel = enum { DEBUG, INFO, WARN, ERROR };
+pub const AuthMode = enum { offline, microsoft, third_party };
+pub const RenderMode = enum { hybrid, gdi };
 
-pub const min_memory_mb: u32 = 512;
-pub const max_memory_mb: u32 = 65536;
+/// Schema type `u4`: an integer clamped to 0..63 on load.
+pub const max_concurrent_threads = 63;
 
-pub const Config = struct {
-    schema: u32 = schema_version,
-    theme: Theme = .system,
+pub const min_memory_mb = 512;
+/// Schema type `u16` caps the memory pool at 65535 MiB.
+pub const max_memory_mb = 65535;
+
+pub const Properties = struct {
     language: Language = .system,
+    schema_version: u4 = schema_version,
+};
 
+pub const Settings = struct {
+    theme: Theme = .system,
+    render_mode: RenderMode = .hybrid,
+    dpi_awareness: bool = true,
+    /// Master switch for the launcher's own `launcher.log`; never touches
+    /// the game's logs.
+    log: bool = true,
+    /// Verbosity of the launcher's own log.
+    log_level: LogLevel = .INFO,
+    auto_update: bool = false,
+    auto_checkupdate: bool = true,
+    downloading_concurrent_threads: u32 = 0,
+    use_discrete_settings: bool = false,
+};
+
+pub const Auth = struct {
+    mode: AuthMode = .offline,
+    /// Disables the Prism-style "this account is not genuine" pre-check on
+    /// launch. The check itself is not implemented yet; the switch is kept
+    /// so the flag survives until it lands.
+    dont_bother_me_pls: bool = true,
+    /// Offline profile names offered on the login page.
+    offline_usernames: []const []const u8 = &.{},
+    /// Last used offline username.
+    selected_offline_username: []const u8 = "",
+};
+
+pub const Jvm = struct {
+    auto: bool = true,
+    use_discrete_settings: bool = true,
+    /// Java heap cap in MiB (schema `mem`).
+    mem: u16 = 2048,
+    /// Candidate java executables, probed in order.
+    paths: []const []const u8 = &.{},
+    /// Explicit java executable override; empty means auto-detect.
+    selected: []const u8 = "",
+    /// Extra JVM arguments, space separated (quoted values are kept verbatim).
+    custom_args: []const u8 = "",
+};
+
+/// Values the schema does not cover yet; kept last so the schema groups read first.
+pub const Launcher = struct {
     /// Game data directory (`.minecraft`). Empty means "use the default".
     game_root: []const u8 = "",
-    /// Last used offline username.
-    username: []const u8 = "Player",
     /// Instance id selected in the sidebar, empty when none.
     selected_instance: []const u8 = "",
-    /// Explicit java executable override; empty means auto-detect.
-    java_path: []const u8 = "",
-    memory_mb: u32 = 2048,
-    /// Extra JVM arguments, space separated (quoted values are kept verbatim).
-    jvm_args: []const u8 = "",
     check_assets: bool = true,
-    log_level: LogLevel = .info,
+};
+
+pub const Config = struct {
+    properties: Properties = .{},
+    settings: Settings = .{},
+    auth: Auth = .{},
+    jvm: Jvm = .{},
+    launcher: Launcher = .{},
 
     pub const default_username = "Player";
 
     /// Free every owned string. Safe on a zeroed/`defaults`-built value.
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
-        allocator.free(self.game_root);
-        allocator.free(self.username);
-        allocator.free(self.selected_instance);
-        allocator.free(self.java_path);
-        allocator.free(self.jvm_args);
+        freeList(allocator, self.auth.offline_usernames);
+        allocator.free(self.auth.selected_offline_username);
+        freeList(allocator, self.jvm.paths);
+        allocator.free(self.jvm.selected);
+        allocator.free(self.jvm.custom_args);
+        allocator.free(self.launcher.game_root);
+        allocator.free(self.launcher.selected_instance);
         self.* = undefined;
     }
 
@@ -62,19 +124,24 @@ pub const Config = struct {
         errdefer allocator.free(game_root);
 
         return .{
-            .game_root = game_root,
-            .username = try allocator.dupe(u8, default_username),
-            .selected_instance = try allocator.dupe(u8, ""),
-            .java_path = try allocator.dupe(u8, ""),
-            .jvm_args = try allocator.dupe(u8, ""),
+            .auth = .{ .selected_offline_username = try allocator.dupe(u8, default_username) },
+            .jvm = .{
+                .selected = try allocator.dupe(u8, ""),
+                .custom_args = try allocator.dupe(u8, ""),
+            },
+            .launcher = .{
+                .game_root = game_root,
+                .selected_instance = try allocator.dupe(u8, ""),
+            },
         };
     }
 
     /// Clamp/repair values that came from disk. Never fails: a bad value is
-    /// replaced by its default instead of aborting the launcher.
+    /// replaced by its schema bound instead of aborting the launcher.
     pub fn sanitize(self: *Config) void {
-        self.memory_mb = @max(min_memory_mb, @min(self.memory_mb, max_memory_mb));
-        if (self.schema == 0) self.schema = schema_version;
+        self.jvm.mem = @max(min_memory_mb, @min(self.jvm.mem, max_memory_mb));
+        self.settings.downloading_concurrent_threads = @min(self.settings.downloading_concurrent_threads, max_concurrent_threads);
+        if (self.properties.schema_version == 0) self.properties.schema_version = schema_version;
     }
 };
 
@@ -85,16 +152,13 @@ pub const LoadError = error{
 
 /// Path of the config file inside `dir`.
 pub fn configPath(allocator: std.mem.Allocator, dir: []const u8) ![]u8 {
-    return std.fs.path.join(allocator, &.{ dir, "config.json" });
+    return std.fs.path.join(allocator, &.{ dir, "launcher.toml" });
 }
 
-/// Load the config at `path`, falling back to defaults when it does not exist.
+/// Load the config at `path`. A missing or empty file yields defaults.
 pub fn load(allocator: std.mem.Allocator, path: []const u8) !Config {
     const file = io_fs.cwd().openFile(path, .{}) catch |err| switch (err) {
-        error.FileNotFound => {
-            const defaults = try Config.defaults(allocator);
-            return defaults;
-        },
+        error.FileNotFound => return try Config.defaults(allocator),
         else => return err,
     };
     defer file.close();
@@ -106,36 +170,54 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !Config {
         return try Config.defaults(allocator);
     }
 
-    var parsed = jsonz.typed.parse(
-        Config,
-        allocator,
-        raw,
-        .{ .ignore_unknown_fields = true },
-    ) catch |err| switch (err) {
+    return parseInto(allocator, raw);
+}
+
+/// Parse a `launcher.toml` document. All strings are duplicated out of the
+/// parser arena, so the returned config outlives it.
+pub fn parseInto(allocator: std.mem.Allocator, text: []const u8) !Config {
+    var parser = toml.Parser(Config).init(allocator);
+    defer parser.deinit();
+
+    var parsed = parser.parseString(text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return LoadError.InvalidConfig,
     };
     defer parsed.deinit();
 
-    var config = parsed.value;
-    config.game_root = try allocator.dupe(u8, config.game_root);
-    errdefer allocator.free(config.game_root);
-    config.username = try allocator.dupe(u8, config.username);
-    errdefer allocator.free(config.username);
-    config.selected_instance = try allocator.dupe(u8, config.selected_instance);
-    errdefer allocator.free(config.selected_instance);
-    config.java_path = try allocator.dupe(u8, config.java_path);
-    errdefer allocator.free(config.java_path);
-    config.jvm_args = try allocator.dupe(u8, config.jvm_args);
-    errdefer allocator.free(config.jvm_args);
+    var config = Config{
+        .properties = parsed.value.properties,
+        .settings = parsed.value.settings,
+    };
+    errdefer config.deinit(allocator);
 
-    if (config.username.len == 0) {
-        allocator.free(config.username);
-        config.username = try allocator.dupe(u8, Config.default_username);
+    config.auth = .{
+        .mode = parsed.value.auth.mode,
+        .dont_bother_me_pls = parsed.value.auth.dont_bother_me_pls,
+        .offline_usernames = try dupeList(allocator, parsed.value.auth.offline_usernames),
+        .selected_offline_username = try allocator.dupe(u8, parsed.value.auth.selected_offline_username),
+    };
+    config.jvm = .{
+        .auto = parsed.value.jvm.auto,
+        .use_discrete_settings = parsed.value.jvm.use_discrete_settings,
+        .mem = parsed.value.jvm.mem,
+        .paths = try dupeList(allocator, parsed.value.jvm.paths),
+        .selected = try allocator.dupe(u8, parsed.value.jvm.selected),
+        .custom_args = try allocator.dupe(u8, parsed.value.jvm.custom_args),
+    };
+    config.launcher = .{
+        .game_root = try allocator.dupe(u8, parsed.value.launcher.game_root),
+        .selected_instance = try allocator.dupe(u8, parsed.value.launcher.selected_instance),
+        .check_assets = parsed.value.launcher.check_assets,
+    };
+
+    if (config.auth.selected_offline_username.len == 0) {
+        allocator.free(config.auth.selected_offline_username);
+        config.auth.selected_offline_username = try allocator.dupe(u8, Config.default_username);
     }
-    if (config.game_root.len == 0) {
-        allocator.free(config.game_root);
-        config.game_root = paths.defaultRoot(allocator) catch try allocator.dupe(u8, "");
+    if (config.launcher.game_root.len == 0) {
+        allocator.free(config.launcher.game_root);
+        config.launcher.game_root = paths.defaultRoot(allocator) catch try allocator.dupe(u8, "");
     }
     config.sanitize();
     return config;
@@ -145,21 +227,21 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8) !Config {
 /// disk before it replaces the real one, so readers never observe a partial
 /// document.
 pub fn save(allocator: std.mem.Allocator, config: Config, path: []const u8) !void {
-    const json = try jsonz.typed.toSlice(allocator, config, .{ .pretty = true, .indent = 2 });
-    defer allocator.free(json);
+    var text = std.Io.Writer.Allocating.init(allocator);
+    defer text.deinit();
+    try emit(&text.writer, config);
 
     if (std.fs.path.dirname(path)) |dir| {
         try io_fs.cwd().makePath(dir);
     }
 
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    const tmp_path = try allocator.print("{s}.tmp", .{path});
     defer allocator.free(tmp_path);
 
     {
         const file = try io_fs.cwd().createFile(tmp_path, .{ .truncate = true });
         defer file.close();
-        try file.writeAll(json);
-        try file.writeAll("\n");
+        try file.writeAll(text.written());
         try file.sync();
     }
 
@@ -174,6 +256,109 @@ pub fn save(allocator: std.mem.Allocator, config: Config, path: []const u8) !voi
     };
 }
 
+fn freeList(allocator: std.mem.Allocator, items: []const []const u8) void {
+    for (items) |item| allocator.free(item);
+    allocator.free(items);
+}
+
+fn dupeList(allocator: std.mem.Allocator, items: []const []const u8) ![]const []const u8 {
+    const copy = try allocator.alloc([]const u8, items.len);
+    errdefer allocator.free(copy);
+    for (items, 0..) |item, i| copy[i] = try allocator.dupe(u8, item);
+    return copy;
+}
+
+// ------------------------------------------------------------ toml emitter
+
+fn writeHeader(writer: *std.Io.Writer, name: []const u8) !void {
+    try writer.print("\n[{s}]\n", .{name});
+}
+
+fn writeTomlString(writer: *std.Io.Writer, value: []const u8) !void {
+    try writer.writeByte('"');
+    for (value) |ch| {
+        switch (ch) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            else => {
+                if (ch < 0x20 or ch == 0x7f) {
+                    try writer.print("\\u{X:0>4}", .{ch});
+                } else {
+                    try writer.writeByte(ch);
+                }
+            },
+        }
+    }
+    try writer.writeByte('"');
+}
+
+fn writeTomlList(writer: *std.Io.Writer, items: []const []const u8) !void {
+    try writer.writeByte('[');
+    for (items, 0..) |item, i| {
+        if (i != 0) try writer.writeAll(", ");
+        try writeTomlString(writer, item);
+    }
+    try writer.writeByte(']');
+}
+
+/// Emit the document in schema group order. Field order inside each group
+/// follows `resources/schemas/launcher.schema.toml`'s `[elements]`.
+fn emit(writer: *std.Io.Writer, config: Config) !void {
+    try writeHeader(writer, "properties");
+    try writer.print("language = ", .{});
+    try writeTomlString(writer, @tagName(config.properties.language));
+    try writer.print("\nschema_version = {d}\n", .{config.properties.schema_version});
+
+    try writeHeader(writer, "settings");
+    try writer.print("theme = ", .{});
+    try writeTomlString(writer, @tagName(config.settings.theme));
+    try writer.print("\nrender_mode = ", .{});
+    try writeTomlString(writer, @tagName(config.settings.render_mode));
+    try writer.print("\ndpi_awareness = {}\nlog = {}\nlog_level = ", .{
+        config.settings.dpi_awareness,
+        config.settings.log,
+    });
+    try writeTomlString(writer, @tagName(config.settings.log_level));
+    try writer.print("\nauto_update = {}\nauto_checkupdate = {}\ndownloading_concurrent_threads = {d}\nuse_discrete_settings = {}\n", .{
+        config.settings.auto_update,
+        config.settings.auto_checkupdate,
+        config.settings.downloading_concurrent_threads,
+        config.settings.use_discrete_settings,
+    });
+
+    try writeHeader(writer, "auth");
+    try writer.print("mode = ", .{});
+    try writeTomlString(writer, @tagName(config.auth.mode));
+    try writer.print("\ndont_bother_me_pls = {}\noffline_usernames = ", .{config.auth.dont_bother_me_pls});
+    try writeTomlList(writer, config.auth.offline_usernames);
+    try writer.print("\nselected_offline_username = ", .{});
+    try writeTomlString(writer, config.auth.selected_offline_username);
+    try writer.writeAll("\n");
+
+    try writeHeader(writer, "jvm");
+    try writer.print("auto = {}\nuse_discrete_settings = {}\nmem = {d}\npaths = ", .{
+        config.jvm.auto,
+        config.jvm.use_discrete_settings,
+        config.jvm.mem,
+    });
+    try writeTomlList(writer, config.jvm.paths);
+    try writer.print("\nselected = ", .{});
+    try writeTomlString(writer, config.jvm.selected);
+    try writer.print("\ncustom_args = ", .{});
+    try writeTomlString(writer, config.jvm.custom_args);
+    try writer.writeAll("\n");
+
+    try writeHeader(writer, "launcher");
+    try writer.print("game_root = ", .{});
+    try writeTomlString(writer, config.launcher.game_root);
+    try writer.print("\nselected_instance = ", .{});
+    try writeTomlString(writer, config.launcher.selected_instance);
+    try writer.print("\ncheck_assets = {}\n", .{config.launcher.check_assets});
+}
+
 // ------------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -181,7 +366,7 @@ const testing = std.testing;
 fn tempConfigPath(allocator: std.mem.Allocator, dir: io_fs.Dir) ![]u8 {
     const real = try dir.realpathAlloc(allocator, ".");
     defer allocator.free(real);
-    return std.fs.path.join(allocator, &.{ real, "config.json" });
+    return std.fs.path.join(allocator, &.{ real, "launcher.toml" });
 }
 
 test "defaults allocate every owned string" {
@@ -189,9 +374,9 @@ test "defaults allocate every owned string" {
     var config = try Config.defaults(a);
     defer config.deinit(a);
 
-    try testing.expectEqualStrings(Config.default_username, config.username);
-    try testing.expectEqualStrings("", config.jvm_args);
-    try testing.expect(config.memory_mb >= min_memory_mb);
+    try testing.expectEqualStrings(Config.default_username, config.auth.selected_offline_username);
+    try testing.expectEqualStrings("", config.jvm.custom_args);
+    try testing.expect(config.jvm.mem >= min_memory_mb);
 }
 
 test "save then load round-trips values" {
@@ -201,31 +386,45 @@ test "save then load round-trips values" {
 
     const dir_path = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(dir_path);
-    const path = try std.fs.path.join(a, &.{ dir_path, "config.json" });
+    const path = try std.fs.path.join(a, &.{ dir_path, "launcher.toml" });
     defer a.free(path);
 
     var original = try Config.defaults(a);
     defer original.deinit(a);
-    a.free(original.username);
-    original.username = try a.dupe(u8, "TestUser");
-    a.free(original.jvm_args);
-    original.jvm_args = try a.dupe(u8, "-XX:+UseG1GC");
-    original.memory_mb = 4096;
-    original.theme = .dark;
-    original.language = .en_us;
-    original.check_assets = false;
+    a.free(original.auth.selected_offline_username);
+    original.auth.selected_offline_username = try a.dupe(u8, "TestUser");
+    a.free(original.jvm.custom_args);
+    original.jvm.custom_args = try a.dupe(u8, "-XX:+UseG1GC");
+    original.jvm.paths = try dupeList(a, &.{ "C:\\jdk\\bin\\java.exe", "D:\\jdk 21\\bin\\java.exe" });
+    original.auth.offline_usernames = try dupeList(a, &.{ "TestUser", "Second" });
+    original.jvm.mem = 4096;
+    original.settings.theme = .dark;
+    original.settings.log = false;
+    original.settings.log_level = .ERROR;
+    original.settings.downloading_concurrent_threads = 8;
+    original.jvm.use_discrete_settings = false;
+    original.properties.language = .en_us;
+    original.launcher.check_assets = false;
 
     try save(a, original, path);
 
     var loaded = try load(a, path);
     defer loaded.deinit(a);
 
-    try testing.expectEqualStrings("TestUser", loaded.username);
-    try testing.expectEqualStrings("-XX:+UseG1GC", loaded.jvm_args);
-    try testing.expectEqual(@as(u32, 4096), loaded.memory_mb);
-    try testing.expectEqual(Theme.dark, loaded.theme);
-    try testing.expectEqual(Language.en_us, loaded.language);
-    try testing.expect(!loaded.check_assets);
+    try testing.expectEqualStrings("TestUser", loaded.auth.selected_offline_username);
+    try testing.expectEqualStrings("-XX:+UseG1GC", loaded.jvm.custom_args);
+    try testing.expectEqual(@as(u32, 4096), loaded.jvm.mem);
+    try testing.expectEqual(Theme.dark, loaded.settings.theme);
+    try testing.expectEqual(Language.en_us, loaded.properties.language);
+    try testing.expect(!loaded.settings.log);
+    try testing.expectEqual(LogLevel.ERROR, loaded.settings.log_level);
+    try testing.expectEqual(@as(u32, 8), loaded.settings.downloading_concurrent_threads);
+    try testing.expect(!loaded.jvm.use_discrete_settings);
+    try testing.expect(!loaded.launcher.check_assets);
+    try testing.expectEqual(@as(usize, 2), loaded.jvm.paths.len);
+    try testing.expectEqualStrings("D:\\jdk 21\\bin\\java.exe", loaded.jvm.paths[1]);
+    try testing.expectEqual(@as(usize, 2), loaded.auth.offline_usernames.len);
+    try testing.expectEqualStrings("Second", loaded.auth.offline_usernames[1]);
 }
 
 test "missing file yields defaults" {
@@ -238,10 +437,10 @@ test "missing file yields defaults" {
 
     var config = try load(a, path);
     defer config.deinit(a);
-    try testing.expectEqualStrings(Config.default_username, config.username);
+    try testing.expectEqualStrings(Config.default_username, config.auth.selected_offline_username);
 }
 
-test "unknown fields are ignored" {
+test "unknown keys and groups are ignored" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -250,15 +449,22 @@ test "unknown fields are ignored" {
     defer a.free(path);
 
     try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{
-        .sub_path = "config.json",
+        .sub_path = "launcher.toml",
         .data =
-        \\{"username":"Steve","future_field":123,"nested":{"a":[1,2,3]}}
+        \\future_field = 1
+        \\
+        \\[auth]
+        \\selected_offline_username = "Steve"
+        \\
+        \\[future_group]
+        \\nested = "value"
+        \\
         ,
     });
 
     var config = try load(a, path);
     defer config.deinit(a);
-    try testing.expectEqualStrings("Steve", config.username);
+    try testing.expectEqualStrings("Steve", config.auth.selected_offline_username);
 }
 
 test "corrupt file is reported, not silently accepted" {
@@ -269,7 +475,7 @@ test "corrupt file is reported, not silently accepted" {
     const path = try tempConfigPath(a, io_fs.Dir.fromRaw(tmp.dir));
     defer a.free(path);
 
-    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "config.json", .data = "{ not json" });
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "launcher.toml", .data = "[unclosed" });
     try testing.expectError(LoadError.InvalidConfig, load(a, path));
 }
 
@@ -281,27 +487,37 @@ test "empty file yields defaults" {
     const path = try tempConfigPath(a, io_fs.Dir.fromRaw(tmp.dir));
     defer a.free(path);
 
-    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "config.json", .data = "  \r\n\t " });
+    try io_fs.Dir.fromRaw(tmp.dir).writeFile(.{ .sub_path = "launcher.toml", .data = "  \r\n\t " });
     var config = try load(a, path);
     defer config.deinit(a);
-    try testing.expectEqualStrings(Config.default_username, config.username);
+    try testing.expectEqualStrings(Config.default_username, config.auth.selected_offline_username);
 }
 
-test "sanitize clamps memory and repairs schema" {
-    var config = Config{
-        .schema = 0,
-        .game_root = "",
-        .username = "",
-        .selected_instance = "",
-        .java_path = "",
-        .jvm_args = "",
-        .memory_mb = 1,
-    };
+test "sanitize clamps memory, thread cap and repairs schema" {
+    var config = Config{};
+    config.jvm.mem = 1;
+    config.settings.downloading_concurrent_threads = 1000;
+    config.properties.schema_version = 0;
     config.sanitize();
-    try testing.expectEqual(min_memory_mb, config.memory_mb);
-    try testing.expectEqual(schema_version, config.schema);
+    try testing.expectEqual(min_memory_mb, config.jvm.mem);
+    try testing.expectEqual(max_concurrent_threads, config.settings.downloading_concurrent_threads);
+    try testing.expectEqual(schema_version, config.properties.schema_version);
 
-    config.memory_mb = 1_000_000;
+    config.jvm.mem = std.math.maxInt(u16);
     config.sanitize();
-    try testing.expectEqual(max_memory_mb, config.memory_mb);
+    try testing.expectEqual(max_memory_mb, config.jvm.mem);
+}
+
+test "round-trip keeps defaults for absent groups" {
+    const a = testing.allocator;
+    var config = try parseInto(a,
+        \\[properties]
+        \\language = "zh_cn"
+        \\
+    );
+    defer config.deinit(a);
+    try testing.expectEqual(Language.zh_cn, config.properties.language);
+    try testing.expectEqual(Theme.system, config.settings.theme);
+    try testing.expectEqualStrings(Config.default_username, config.auth.selected_offline_username);
+    try testing.expectEqual(@as(u32, 2048), config.jvm.mem);
 }

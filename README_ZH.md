@@ -47,6 +47,6 @@ _想要赤石的可以来尝试。_
 
 本启动器的制作过程中，参考了如下优秀实践案例：
 
-- [PrismLauncher][https://github.com/PrismLauncher/PrismLauncher]
+- [PrismLauncher](https://github.com/PrismLauncher/PrismLauncher)
 - [HMCL](https://github.com/HMCL-dev/HMCL)
 - [SJMCL](https://github.com/UNIkeEN/SJMCL)

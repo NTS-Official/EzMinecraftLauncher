@@ -42,6 +42,10 @@
             .url = "https://codeload.github.com/KercyDing/jsonz/tar.gz/refs/tags/v0.11.0",
             .hash = "jsonz-0.11.0-DD_xnl1aCQDIwfRcq7TA-PWpq1oIcD-ptxbcj6PawWYc",
         },
+        .toml = .{
+            .url = "git+https://github.com/sam701/zig-toml?ref=zig-0.17#4a13e49ce7d19ac2df8b87962d9f23c0f5dd5bdd",
+            .hash = "toml-0.3.0-bV14BRmkAQDSILPPyXc31aAXPtJa1Uh8Frug3i6InAUc",
+        },
     },
     .paths = .{
         "build.zig",

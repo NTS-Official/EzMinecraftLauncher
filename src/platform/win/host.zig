@@ -308,7 +308,7 @@ pub const Composition = struct {
         if (hr == @as(c.HRESULT, @bitCast(@as(u32, 0x887A0005)))) {
             // DXGI_ERROR_DEVICE_REMOVED: nothing to do but skip the frame; a
             // device-loss rebuild is out of scope for a launcher.
-            std.log.warn("host: 显示设备已移除，跳过本帧", .{});
+            std.log.warn("host: device removed，skipping current frame", .{});
             return;
         }
         self.device.commit() catch {};

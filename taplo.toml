@@ -1,0 +1,5 @@
+# Taplo（TOML LSP）配置。launcher.schema.toml 是本仓库的 toml-schema DSL，
+# 不是 JSON Schema；Taplo 使用对应的 JSON Schema 镜像 launcher.schema.json。
+[[rule]]
+include = ["**/launcher.toml", "resources/examples/launcher.toml"]
+schema.url = "https://raw.githubusercontent.com/NTS-Official/EzMinecraftLauncher/main/resources/schemas/launcher.schema.json"

@@ -27,6 +27,9 @@ pub fn build(b: *std.Build) void {
     });
     const jsonz_dep = b.dependency("jsonz", .{ .target = target, .optimize = optimize });
     emcl_mod.addImport("jsonz", jsonz_dep.module("jsonz"));
+    // TOML (parsing) for the launcher.toml settings document.
+    const toml_dep = b.dependency("toml", .{ .target = target, .optimize = optimize });
+    emcl_mod.addImport("toml", toml_dep.module("toml"));
     // The scheduler's WinHTTP transport (Windows only; the externs are
     // unreferenced elsewhere, so cross builds never need the import library).
     if (target.result.os.tag == .windows) {
@@ -58,6 +61,26 @@ pub fn build(b: *std.Build) void {
     });
     winui_mod.addImport("emcl", emcl_mod);
     winui_mod.addImport("win32", platform_win32_mod);
+    winui_mod.addImport("jsonz", jsonz_dep.module("jsonz"));
+
+    // Localization resources: `@embedFile` cannot reach outside the module
+    // root, so the JSON files are copied into a generated directory that also
+    // holds a tiny `.zig` file embedding them (`l10n.boot` prefers the files
+    // installed next to the executable and falls back to these copies).
+    const i18n_wf = b.addWriteFiles();
+    _ = i18n_wf.addCopyFile(b.path("resources/i18n/zh_cn.json"), "i18n_json/zh_cn.json");
+    _ = i18n_wf.addCopyFile(b.path("resources/i18n/en_us.json"), "i18n_json/en_us.json");
+    _ = i18n_wf.add("i18n_json/embedded.zig",
+        \\pub const zh_cn = @embedFile("zh_cn.json");
+        \\pub const en_us = @embedFile("en_us.json");
+    );
+    const i18n_embed_mod = b.createModule(.{
+        .root_source_file = i18n_wf.getDirectory().path(b, "i18n_json/embedded.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    winui_mod.addImport("i18n_embed", i18n_embed_mod);
+
     try linkWin32Ui(winui_mod);
 
     // Gnome UI (PLACEHOLDER)
@@ -102,6 +125,14 @@ pub fn build(b: *std.Build) void {
     try linkWin32Ui(exe_mod);
 
     b.installArtifact(exe);
+
+    // Ship the localization resources next to the executable; `l10n.boot`
+    // reads them at startup and falls back to the embedded copies otherwise.
+    b.getInstallStep().dependOn(&b.addInstallDirectory(.{
+        .source_dir = b.path("resources/i18n"),
+        .install_dir = .prefix,
+        .install_subdir = "resources/i18n",
+    }).step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

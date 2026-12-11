@@ -9,7 +9,7 @@ const system = @import("win32").system;
 
 pub const Mode = tokens.ThemeMode;
 
-/// What the user asked for in the settings page.
+/// The theme the user selects on the settings page.
 pub const Request = enum { system, light, dark };
 
 pub const Theme = struct {

@@ -40,4 +40,4 @@ defer java.deinit(allocator);
 设置页 Java 卡片在常规发现之外提供 **NTFS MFT 深度搜索**
 （`platform/win/mft.zig`，见 [docs/win/mft.md](../win/mft.md)）：
 后台线程扫全卷，命中的候选逐个 `probeVersion` 校验、`sameInstallation` 去重后
-并入检测结果列表，选择结果写入 `config.json` 的 `java_path`。
+并入检测结果列表，选择结果写入 `launcher.toml` 的 `[jvm] selected`。
