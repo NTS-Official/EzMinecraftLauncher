@@ -2,6 +2,16 @@
 
 当前要求的实施进度。历史进度见 `docs/history/`。
 
+## 2026-12-11 应用图标产物统一圆角
+
+`tools/make-icon.ps1` 增加圆角蒙版步骤（ffmpeg 缩放 → System.Drawing
+抗锯齿圆角，半径 = 边长 × 0.225），`app.ico` 七档帧重生成（XOR 行按 GDI
+预乘约定打包），64px 直通 alpha 帧写入
+`src/ui/winui3/assets/app_logo_64.bgra`（标题栏 logo 块）。验证：构建
+两模式 + 测试退出 0；`Icon.ToBitmap` 与 `ExtractIcon(exe)` 提取均为
+圆角渲染。详见 `docs/history/win-icon-dpi.md`。
+
+
 ## 2026-12-11 混合渲染器文本后端与图像绘制修复
 
 目标：`-Dhybrid=true` 混合渲染器从"只有几何/无文本/无上传"补齐为完整 UI：

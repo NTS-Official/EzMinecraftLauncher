@@ -25,8 +25,10 @@ AppIcon ICON "app.ico"
 ```
 
 `app.ico` 由 `resources/icon.png` 经 `pwsh tools/make-icon.ps1` 生成（ffmpeg
-缩放 + 本脚本打包 BMP 帧），包含 16/24/32/48/64/128/256 七档
-32bpp BMP 帧。资源名用字符串（`AppIcon`）：数字资源 id 要以
+缩放 + System.Drawing 抗锯齿圆角蒙版，半径 = 边长 × 0.225 + 本脚本打包
+BMP 帧，XOR 行按 GDI 约定预乘），包含 16/24/32/48/64/128/256 七档
+32bpp BMP 帧。同一脚本的 64px 圆角直通 alpha 原始帧写入
+`src/ui/winui3/assets/app_logo_64.bgra`（标题栏 logo 块，`@embedFile`）。资源名用字符串（`AppIcon`）：数字资源 id 要以
 MAKEINTRESOURCE 整数指针传给 `LoadIconW`，奇数 id 不满足 Zig
 `[*c]const c_ushort` 的对齐要求。`host.Window` 注册窗口类时以该名字
 `LoadIconW`/`LoadImageW` 填充 `hIcon`/`hIconSm`，任务栏/Alt+Tab/exe 图标

@@ -9,6 +9,23 @@
 全零由 alpha 通道承担）。全尺寸 BMP 帧：`LoadImage` 在部分系统组件上只对
 256×256 接受 PNG 压缩帧，小尺寸 PNG 帧会加载失败。
 
+## 圆角处理（2026-12-11）
+
+包进应用的全部图标产物统一做 WinUI 风格圆角（半径 = 边长 × 0.225，
+`-RadiusRatio` 可调）：
+
+- `tools/make-icon.ps1` 在 ffmpeg 缩放后对每档帧做抗锯齿圆角蒙版
+  （System.Drawing：LockBits 装载原始 BGRA → `GraphicsPath` 四角
+  `AddArc` 拼圆角矩形 → `SetClip` + `SmoothingMode.AntiAlias` 重绘到
+  透明画布）。
+- ICO 的 32bpp XOR 行按 GDI 约定按预乘 alpha 解释，脚本把圆角边缘的
+  直通 alpha 帧预乘后再打包（`(c*a+127)/255`），避免边缘亮边。
+- 产物二：`src/ui/winui3/assets/app_logo_64.bgra`——标题栏 logo 块
+  （`shell.zig` `@embedFile`），64×64 直通 alpha，`drawImageRound`
+  的圆角裁剪此时只是保险。
+- 验证：ICO 64 帧（`Icon.ToBitmap`）与从编译产物 exe `ExtractIcon`
+  提取的 48px 图标均为圆角渲染。
+
 接线：
 
 - `resource.rc`：`AppIcon ICON "app.ico"`（RT_GROUP_ICON，字符串名）。
