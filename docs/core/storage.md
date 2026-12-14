@@ -45,7 +45,8 @@ try mcl.config.save(allocator, cfg, config_path);
 | properties | `language` | `Language` | `.system` | `system` / `zh_cn` / `zh_tw` / `en_us` / `zh_cn_gpt`；`zh_tw`、`zh_cn_gpt` 暂用 zh_cn 文案 |
 | properties | `schema_version` | 整数 | 2 | 文档版本，0 读入后修复 |
 | settings | `theme` | `Theme` | `.system` | `system` / `light` / `dark` |
-| settings | `render_mode` | `RenderMode` | `.hybrid` | `hybrid` / `gdi`；仅存不生效（尚无纯 GDI 渲染路径） |
+| settings | `nav_style` | `NavStyle` | `.left` | 导航样式：`left` / `top` |
+| settings | `element_sound` | 布尔 | `false` | 交互音效开关 |
 | settings | `dpi_awareness` | 布尔 | `true` | `true` = PerMonitorV2 感知；`false` = 不感知（DWM 位图拉伸）。UI 启动时、首窗口之前由 `system.setProcessDpiAwareness` 应用，改动需重启生效 |
 | settings | `log` | 布尔 | `true` | 启动器自身日志开关，与游戏日志无关 |
 | settings | `log_level` | `LogLevel` | `.INFO` | `DEBUG` / `INFO` / `WARN` / `ERROR`（启动器自身） |

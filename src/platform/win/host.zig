@@ -9,18 +9,13 @@
 //!     -> IDCompositionVisual::SetContent -> IDCompositionTarget::SetRoot
 //!
 //! The window still has a frame, so DWM draws the real Mica backdrop behind
-//! our (alpha-carrying) swapchain. That is what `d2d.Renderer` then paints
-//! into through an `ID2D1DeviceContext`.
+//! our alpha-carrying swapchain, rendered directly by D3D11.
 
 const std = @import("std");
+const gpu = @import("gpu.zig");
 
 pub const c = @import("win32.zig").c;
 pub const dcomp = @import("dcomp.zig");
-
-// `IID_IDXGISurface` is exported by the translated headers and used directly at
-// the call site: it is an `extern const`, so it cannot be aliased into a
-// container-level declaration, and hand-typing the GUID text is exactly the kind
-// of mistake that only surfaces as a runtime `E_NOINTERFACE`.
 
 pub const Window = struct {
     hwnd: c.HWND = null,
@@ -150,9 +145,19 @@ pub fn pump() bool {
     return true;
 }
 
+/// Waits for queued input or the caller's timeout without consuming messages.
+pub fn waitForInput(timeout_ms: u32) !void {
+    const result = c.MsgWaitForMultipleObjectsEx(0, null, timeout_ms, c.QS_ALLINPUT, c.MWMO_INPUTAVAILABLE);
+    if (result == c.WAIT_FAILED) return error.WaitForInputFailed;
+}
+
 // ---------------------------------------------------------------- composition
 
+const Driver = enum { hardware, warp };
+const drivers: []const Driver = if (@import("d3d11_device").force_warp) &.{.warp} else &.{ .hardware, .warp };
+
 pub const Composition = struct {
+    driver: Driver,
     d3d_device: *c.ID3D11Device,
     d3d_context: *c.ID3D11DeviceContext,
     dxgi_device: *c.IDXGIDevice,
@@ -163,13 +168,6 @@ pub const Composition = struct {
     visual: dcomp.Visual,
     width: u32 = 0,
     height: u32 = 0,
-    /// True when the swapchain carries alpha, i.e. DWM's Mica can show through
-    /// the pixels we leave transparent.
-    alpha: bool = true,
-    /// Cached CPU-readback texture for the hybrid painter's upload path.
-    staging: ?*c.ID3D11Texture2D = null,
-    staging_width: u32 = 0,
-    staging_height: u32 = 0,
 
     pub fn init(hwnd: c.HWND, width: u32, height: u32) !Composition {
         var d3d_device: ?*c.ID3D11Device = null;
@@ -180,22 +178,28 @@ pub const Composition = struct {
             c.D3D_FEATURE_LEVEL_10_1,
             c.D3D_FEATURE_LEVEL_10_0,
         };
-        const hr = c.D3D11CreateDevice(
-            null,
-            c.D3D_DRIVER_TYPE_HARDWARE,
-            null,
-            @intCast(c.D3D11_CREATE_DEVICE_BGRA_SUPPORT),
-            &levels,
-            levels.len,
-            @intCast(c.D3D11_SDK_VERSION),
-            &d3d_device,
-            null,
-            &d3d_context,
-        );
-        if (hr < 0 or d3d_device == null or d3d_context == null) {
-            // No usable GPU (some RDP sessions, VMs): survive without Mica.
-            return error.D3DDeviceFailed;
-        }
+        const selected = for (drivers) |driver| {
+            const hr = c.D3D11CreateDevice(
+                null,
+                switch (driver) {
+                    .hardware => c.D3D_DRIVER_TYPE_HARDWARE,
+                    .warp => c.D3D_DRIVER_TYPE_WARP,
+                },
+                null,
+                @intCast(c.D3D11_CREATE_DEVICE_BGRA_SUPPORT),
+                &levels,
+                levels.len,
+                @intCast(c.D3D11_SDK_VERSION),
+                &d3d_device,
+                null,
+                &d3d_context,
+            );
+            if (hr >= 0 and d3d_device != null and d3d_context != null) break driver;
+            if (d3d_context) |context| _ = context.lpVtbl[0].Release.?(context);
+            if (d3d_device) |device| _ = device.lpVtbl[0].Release.?(device);
+            d3d_context = null;
+            d3d_device = null;
+        } else return error.D3DDeviceFailed;
         errdefer _ = d3d_device.?.lpVtbl[0].Release.?(d3d_device);
         errdefer _ = d3d_context.?.lpVtbl[0].Release.?(d3d_context);
 
@@ -203,6 +207,14 @@ pub const Composition = struct {
         const qi = d3d_device.?.lpVtbl[0].QueryInterface.?(d3d_device, &c.IID_IDXGIDevice, @ptrCast(&dxgi_device));
         if (qi < 0 or dxgi_device == null) return error.DxgiDeviceFailed;
         errdefer _ = dxgi_device.?.lpVtbl[0].Release.?(dxgi_device);
+
+        // Avoid queuing several stale frames of pointer or page motion.
+        var pacing: ?*c.IDXGIDevice1 = null;
+        const device = dxgi_device.?;
+        try gpu.check(device.lpVtbl[0].QueryInterface.?(device, &c.IID_IDXGIDevice1, @ptrCast(&pacing)));
+        const device1 = pacing orelse return error.DxgiDeviceFailed;
+        defer _ = device1.lpVtbl[0].Release.?(device1);
+        try gpu.check(device1.lpVtbl[0].SetMaximumFrameLatency.?(device1, 1));
 
         var factory1_out: ?*anyopaque = null;
         const hf = c.CreateDXGIFactory1(&c.IID_IDXGIFactory1, &factory1_out);
@@ -216,6 +228,7 @@ pub const Composition = struct {
         errdefer _ = factory2.?.lpVtbl[0].Release.?(factory2);
 
         var self = Composition{
+            .driver = selected,
             .d3d_device = d3d_device.?,
             .d3d_context = d3d_context.?,
             .dxgi_device = dxgi_device.?,
@@ -274,8 +287,7 @@ pub const Composition = struct {
         return swapchain.?;
     }
 
-    /// Recreates the swapchain buffers at the new client size. The D2D render
-    /// target must have been released first (it holds a reference to a buffer).
+    /// The caller must release and unbind all back-buffer references first.
     pub fn resize(self: *Composition, width: u32, height: u32) !void {
         const w = @max(width, 1);
         const h = @max(height, 1);
@@ -289,140 +301,18 @@ pub const Composition = struct {
             c.DXGI_FORMAT_B8G8R8A8_UNORM,
             0,
         );
-        if (hr < 0) return error.ResizeSwapChainFailed;
+        try gpu.check(hr);
         self.width = w;
         self.height = h;
     }
 
-    /// Hands the current back buffer to D2D. The bitmap keeps a reference to
-    /// the buffer, so the caller must release it before resizing.
-    pub fn backBufferBitmap(self: *Composition, context: *c.ID2D1DeviceContext) !*c.ID2D1Bitmap1 {
-        var surface: ?*anyopaque = null;
-        const hr = self.swapchain.lpVtbl[0].GetBuffer.?(
-            self.swapchain,
-            0,
-            &c.IID_IDXGISurface,
-            &surface,
-        );
-        if (hr < 0 or surface == null) return error.GetBackBufferFailed;
-
-        const props = c.D2D1_BITMAP_PROPERTIES1{
-            .pixelFormat = .{
-                .format = c.DXGI_FORMAT_B8G8R8A8_UNORM,
-                .alphaMode = c.D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            // One DIP == one pixel: the UI scales its own metrics by the window
-            // DPI, so D2D must not scale again.
-            .dpiX = 96,
-            .dpiY = 96,
-            .bitmapOptions = c.D2D1_BITMAP_OPTIONS_TARGET | c.D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            .colorContext = null,
-        };
-
-        var bitmap: ?*c.ID2D1Bitmap1 = null;
-        const hb = context.lpVtbl[0].CreateBitmapFromDxgiSurface.?(
-            context,
-            @ptrCast(@alignCast(surface)),
-            &props,
-            &bitmap,
-        );
-        // CreateBitmapFromDxgiSurface takes its own reference.
-        _ = @as(*const c.IUnknown, @ptrCast(@alignCast(surface.?))).lpVtbl[0].Release.?(@ptrCast(@alignCast(surface.?)));
-        if (hb < 0 or bitmap == null) return error.CreateBitmapFailed;
-        return bitmap.?;
-    }
-
-    /// CPU-painter upload path: copies a BGRA8 premultiplied frame into the
-    /// swapchain back buffer through a cached staging texture. Row strides are
-    /// honored, since the driver may pad the mapped rows.
-    pub fn blitSurface(self: *Composition, pixels: []const u32, width: u32, height: u32) void {
-        const pixel_count = @as(usize, width) * height;
-        if (width == 0 or height == 0 or pixels.len < pixel_count) return;
-
-        var buffer: ?*anyopaque = null;
-        const got = self.swapchain.lpVtbl[0].GetBuffer.?(
-            self.swapchain,
-            0,
-            &c.IID_ID3D11Texture2D,
-            &buffer,
-        );
-        if (got < 0 or buffer == null) return;
-        const back_buffer: *c.ID3D11Texture2D = @ptrCast(@alignCast(buffer.?));
-        defer _ = back_buffer.lpVtbl[0].Release.?(back_buffer);
-
-        if (self.staging == null or self.staging_width != width or self.staging_height != height) {
-            self.releaseStaging();
-            var desc = std.mem.zeroes(c.D3D11_TEXTURE2D_DESC);
-            desc.Width = width;
-            desc.Height = height;
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Format = c.DXGI_FORMAT_B8G8R8A8_UNORM;
-            desc.SampleDesc.Count = 1;
-            desc.Usage = c.D3D11_USAGE_STAGING;
-            desc.CPUAccessFlags = c.D3D11_CPU_ACCESS_WRITE;
-            var created: ?*c.ID3D11Texture2D = null;
-            const made = self.d3d_device.lpVtbl[0].CreateTexture2D.?(self.d3d_device, &desc, null, &created);
-            if (made < 0 or created == null) return;
-            self.staging = created;
-            self.staging_width = width;
-            self.staging_height = height;
-        }
-        const staging = self.staging.?;
-        const context = self.d3d_context;
-        const resource: *c.ID3D11Resource = @ptrCast(staging);
-
-        var mapped = std.mem.zeroes(c.D3D11_MAPPED_SUBRESOURCE);
-        const mapped_hr = context.lpVtbl[0].Map.?(
-            context,
-            resource,
-            0,
-            c.D3D11_MAP_WRITE,
-            0,
-            &mapped,
-        );
-        if (mapped_hr < 0 or mapped.pData == null) {
-            if (mapped_hr >= 0) context.lpVtbl[0].Unmap.?(context, resource, 0);
-            return;
-        }
-        const row_bytes = @as(usize, width) * @sizeOf(u32);
-        const dst: [*]u8 = @ptrCast(mapped.pData.?);
-        const src: [*]const u8 = @ptrCast(pixels.ptr);
-        var y: usize = 0;
-        while (y < height) : (y += 1) {
-            const dst_row = dst + y * @as(usize, @intCast(mapped.RowPitch));
-            const src_row = src + y * row_bytes;
-            @memcpy(dst_row[0..row_bytes], src_row[0..row_bytes]);
-        }
-        context.lpVtbl[0].Unmap.?(context, resource, 0);
-        context.lpVtbl[0].CopyResource.?(
-            context,
-            @ptrCast(back_buffer),
-            resource,
-        );
-    }
-
-    fn releaseStaging(self: *Composition) void {
-        if (self.staging) |texture| _ = texture.lpVtbl[0].Release.?(texture);
-        self.staging = null;
-        self.staging_width = 0;
-        self.staging_height = 0;
-    }
-
-    /// Shows the frame: flip the swapchain, then commit the composition tree.
-    pub fn present(self: *Composition) void {
+    /// Presents the rendered back buffer, waiting for vertical sync.
+    pub fn present(self: *Composition) !void {
         const hr = self.swapchain.lpVtbl[0].Present.?(self.swapchain, 1, 0);
-        if (hr == @as(c.HRESULT, @bitCast(@as(u32, 0x887A0005)))) {
-            // DXGI_ERROR_DEVICE_REMOVED: nothing to do but skip the frame; a
-            // device-loss rebuild is out of scope for a launcher.
-            std.log.warn("host: device removed，skipping current frame", .{});
-            return;
-        }
-        self.device.commit() catch {};
+        try gpu.check(hr);
     }
 
     pub fn deinit(self: *Composition) void {
-        self.releaseStaging();
         self.visual.release();
         self.target.release();
         self.device.release();

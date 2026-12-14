@@ -6,7 +6,8 @@ language = "zh_cn"
 
 [settings]
 theme = "system"
-render_mode = "hybrid"
+nav_style = "left"
+element_sound = false
 dpi_awareness = true
 
 log = true

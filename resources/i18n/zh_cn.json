@@ -1,4 +1,9 @@
 {
+  "label_nav_style": "导航样式",
+  "nav_style_left": "左侧",
+  "nav_style_top": "顶部",
+  "label_element_sound": "交互音效",
+  "nav_more": "更多",
   "nav_home": "主页",
   "nav_versions": "版本",
   "nav_instances": "实例",

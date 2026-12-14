@@ -32,6 +32,7 @@ pub const Key = enum {
     nav_instances,
     nav_settings,
     nav_logs,
+    nav_more,
     subtitle_home,
     subtitle_versions,
     subtitle_instances,
@@ -92,6 +93,10 @@ pub const Key = enum {
     // Settings
     card_look,
     label_theme,
+    label_nav_style,
+    nav_style_left,
+    nav_style_top,
+    label_element_sound,
     theme_system,
     theme_light,
     theme_dark,
@@ -810,6 +815,8 @@ test "embedded json matches the key enum" {
         while (it.next()) |entry| {
             const index = keyIndex(entry.key);
             try testing.expect(index != null);
+            const value = entry.value.asString() orelse return error.TestUnexpectedResult;
+            try testing.expect(value.len > 0);
             seen[index.?] = true;
         }
         for (seen) |s| try testing.expect(s);
@@ -880,4 +887,17 @@ test "install overrides text and null reverts" {
     try testing.expectEqualStrings("我的主页", text(.zh_cn, .nav_home));
     // Missing keys fall through to the embedded defaults.
     try testing.expectEqualStrings("Home", text(.en_us, .nav_home));
+}
+
+test "missing and empty navigation translations use embedded defaults" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const table = try loadTable(arena_state.allocator(), "{\"nav_style_left\":\"\"}", "{\"nav_more\":\"Custom\"}");
+    install(table);
+    defer install(null);
+    try testing.expectEqualStrings("左侧", text(.zh_cn, .nav_style_left));
+    try testing.expectEqualStrings("导航样式", text(.zh_cn, .label_nav_style));
+    try testing.expectEqualStrings("Interaction sounds", text(.en_us, .label_element_sound));
+    try testing.expectEqualStrings("Custom", text(.en_us, .nav_more));
+    try testing.expectEqualStrings("更多", text(.zh_cn, .nav_more));
 }

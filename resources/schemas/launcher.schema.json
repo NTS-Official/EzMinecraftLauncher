@@ -56,10 +56,16 @@
           "type": "string",
           "enum": ["light", "dark", "system"]
         },
-        "render_mode": {
-          "description": "渲染模式。",
+        "nav_style": {
+          "description": "导航样式。",
           "type": "string",
-          "enum": ["hybrid", "gdi"]
+          "enum": ["left", "top"],
+          "default": "left"
+        },
+        "element_sound": {
+          "description": "启用交互音效。",
+          "type": "boolean",
+          "default": false
         },
         "dpi_awareness": {
           "description": "启用 DPI 感知。",

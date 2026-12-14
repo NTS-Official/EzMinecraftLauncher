@@ -3,7 +3,7 @@
 // build.zig runs Zig's built-in `addTranslateC` on this file and exposes the
 // result as the `win32_c` module, so the rest of the tree never uses
 // `@cImport` (removed in Zig 0.17) and every module shares one nominal set of
-// `HWND`/`ID2D1*` types.
+// `HWND`/`ID3D11*` types.
 //
 // DirectComposition is deliberately absent: mingw's dcomp.h does not translate
 // (IDCompositionSurface has no struct tag), so dcomp is declared by hand and
@@ -21,9 +21,9 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <d2d1.h>
-#include <d2d1_1.h>
-#include <dwrite.h>
+// For PlaySoundW ABI and flags only; sound.zig loads WinMM on demand.
+#include <mmsystem.h>
+#include <dwrite_3.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 

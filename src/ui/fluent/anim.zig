@@ -572,6 +572,26 @@ pub const icon = struct {
         pub const press_ms: i64 = 150;
         pub const spin_ms: i64 = 650;
 
+        pub const State = union(enum) { idle, pressed: i64, spinning: i64 };
+
+        pub fn running(state: State, now: i64, motion: Mode) bool {
+            if (motion == .reduced) return false;
+            return switch (state) {
+                .idle => false,
+                .pressed => |start| now - start < press_ms,
+                .spinning => |start| now - start < spin_ms,
+            };
+        }
+
+        pub fn fraction(state: State, now: i64, motion: Mode) f32 {
+            const angle = switch (state) {
+                .idle => return 0,
+                .pressed => |start| if (motion == .reduced) pressed_deg else pressAngle(@max(0, now - start)),
+                .spinning => |start| if (running(state, now, motion)) spinAngle(@max(0, now - start)) else return 0,
+            };
+            return angle / 360;
+        }
+
         pub fn pressAngle(elapsed_ms: i64) f32 {
             return curved(0.0, pressed_deg, elapsed_ms, press_ms, curve.gear_press);
         }
@@ -685,6 +705,10 @@ test "gear presses to -20 degrees and spins a full turn" {
     try std.testing.expectApproxEqAbs(@as(f32, -20.0), icon.gear.pressAngle(150), 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 360.0), icon.gear.spinAngle(650), 0.01);
     try std.testing.expect(icon.gear.spinAngle(300) > 0.0);
+    const spin: icon.gear.State = .{ .spinning = 20 };
+    try std.testing.expect(icon.gear.running(spin, 669, .full));
+    try std.testing.expectEqual(@as(f32, 0), icon.gear.fraction(spin, 670, .full));
+    try std.testing.expectEqual(@as(f32, 0), icon.gear.fraction(spin, 20, .reduced));
 }
 
 test "progress ring and bar loop on their source periods" {

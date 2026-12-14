@@ -1,21 +1,14 @@
-# ui/winui3
+# 启动器的 Windows 页面
 
-Direct2D 手绘的 WinUI 3 / Fluent 风格界面。所有文件都是纯数据 + 自由函数，
-控件不持有渲染器（渲染器作为参数传入绘制函数）。
+启动器的 `winui` 模块负责组装页面和执行命令，[fluent 控件库](fluent.md) 负责绘制和交互规则。页面代码用 `@import("fluent")` 取得控件，不从控件目录导入单个文件。
 
-| 文件 | 用途 | 文档 |
-| --- | --- | --- |
-| tokens.zig | 设计令牌：颜色、字体、圆角、间距、动效 | [tokens.md](tokens.md) |
-| theme.zig | 运行时主题（跟随系统 / 浅色 / 深色 + 强调色） | [theme.md](theme.md) |
-| anim.zig | Fluent 动效时长与缓动曲线 | [anim.md](anim.md) |
-| widgets.zig | 控件视觉：按钮、文本框、导航、开关、进度条等 | [widgets.md](widgets.md) |
-| shell.zig | NavigationView 外壳与五个页面、全部交互状态 | [shell.md](shell.md) |
-| text_field.zig | UTF-8 文本编辑缓冲（可直接单测） | [text_field.md](text_field.md) |
-| logfmt.zig | 日志时间戳解析（可直接单测） | [logfmt.md](logfmt.md) |
-| l10n.zig | 全部界面/命令行文案（zh_cn / en_us） | [l10n.md](l10n.md) |
+| 文件 | 用途 |
+| --- | --- |
+| [shell.zig](shell.md) | 导航项与页面对应关系、历史、输入分发、页面绘制与业务操作 |
+| [layout.zig](../../src/ui/winui3/layout.zig) | 设置卡片分栏、版本与实例的列表和详情布局 |
+| [logfmt.zig](logfmt.md) | 日志时间戳解析 |
+| [l10n.zig](l10n.md) | 界面和命令行中英文文案 |
 
-非 Windows 平台由 `ui/gnome/` 提供占位模块根，见 [docs/linux/root.md](../linux/root.md)。
+调整页面结构时改 `layout.zig` 与相应页面的绘制函数；替换整个外壳可从[独立示例](../../src/ui/examples/fluent.zig)开始，沿用 `fluent` 的导航、边界、输入和动效。标题栏图标由应用传入。
 
-页面懒加载：只有主页在启动时构建；日志缓冲、实例列表、Java 运行时枚举、
-版本 Java 要求、DirectWrite 字体格式都在首次使用时才加载（详见
-[overview.md](../overview.md)）。
+日志环形缓冲、实例列表和 Java 运行时枚举按需加载。非 Windows 平台见 [linux/root](../linux/root.md)。

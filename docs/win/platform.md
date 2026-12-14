@@ -1,21 +1,19 @@
 # platform/win
 
-Win32 平台层——唯一允许接触 Win32/D3D/D2D 的地方，全部通过
+Win32 平台层——唯一允许接触 Win32/D3D11/DirectWrite 的地方，全部通过
 `win32.zig` 里同一份构建期翻译的 C 头访问。
 
 | 文件 | 用途 | 文档 |
 | --- | --- | --- |
-| win32.h / win32.zig | 构建期 translate-c 的 Win32/D2D/D3D 头 | [win32.md](win32.md) |
+| win32.h / win32.zig | 构建期 translate-c 的 Win32/DirectWrite/D3D11 头 | [win32.md](win32.md) |
 | host.zig | 窗口创建、消息泵、D3D11 交换链 + DirectComposition | [host.md](host.md) |
 | dcomp.zig | DirectComposition 接口（手工 vtable 声明） | [dcomp.md](dcomp.md) |
-| d2d.zig | Direct2D/DirectWrite 渲染器（默认） | [d2d.md](d2d.md) |
-| hybrid_painter.zig | CPU/GDI 混合渲染器（可选） | [hybrid_painter.md](hybrid_painter.md) |
-| gdi_text.zig | hybrid 的 GDI 文本后端 | [gdi_text.md](gdi_text.md) |
+| renderer.zig / paint_types.zig | 绘图入口、裁剪、变换、透明图层 | [renderer.md](renderer.md) |
+| gpu.zig / ui.hlsl / compile_shaders.zig | 实例批次、纹理与构建期 DXBC | [renderer.md](renderer.md) |
+| font_set.zig / dwrite.zig / atlas.zig | 字体集合、排版和字形图集 | [renderer.md](renderer.md) |
+| sound.zig | Windows 控件音效读取与异步播放 | [sound.md](sound.md) |
 | system.zig | 亮暗、强调色、Mica、圆角、语言、打开目录 | [system.md](system.md) |
 | mft.zig | 内存有界的只读 NTFS MFT 搜索 | [mft.md](mft.md) |
-
-`root.zig` 按平台选项选择渲染器：`platform_options.hybrid = true` 时用
-`hybrid_painter`，否则用 `d2d`。
 
 `resource.rc` 以 RT_MANIFEST（类型 24）嵌入 `app.manifest`
 （Common Controls 6 + UTF-8 代码页），并嵌入应用图标：

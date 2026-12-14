@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const tokens = @import("tokens.zig");
-const d2d = @import("win32").d2d;
+const draw = @import("win32").renderer;
 const system = @import("win32").system;
 
 pub const Mode = tokens.ThemeMode;
@@ -61,14 +61,14 @@ pub const Theme = struct {
 
     /// Base window fill. Mica would replace this; without a composition
     /// swapchain we paint a Mica-like vertical gradient instead.
-    pub fn backdropTop(self: *const Theme) d2d.Color {
+    pub fn backdropTop(self: *const Theme) draw.Color {
         return color(if (self.isDark())
             self.palette.window_background.scaled(1.06)
         else
             self.palette.window_background.scaled(1.02));
     }
 
-    pub fn backdropBottom(self: *const Theme) d2d.Color {
+    pub fn backdropBottom(self: *const Theme) draw.Color {
         return color(if (self.isDark())
             self.palette.window_background.scaled(0.88)
         else
@@ -77,7 +77,7 @@ pub const Theme = struct {
 
     /// Very-low-opacity scrim laid over DWM Mica: white in light mode, black
     /// in dark mode. Returns the top and bottom stops of the vertical wash.
-    pub fn micaOverlay(self: *const Theme) struct { top: d2d.Color, bottom: d2d.Color } {
+    pub fn micaOverlay(self: *const Theme) struct { top: draw.Color, bottom: draw.Color } {
         return .{
             .top = color(self.palette.mica_overlay_top),
             .bottom = color(self.palette.mica_overlay_bottom),
@@ -85,9 +85,9 @@ pub const Theme = struct {
     }
 };
 
-/// Token colour -> renderer colour. Tokens are 8-bit sRGB with alpha; D2D
+/// Token colour -> renderer colour. Tokens are 8-bit sRGB with alpha; the renderer
 /// wants premultiplied-friendly floats where alpha is separate.
-pub fn color(value: tokens.Rgba) d2d.Color {
+pub fn color(value: tokens.Rgba) draw.Color {
     return .{
         .r = @as(f32, @floatFromInt(value.r)) / 255.0,
         .g = @as(f32, @floatFromInt(value.g)) / 255.0,
@@ -97,7 +97,7 @@ pub fn color(value: tokens.Rgba) d2d.Color {
 }
 
 /// Same colour at a different opacity (used for disabled states).
-pub fn colorAlpha(value: tokens.Rgba, alpha: u8) d2d.Color {
+pub fn colorAlpha(value: tokens.Rgba, alpha: u8) draw.Color {
     return color(value.withAlpha(alpha));
 }
 

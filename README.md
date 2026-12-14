@@ -34,7 +34,7 @@ And I do not want to avoid this, just proving even without those scaffolds we ca
 - PrismLauncher uses Qt, so installation also carries some Qt components, but the author undoubtedly appreciates its lightweight philosophy;
 - CialloMCLauncher uses the Avalonia framework on .NET (yes, you need to install the .NET runtime), and its author uses some tricks to reduce usage on the panel, which the author also somewhat disdains (this kind of score-gaming behavior).
 
-Therefore, this launcher directly calls the APIs provided by each platform, for example, using a hybrid of Direct2D and GDI to render the interface on Windows.
+On Windows, the launcher uses [Direct3D 11 and DirectWrite](docs/win/renderer.md) to draw the interface and DirectComposition to display it over the system backdrop.
 
 **Second, the author hopes that the UI/UX "naturally grows out of the system," rather than sharing one standard across platforms (even though that has the potential to be made more beautiful).
 Therefore, the author hopes to deeply customize each platform's own interface experience:**

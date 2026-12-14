@@ -144,7 +144,7 @@ pub const Accent = struct {
     }
 };
 
-/// The subset of WinUI 3 theme resources this launcher paints with.
+/// WinUI 3 theme resources shared by all controls.
 pub const Palette = struct {
     // Text
     text_primary: Rgba,
@@ -258,7 +258,7 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             .window_background = Rgba.fromHex(0x202020),
             .card_background = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0D },
             .card_background_hover = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x14 },
-            .card_stroke = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x1F },
+            .card_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x19 },
             // Top rim lit by the window's top light, bottom rim receding.
             .card_stroke_top = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x5C },
             .card_stroke_bottom = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x4A },
@@ -290,7 +290,7 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             .accent_stroke_bottom = accent.dark2,
 
             .subtle_hover = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0F },
-            .subtle_pressed = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x08 },
+            .subtle_pressed = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0A },
             .subtle_selected = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x12 },
 
             .layer_fill = Rgba{ .r = 0x3A, .g = 0x3A, .b = 0x3A, .a = 0x4C },
@@ -433,7 +433,7 @@ pub const sizes = struct {
     pub const control_height: f32 = 32;
     pub const button_min_width: f32 = 88;
     pub const nav_item_height: f32 = 36;
-    pub const nav_rail_width: f32 = 220;
+    pub const nav_rail_width: f32 = 320;
     pub const nav_rail_collapsed_width: f32 = 48;
     pub const progress_bar_height: f32 = 4;
     pub const scrollbar_width: f32 = 12;

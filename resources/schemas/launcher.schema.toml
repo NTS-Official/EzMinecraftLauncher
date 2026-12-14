@@ -67,12 +67,9 @@ version = "1.0.0"
         type = "string"
         allowedvalues = ["light", "dark", "system"]
 
-        # Decides the launcher's rendering mode,
-        # "hybrid" is a mode that both uses some Direct2D component and GDI draws,
-        # while the "gdi" is, just pure GDI
-        [types.settings.render_mode]
+        [types.settings.nav_style]
         type = "string"
-        allowedvalues = ["hybrid", "gdi"]
+        allowedvalues = ["left", "top"]
 
         # Controls the logging level of the launcher itself
         #
@@ -121,8 +118,11 @@ version = "1.0.0"
         [elements.settings.theme]
         typeof = "settings.theme"
 
-        [elements.settings.render_mode]
-        typeof = "settings.render_mode"
+        [elements.settings.nav_style]
+        typeof = "settings.nav_style"
+
+        [elements.settings.element_sound]
+        type = "boolean"
 
         # Decides the app whether to use DPI awareness setting,
         # currently only available on Windows

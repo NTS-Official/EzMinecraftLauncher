@@ -9,7 +9,7 @@ DirectComposition 视觉树，这样才能在 Mica 桌面背景上合成。
 const win = try host.Window.create("EzMinecraftLauncher", "启动器", 1280, 800);
 defer win.destroy();
 win.show();
-host.installWindowProc(hwnd, userdata);   // 注册 WndProc（消息分发给 ui 层）
+host.installWindowProc(&windowProc);   // 注册 WndProc（消息分发给 ui 层）
 while (host.pump()) { ... }               // 消息泵，false = 收到 WM_QUIT
 win.requestRedraw();                      // InvalidateRect 封装（跨线程安全）
 ```
@@ -19,32 +19,25 @@ win.requestRedraw();                      // InvalidateRect 封装（跨线程�
   `Clear(alpha 0)` 也看不到 Mica。
 - 尺寸按 PerMonitorV2 DPI 换算；`WM_DPICHANGED` 后由 ui 层重排。
 
-## Composition（合成管线的三件套）
+## Composition
 
 ```zig
 var comp = try host.Composition.init(hwnd, width, height);
 defer comp.deinit();
 ```
 
-初始化路径：
+默认创建硬件 D3D11 设备，创建失败后尝试 WARP。`comp.driver` 表示当前设备。
+合成交换链为双缓冲 BGRA8、预乘 alpha、`FLIP_SEQUENTIAL`。创建时将交换链绑定到
+窗口的 DirectComposition 视觉树并 `Commit`，绘制时直接调用 `try comp.present()`。
 
-```
-D3D11CreateDevice(BGRA 支持)
-  → QueryInterface(IDXGIDevice) → CreateDXGIFactory1
-  → CreateSwapChainForComposition（合成交换链，无 HWND 绑定）
-  → IDCompositionDevice.CreateTargetForHwnd / CreateVisual
-  → SetContent(swapchain) → SetRoot → Commit
-```
+调整大小时，先调用 `renderer.beforeResize(&r)` 解绑并释放旧视图，
+再 `try comp.resize(width, height)` 和 `try renderer.afterResize(&r, &comp)`。
+窗口最小化时暂停绘制。遇到 `error.DeviceLost`，按渲染器、合成对象的顺序释放，
+用当前客户区重建；若连续失败则结束消息循环并记录错误。
 
-- `resize(width, height)`：重建交换链缓冲（`ResizeBuffers`），DComp 视觉不变。
-- `backBufferBitmap(context)`：把后备缓冲包成
-  `ID2D1Bitmap1`（`TARGET | CANNOT_DRAW`）——渲染器 `SetTarget` 画的就是它。
-- `present()`：`Present(1, 0)` + DComp `Commit`。
-- 尺寸上限 8192，超出打印告警并钳制（防止最小化恢复时被异常客户区尺寸
-  骗去分配超大表面）。
+`host.waitForInput(timeout_ms)` 等待消息或超时，`std.math.maxInt(u32)` 表示无限等待。
+背景清成透明色，再由 `theme.micaOverlay()` 叠加渐变。Mica 不可用时绘制不透明背景。
 
-背景清成 alpha 0，Mica 才会透过来；上面叠 86% 不透明度的渐变
-（见 `system.applyBackdrop` 与 ui/theme）。
 ## 图标
 
 窗口类注册时从 exe 资源 `AppIcon`（`resource.rc` 的 `AppIcon ICON

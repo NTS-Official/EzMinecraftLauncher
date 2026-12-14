@@ -24,7 +24,7 @@ _想要赤石的可以来尝试。_
 - PrismLauncher 使用 Qt，因此安装也会携带一些 Qt 的组件，但作者无疑是欣赏其轻量的理念的；
 - CialloMCLauncher 使用 .NET（没错你需要安装 .NET 运行时）的 Avalonia 框架，且其作者使用了一些 trick 来降低面板上的占用，作者也是较为鄙视（这种刷分行为）的。
 
-因此，本启动器直接调用各自平台提供的 API，例如 Windows 上使用 Direct2D 与 GDI 混合绘制界面。
+Windows 版直接用 [Direct3D 11 和 DirectWrite](docs/win/renderer.md) 绘制界面，通过 DirectComposition 叠在系统背景上。
 
 **其次，作者希望 UI/UX 是“自然从系统中生发”的，而不是跨平台共用一套标准（尽管拥有做的更美观的潜力）。
 因此作者希望为不同平台深度定制其自己的界面体验：**

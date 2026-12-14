@@ -13,7 +13,8 @@ language = "zh_cn" # Your language
 
 [settings]
 theme = "system"
-render_mode = "hybrid"
+nav_style = "left"
+element_sound = false
 dpi_awareness = true
 
 # Launcher's log, not related with the game.

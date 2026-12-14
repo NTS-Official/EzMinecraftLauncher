@@ -26,6 +26,7 @@ const io_fs = @import("../base/io_fs.zig");
 pub const schema_version: u32 = 2;
 
 pub const Theme = enum { system, light, dark };
+pub const NavStyle = enum { left, top };
 /// Schema `properties.language` allows `zh_cn`, `zh_tw`, `en_us`,
 /// `zh_cn_gpt`; `system` is this launcher's extension meaning "follow the
 /// platform UI language". `zh_tw` and `zh_cn_gpt` reuse the zh_cn strings
@@ -35,7 +36,6 @@ pub const Language = enum { system, zh_cn, zh_tw, en_us, zh_cn_gpt };
 /// (`DEBUG`, `INFO`, `WARN`, `ERROR`) so the toml strings map directly.
 pub const LogLevel = enum { DEBUG, INFO, WARN, ERROR };
 pub const AuthMode = enum { offline, microsoft, third_party };
-pub const RenderMode = enum { hybrid, gdi };
 
 /// Schema type `u4`: an integer clamped to 0..63 on load.
 pub const max_concurrent_threads = 63;
@@ -51,7 +51,8 @@ pub const Properties = struct {
 
 pub const Settings = struct {
     theme: Theme = .system,
-    render_mode: RenderMode = .hybrid,
+    nav_style: NavStyle = .left,
+    element_sound: bool = false,
     dpi_awareness: bool = true,
     /// Master switch for the launcher's own `launcher.log`; never touches
     /// the game's logs.
@@ -425,9 +426,10 @@ fn emit(writer: *std.Io.Writer, config: Config) !void {
     try writeHeader(writer, "settings");
     try writer.print("theme = ", .{});
     try writeTomlString(writer, @tagName(config.settings.theme));
-    try writer.print("\nrender_mode = ", .{});
-    try writeTomlString(writer, @tagName(config.settings.render_mode));
-    try writer.print("\ndpi_awareness = {}\nlog = {}\nlog_level = ", .{
+    try writer.print("\nnav_style = ", .{});
+    try writeTomlString(writer, @tagName(config.settings.nav_style));
+    try writer.print("\nelement_sound = {}\ndpi_awareness = {}\nlog = {}\nlog_level = ", .{
+        config.settings.element_sound,
         config.settings.dpi_awareness,
         config.settings.log,
     });
@@ -490,6 +492,46 @@ fn tempConfigPath(allocator: std.mem.Allocator, dir: io_fs.Dir) ![]u8 {
     return std.fs.path.join(allocator, &.{ real, "launcher.toml" });
 }
 
+test "legacy render modes are ignored and omitted when saved" {
+    const a = testing.allocator;
+    const documents = [_][]const u8{
+        "[settings]\nrender_mode = \"hybrid\"\ntheme = \"dark\"\nlog = false\n[jvm]\nmem = 4096\n",
+        "[settings]\nrender_mode = \"gdi\"\ntheme = \"dark\"\nlog = false\n[jvm]\nmem = 4096\n",
+    };
+    for (documents) |document| {
+        var config = try parseInto(a, document);
+        defer config.deinit(a);
+        try testing.expectEqual(Theme.dark, config.settings.theme);
+        try testing.expect(!config.settings.log);
+        try testing.expectEqual(@as(@TypeOf(config.jvm.mem), 4096), config.jvm.mem);
+
+        var text = std.Io.Writer.Allocating.init(a);
+        defer text.deinit();
+        try emit(&text.writer, config);
+        try testing.expect(std.mem.find(u8, text.written(), "render_mode") == null);
+        var reloaded = try parseInto(a, text.written());
+        defer reloaded.deinit(a);
+        try testing.expectEqual(Theme.dark, reloaded.settings.theme);
+        try testing.expect(!reloaded.settings.log);
+        try testing.expectEqual(@as(@TypeOf(reloaded.jvm.mem), 4096), reloaded.jvm.mem);
+    }
+}
+
+test "navigation and sound settings default for older configurations" {
+    var config = try parseInto(testing.allocator, "[settings]\ntheme = \"dark\"\n");
+    defer config.deinit(testing.allocator);
+    try testing.expectEqual(NavStyle.left, config.settings.nav_style);
+    try testing.expect(!config.settings.element_sound);
+
+    var output = std.Io.Writer.Allocating.init(testing.allocator);
+    defer output.deinit();
+    try emit(&output.writer, config);
+    var reloaded = try parseInto(testing.allocator, output.written());
+    defer reloaded.deinit(testing.allocator);
+    try testing.expectEqual(NavStyle.left, reloaded.settings.nav_style);
+    try testing.expect(!reloaded.settings.element_sound);
+}
+
 test "defaults allocate every owned string" {
     const a = testing.allocator;
     var config = try Config.defaults(a);
@@ -520,6 +562,8 @@ test "save then load round-trips values" {
     original.auth.offline_usernames = try dupeList(a, &.{ "TestUser", "Second" });
     original.jvm.mem = 4096;
     original.settings.theme = .dark;
+    original.settings.nav_style = .top;
+    original.settings.element_sound = true;
     original.settings.dpi_awareness = false;
     original.settings.log = false;
     original.settings.log_level = .ERROR;
@@ -539,6 +583,8 @@ test "save then load round-trips values" {
     try testing.expectEqualStrings("-XX:+UseG1GC", loaded.jvm.custom_args);
     try testing.expectEqual(@as(u32, 4096), loaded.jvm.mem);
     try testing.expectEqual(Theme.dark, loaded.settings.theme);
+    try testing.expectEqual(NavStyle.top, loaded.settings.nav_style);
+    try testing.expect(loaded.settings.element_sound);
     try testing.expect(!loaded.settings.dpi_awareness);
     try testing.expectEqual(Language.en_us, loaded.properties.language);
     try testing.expect(!loaded.settings.log);

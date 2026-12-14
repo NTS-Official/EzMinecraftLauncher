@@ -1,15 +1,25 @@
 //! Module root for the win32 platform layer: the owned composition window,
-//! Direct2D rendering on its swapchain, DirectComposition bindings and system
+//! D3D11 rendering on its swapchain, DirectComposition bindings and system
 //! integration (theme, accent, backdrop, dark title bar).
 
 pub const win32 = @import("win32.zig");
 pub const dcomp = @import("dcomp.zig");
 pub const host = @import("host.zig");
-pub const d2d = if (@import("platform_options").hybrid)
-    @import("hybrid_painter.zig")
-else
-    @import("d2d.zig");
-/// GDI text backend for the hybrid painter (harmless in the D2D build).
-pub const gdi_text = @import("gdi_text.zig");
+pub const renderer = @import("renderer.zig");
+pub const renderer_test = if (@import("builtin").is_test) @import("renderer_test.zig") else struct {};
 pub const system = @import("system.zig");
 pub const mft = @import("mft.zig");
+pub const sound = @import("sound.zig");
+
+test {
+    _ = host;
+    _ = sound;
+    _ = dcomp;
+    _ = renderer;
+    _ = @import("renderer_test.zig");
+    _ = @import("gpu.zig");
+    _ = @import("paint_types.zig");
+    _ = @import("font_set.zig");
+    _ = @import("dwrite.zig");
+    _ = @import("atlas.zig");
+}

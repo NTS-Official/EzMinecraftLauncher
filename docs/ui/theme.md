@@ -1,23 +1,13 @@
-# ui/winui3/theme.zig
-
-运行时主题状态：模式（跟随系统 / 浅色 / 深色）、强调色、Mica 背景的两层渐变。
+# ui/fluent/theme.zig
 
 ```zig
-var theme = tokens_theme.Theme.init(.{ .mode = .system, .accent = accent_rgb });
-defer theme.deinit();
-theme.setRequest(.{ .mode = .light, .accent = 0xC50F1F });   // 设置页改动
-if (theme.isDark()) { ... }                                  // 绘制分支
-const overlay = theme.micaOverlay();                         // 顶层/底层渐变色
+const ui = @import("fluent");
+var theme = ui.theme.Theme.init(.system);
+theme.setRequest(.light);
+const overlay = theme.micaOverlay();
+const foreground = ui.theme.color(theme.palette.text_primary);
 ```
 
-- `Request{ mode, accent }`：用户在设置页选择的主题与强调色
-  （`mode = .system` 表示跟随系统）。
-- `Theme.init(request)` / `refresh()`：`refresh` 重新读取系统亮暗与强调色
-  （跟随系统模式下每次调用重查）。
-- `isDark()`：当前生效的是深色吗。
-- `backdropTop()` / `backdropBottom()`：Mica 之上叠加的两层渐变
-  （约 86% 不透明度——全强度透传会冲掉文字对比度）。
-- `micaOverlay()`：一次性取 `{ top, bottom }` 两个颜色。
+`Request` 可取 `.system`、`.light`、`.dark`。`Theme.init` 读取系统亮暗模式和强调色，`setRequest` 切换选择，`refresh()` 在系统设置变化后重读。`isDark()` 返回实际生效的模式。主题是值，不用释放。
 
-`tokens.Rgba` → `d2d.Color` 的转换也在这里（`color` / `colorAlpha`），
-绘制代码统一经过这层取色。
+有 DWM Mica 时把 `micaOverlay()` 的 `top` / `bottom` 画到透明背景上；没有系统背景时用 `backdropTop()` / `backdropBottom()` 画不透明渐变。`ui.theme.color` 和 `colorAlpha` 把 [tokens](tokens.md) 的颜色转成 `ui.draw.Color`。

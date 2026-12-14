@@ -1,5 +1,4 @@
-//! Application shell: a WinUI 3-style NavigationView with four pages
-//! (主页 / 实例 / 设置 / 日志), hand-painted with Direct2D.
+//! Windows launcher pages hosted by the standalone Fluent controls.
 //!
 //! The shell owns the window, the theme, the config, the logger and the launch
 //! worker. Pages only describe their own layout through `pushHit`, so input
@@ -7,16 +6,21 @@
 //! paint, and `activate` runs the matching command.
 
 const std = @import("std");
-const d2d = @import("win32").d2d;
-const host = @import("win32").host;
+const ui = @import("fluent");
+const draw = ui.draw;
+const nav = ui.navigation;
+const title_bar = ui.title_bar;
+const frame = ui.frame;
+const feedback = ui.feedback;
+const layouts = @import("layout.zig");
+const host = ui.host;
 const system = @import("win32").system;
 const mft = @import("win32").mft;
-const gdi_text = @import("win32").gdi_text;
-const c = d2d.c;
-const tokens = @import("tokens.zig");
-const theme_mod = @import("theme.zig");
-const widgets = @import("widgets.zig");
-const anim = @import("anim.zig");
+const c = host.c;
+const tokens = ui.tokens;
+const theme_mod = ui.theme;
+const widgets = ui.widgets;
+const anim = ui.anim;
 const l10n = @import("l10n.zig");
 const mcl = @import("emcl");
 
@@ -26,22 +30,20 @@ const paths = mcl.paths;
 const pipeline = mcl.pipeline;
 const java_mod = mcl.java;
 
-const Color = d2d.Color;
-const Rect = d2d.Rect;
+const Color = draw.Color;
+const Rect = draw.Rect;
 const Theme = theme_mod.Theme;
 
-/// App icon as a raw 64x64 BGRA8 image (opaque), generated from
+/// App icon as a raw 64x64 BGRA8 image (straight alpha), generated from
 /// resources/icon.png; drawn in the title bar with the rounded-corner tile.
 const app_logo_bgra = @embedFile("assets/app_logo_64.bgra");
-const app_logo_width: u32 = 64;
-const app_logo_height: u32 = 64;
 
 pub const Page = enum {
     home,
     versions,
     instances,
-    settings,
     logs,
+    settings,
 
     fn title(self: Page, lang: l10n.Lang) []const u8 {
         return switch (self) {
@@ -89,7 +91,7 @@ fn resolveLang(request: config_mod.Language) l10n.Lang {
     };
 }
 
-const nav_pages = [_]Page{ .home, .versions, .instances, .logs };
+const nav_pages = std.enums.values(Page);
 /// WinUI NavigationView pins settings to the pane footer, outside the scrollable list.
 const footer_page: Page = .settings;
 
@@ -101,6 +103,12 @@ const Hit = union(enum) {
     cap_max,
     cap_close,
     nav: Page,
+    nav_more,
+    nav_style,
+    element_sound,
+    dismiss_pane,
+    pane,
+    scroll_bar: ScrollTarget,
     launch,
     cancel,
     username,
@@ -147,10 +155,7 @@ const Hit = union(enum) {
     dismiss,
 };
 
-const HitRect = struct {
-    rect: Rect,
-    hit: Hit,
-};
+const HitRect = ui.input.Target(Hit);
 
 const Focus = union(enum) {
     none,
@@ -165,6 +170,8 @@ const Focus = union(enum) {
 /// Which ComboBox flyout (if any) is open.
 const Flyout = union(enum) {
     none,
+    nav_style,
+    nav_more,
     /// Home: 游戏版本 picker.
     version,
     /// Settings: 全局 Java runtime picker.
@@ -175,7 +182,7 @@ const Flyout = union(enum) {
 
 // ------------------------------------------------------------------ text field
 
-const TextField = @import("text_field.zig").TextField;
+const TextField = ui.text_field.TextField;
 const logfmt = @import("logfmt.zig");
 
 // --------------------------------------------------------------------- log ring
@@ -195,7 +202,9 @@ const LogRing = struct {
         defer self.mutex.unlock();
 
         const index = (self.head + self.count) % max_lines;
-        const n = @min(line.len, line_len);
+        // A multi-byte log character can straddle the fixed row boundary.
+        var n = @min(line.len, line_len);
+        while (n > 0 and n < line.len and line[n] & 0xc0 == 0x80) n -= 1;
         @memcpy(self.buf[index][0..n], line[0..n]);
         self.lens[index] = @intCast(n);
 
@@ -607,6 +616,328 @@ fn pollMftSearch(app: *App) void {
 
 var g_app: ?*App = null;
 
+fn logSoundFailure(app: *App, failure: ?feedback.Failure) void {
+    if (failure) |f| app.logger.log(.warn, "sound", "控件音效 {s}: {s}", .{ @tagName(f.cue), @errorName(f.reason) });
+}
+
+fn focusStep(app: *App, step: ui.input.Step) void {
+    const target = ui.input.traverse(Hit, app.hits.items, app.keyboard, step) orelse return;
+    if (app.focus != .none) app.commitField(app.focus);
+    app.keyboard = target.hit;
+    app.setFocus(switch (target.hit) {
+        inline .username, .game_root, .memory, .instance_name, .instance_jvm, .jvm_args => |_, tag| @unionInit(Focus, @tagName(tag), {}),
+        else => .none,
+    });
+    if (app.focusedField()) |field| field.caret = field.len;
+    if (target.clip) |clip| {
+        const scroll = &app.scrolls[@backingInt(app.page)];
+        const start = scroll.offset + (target.rect.y - clip.rect.y) / app.scale;
+        scroll.offset = frame.reveal(scroll.*, start, target.rect.h / app.scale);
+    }
+    feedback.request(&app.sounds, .focus);
+    app.invalidate();
+}
+
+const ScrollTarget = enum { page, list };
+const ScrollRegion = struct {
+    rail: frame.Rail = .{},
+    bar: ?frame.Bar = null,
+    viewport: ?Rect = null,
+};
+const ScrollDrag = struct { target: ScrollTarget, grab: frame.Grab };
+
+fn paintScrollBar(app: *App, target: ScrollTarget, track: Rect, view: frame.Scroll) void {
+    const region = &app.regions[@backingInt(target)];
+    const bar = frame.scrollBar(track, view, .{ .scale = app.scale, .expansion = region.rail.expand.value(nowMs()) }) orelse return;
+    widgets.scrollbar(&app.renderer, &app.theme, bar);
+    if (app.hit_suppressed) return;
+    region.viewport = if (app.hit_clip) |clip| draw.intersection(track, clip) else track;
+    region.bar = bar;
+    app.pushHit(bar.zone, .{ .scroll_bar = target });
+}
+
+/// Page offsets use DIPs. Row lists use absolute indices; logs are anchored to the newest entry.
+fn setScrollOffset(app: *App, target: ScrollTarget, offset: f32) void {
+    const region = &app.regions[@backingInt(target)];
+    const bar = region.bar orelse return;
+    const clamped = std.math.clamp(offset, 0, bar.view.limit);
+    switch (target) {
+        .page => app.scrolls[@backingInt(app.page)].offset = clamped,
+        .list => switch (app.page) {
+            .versions, .instances => app.first_rows[@backingInt(app.page)] = @intFromFloat(@round(clamped)),
+            .logs => {
+                app.log_scroll = @intFromFloat(@round(bar.view.limit - clamped));
+                app.log_autoscroll = app.log_scroll == 0;
+                app.autoscroll_tween.set(if (app.log_autoscroll) 1 else 0);
+            },
+            .home, .settings => return,
+        },
+    }
+    _ = frame.advanceRail(&region.rail, .scroll, nowMs(), app.motion_mode);
+    app.hot = null;
+    app.invalidate();
+}
+
+fn scrollBy(app: *App, target: ScrollTarget, distance: f32) bool {
+    const region = &app.regions[@backingInt(target)];
+    const bar = region.bar orelse return false;
+    const pos = switch (target) {
+        .page => app.scrolls[@backingInt(app.page)].offset,
+        .list => if (app.page == .logs) bar.view.limit - @as(f32, @floatFromInt(app.log_scroll)) else @as(f32, @floatFromInt(app.first_rows[@backingInt(app.page)])),
+    };
+    const wanted = std.math.clamp(pos + distance, 0, bar.view.limit);
+    if (pos == wanted) return false;
+    setScrollOffset(app, target, wanted);
+    return true;
+}
+
+fn releaseScrollDrag(app: *App) void {
+    if (app.scroll_drag == null) return;
+    app.scroll_drag = null;
+    if (c.GetCapture() == app.hwnd) _ = c.ReleaseCapture();
+    app.invalidate();
+}
+
+fn flyoutKey(app: *App, vk: usize) void {
+    if (app.flyout_tween.to == 0) return;
+    const count = app.flyoutCount();
+    if (count == 0 or vk == c.VK_ESCAPE or vk == c.VK_TAB) {
+        app.closeFlyout();
+        app.invalidate();
+        return;
+    }
+    const cursor = app.flyout_cursor orelse app.flyout_first;
+    const next = switch (vk) {
+        c.VK_RETURN, c.VK_SPACE => return app.commitFlyout(cursor),
+        c.VK_UP => cursor -| 1,
+        c.VK_DOWN => @min(count - 1, cursor + 1),
+        c.VK_HOME => 0,
+        c.VK_END => count - 1,
+        else => return,
+    };
+    if (app.keyboard == null) app.keyboard = switch (app.flyout) {
+        .nav_style => .nav_style,
+        .nav_more => .nav_more,
+        .version => .version,
+        .java => .java_pick,
+        .instance_java => .instance_java_pick,
+        .none => return,
+    };
+    if (next != cursor) feedback.request(&app.sounds, .focus);
+    app.flyout_cursor = next;
+    app.invalidate();
+}
+
+const Choice = struct { key: l10n.Key, hit: Hit };
+const ChoiceRow = struct { label: l10n.Key, label_width: f32, rect: Rect, selected: Hit };
+
+fn paintChoices(app: *App, row: ChoiceRow, entries: anytype) void {
+    const u = app.scale;
+    const area = row.rect;
+    const label: Rect = .{ .x = area.x, .y = area.y, .w = row.label_width, .h = area.h };
+    app.formLabel(&app.renderer, label, l10n.text(app.lang, row.label), u);
+    var choices: [entries.len]widgets.RadioChoice = undefined;
+    for (&choices, entries) |*choice, entry| {
+        choice.* = .{ .label = l10n.text(app.lang, entry.key), .selected = App.sameHit(row.selected, entry.hit), .state = .{
+            .hovered = App.sameHit(app.hot, entry.hit),
+            .pressed = App.sameHit(app.pressed, entry.hit),
+        } };
+    }
+    widgets.radioRow(&app.renderer, &app.theme, .{ .x = label.right(), .y = area.y, .w = area.w - label.w, .h = area.h }, &choices, u);
+    for (choices, entries) |choice, entry| app.pushHit(choice.rect, entry.hit);
+}
+
+fn captionButton(hit: ?Hit) ?title_bar.Button {
+    return switch (hit orelse return null) {
+        .back => .back,
+        .hamburger => .hamburger,
+        .cap_min => .minimize,
+        .cap_max => .maximize,
+        .cap_close => .close,
+        else => null,
+    };
+}
+
+fn menuIndex(hit: ?Hit) ?usize {
+    return switch (hit orelse return null) {
+        .nav => |page| @backingInt(page),
+        else => null,
+    };
+}
+
+/// Maps application destinations and commands to the shared controls. No control owns a Page.
+fn paintShell(app: *App, size: App.Size, now: i64) void {
+    const u = app.scale;
+    const r = &app.renderer;
+    const style: nav.Style = switch (app.config.settings.nav_style) {
+        .left => .left,
+        .top => .top,
+    };
+    const bar = title_bar.paint(r, &app.theme, &app.title_state, .{
+        .title = "EzMinecraftLauncher",
+        .logo = app_logo_bgra,
+        .width = size.w,
+        .scale = u,
+        .back = app.history.items.len > 0,
+        .hamburger = style == .left,
+        .active = app.active,
+        .maximized = app.maximized,
+        .motion = app.motion_mode,
+        .now_ms = now,
+        .hot = captionButton(app.hot),
+        .pressed = captionButton(app.pressed),
+    });
+    for (bar.targets[0..bar.count]) |target| app.pushHit(target.rect, switch (target.button) {
+        .back => .back,
+        .hamburger => .hamburger,
+        .minimize => .cap_min,
+        .maximize => .cap_max,
+        .close => .cap_close,
+    });
+    if (app.menu_scale != u or app.menu_lang != app.lang) {
+        for (nav_pages, &app.menu) |page, *item| {
+            item.* = .{ .label = page.title(app.lang), .icon = page.icon(), .role = if (page == footer_page) .footer else .primary };
+        }
+        app.menu_lang = app.lang;
+        app.menu_scale = u;
+        nav.measure(r, &app.menu, u);
+    }
+    app.menu[@backingInt(footer_page)].spin = anim.icon.gear.fraction(app.gear, now, app.motion_mode);
+    const top = @round(title_bar.height * u);
+    const bounds = Rect{ .x = 0, .y = top, .w = size.w, .h = @max(0, size.h - top) };
+    const layout = nav.arrange(&app.navigation, .{
+        .bounds = bounds,
+        .scale = u,
+        .style = style,
+        .selected = @backingInt(app.page),
+        .now_ms = now,
+        .motion = app.motion_mode,
+    }, &app.menu);
+    paintPageFrame(app, layout.surface, now);
+    var buf: [64]u8 = undefined;
+    nav.paint(r, &app.theme, &app.navigation, .{
+        .items = &app.menu,
+        .layout = layout,
+        .now_ms = now,
+        .hovered = menuIndex(app.hot),
+        .pressed = menuIndex(app.pressed),
+        .focused = menuIndex(app.keyboard),
+        .more = .{ .hovered = App.sameHit(app.hot, .nav_more), .pressed = App.sameHit(app.pressed, .nav_more), .focused = App.sameHit(app.keyboard, .nav_more) },
+        .footer_note = l10n.footerInstalled(&buf, app.lang, app.version_ids.items.len),
+    });
+    if (!app.flyoutOpen() and app.pressed == null) {
+        const target: ?nav.Hint = if (app.hover_tip) |hit| switch (hit) {
+            .nav => |page| .{ .item = @backingInt(page) },
+            .nav_more => .{ .more = l10n.text(app.lang, .nav_more) },
+            else => null,
+        } else null;
+        if (target) |key| {
+            if (nav.hint(layout, &app.menu, key)) |tip| ui.flyout.paintTip(r, &app.theme, tip, bounds, u);
+        }
+    }
+    if (nav.isOverlayOpen(&app.navigation) or layout.overlay) {
+        app.pushHit(bounds, .dismiss_pane);
+        app.pushHit(layout.pane, .pane);
+    }
+    app.more_rect = layout.more;
+    if (layout.overlay and !nav.isOverlayOpen(&app.navigation)) return;
+    for (nav_pages, &app.menu) |page, item| {
+        if (page == footer_page) {
+            if (layout.more) |rect| app.pushHit(rect, .nav_more);
+        }
+        const rect = item.rect orelse continue;
+        app.pushHit(rect, .{ .nav = page });
+    }
+}
+
+fn paintPageFrame(app: *App, surface: frame.Surface, now: i64) void {
+    const u = app.scale;
+    const r = &app.renderer;
+    const p = &app.theme.palette;
+    const visible = surface.inner.rect;
+    if (visible.w <= 0 or visible.h <= 0) return;
+    frame.begin(r, &app.theme, surface);
+    defer frame.end(r);
+    const motion = frame.sample(app.transition, now, app.motion_mode);
+    if (motion.phase == .settled) {
+        app.transition = null;
+        app.transition_from = null;
+    }
+    if (motion.alpha <= 0.002) return;
+    const fading = motion.alpha < 1;
+    if (fading) draw.pushOpacity(r, motion.alpha);
+    defer if (fading) draw.popOpacity(r);
+    const outgoing = motion.phase == .outgoing;
+    const page = if (outgoing) app.transition_from orelse return else app.page;
+    const padding = if (visible.w < 600 * u) 16 * u else 24 * u;
+    var content = visible.inset(padding);
+    content.y += motion.offset * u;
+    if (content.w <= 0 or content.h <= 56 * u) return;
+    const title = Rect{ .x = content.x, .y = content.y + 4 * u, .w = content.w * 0.5, .h = 44 * u };
+    widgets.label(r, &app.theme, title, page.title(app.lang), tokens.typography.title, theme_mod.color(p.text_primary), u, .left);
+    if (content.w >= 440 * u) {
+        const sub = Rect{ .x = title.right(), .y = title.y, .w = title.w, .h = title.h };
+        widgets.label(r, &app.theme, sub, page.subtitle(app.lang), tokens.typography.body, theme_mod.color(p.text_tertiary), u, .right);
+    }
+    var body = Rect{ .x = content.x, .y = content.y + 56 * u, .w = content.w, .h = content.h - 56 * u };
+    const extent = switch (page) {
+        .home => 376 * u,
+        .versions, .instances => layouts.masterDetail(body, u).extent,
+        .settings => layouts.settings(body, u).extent,
+        .logs => 180 * u,
+    };
+    const scroll = &app.scrolls[@backingInt(page)];
+    scroll.* = frame.scroll(scroll.offset, body.h / u, extent / u);
+    const viewport = Rect{ .x = visible.x, .y = body.y - 2 * u, .w = visible.w, .h = body.h + 4 * u };
+    const clip = draw.intersection(viewport, visible);
+    body.y -= scroll.offset * u;
+    body.h = @max(body.h, extent);
+    {
+        app.hit_suppressed = outgoing;
+        app.hit_clip = clip;
+        defer {
+            app.hit_suppressed = false;
+            app.hit_clip = null;
+        }
+        draw.pushClip(r, clip);
+        defer draw.popClip(r);
+        app.paintPage(page, u, body);
+    }
+    const track = Rect{ .x = viewport.right() - 16 * u, .y = viewport.y, .w = 14 * u, .h = viewport.h };
+    if (outgoing) {
+        if (frame.scrollBar(track, scroll.*, .{ .scale = u })) |bar| widgets.scrollbar(r, &app.theme, bar);
+    } else paintScrollBar(app, .page, track, scroll.*);
+}
+
+/// Mutate history only for a real navigation, never for a layout/style change.
+fn navigate(app: *App, page: Page, direction: frame.Direction) void {
+    const now = nowMs();
+    const previous = app.page;
+    releaseScrollDrag(app);
+    if (page == footer_page) app.gear = .{ .spinning = now };
+    if (nav.isOverlayOpen(&app.navigation)) nav.toggle(&app.navigation, now, app.motion_mode);
+    app.setFocus(.none);
+    app.invalidate();
+    if (page == previous) return;
+    if (direction == .forward) {
+        if (app.history.items.len >= 64) _ = app.history.orderedRemove(0);
+        app.history.append(app.allocator, previous) catch |err| {
+            app.logger.log(.err, "ui", "无法保存导航历史: {s}", .{@errorName(err)});
+            return;
+        };
+    }
+    app.page = page;
+    app.transition_from = previous;
+    app.transition = .{ .direction = direction, .start_ms = now };
+    if (app.keyboard != null) app.keyboard = .{ .nav = page };
+    switch (page) {
+        .settings => app.ensureRuntimes(),
+        .instances => app.ensureInstances(),
+        .logs => app.ensureLogRing(),
+        .home, .versions => {},
+    }
+}
+
 pub const App = struct {
     allocator: std.mem.Allocator,
     dirs: paths.GameDirs,
@@ -621,9 +952,19 @@ pub const App = struct {
     /// the platform's user default UI language at startup.
     lang: l10n.Lang = .zh_cn,
 
-    // Window chrome (WinUI Gallery style): a custom top bar replaces the
-    // system caption, and the hamburger collapses the nav pane to icons.
-    nav_expanded: bool = true,
+    title_state: title_bar.State = .{},
+    navigation: nav.State = .{},
+    menu: [nav_pages.len]nav.Item = undefined,
+    menu_scale: f32 = 0,
+    menu_lang: ?l10n.Lang = null,
+    more_rect: ?Rect = null,
+    nav_style_rect: Rect = undefined,
+    sounds: feedback.State = .{},
+    keyboard: ?Hit = null,
+    hit_clip: ?Rect = null,
+    scrolls: [nav_pages.len]frame.Scroll = @splat(.{}),
+    flyout_cursor: ?usize = null,
+    flyout_first: usize = 0,
     /// Window is the foreground window: the top border and title follow.
     active: bool = true,
     maximized: bool = false,
@@ -633,6 +974,7 @@ pub const App = struct {
     // interaction
     hits: std.ArrayListUnmanaged(HitRect) = .empty,
     hot: ?Hit = null,
+    hover_tip: ?Hit = null,
     pressed: ?Hit = null,
     focus: Focus = .none,
     caret_on: bool = true,
@@ -642,39 +984,10 @@ pub const App = struct {
 
     // motion: each animated value rides its own tween; a settled tween costs
     // nothing, so only active ones keep the frame loop invalidating.
-    /// Nav pane width, 0 = compact (icons) .. 1 = expanded (labels).
-    nav_tween: anim.Tween = .{ .from = 1, .to = 1 },
-    /// Selection indicator. WinUI keeps two bars per transition: the outgoing
-    /// one travels from the old row to the new one while fading, the incoming
-    /// one travels the same distance and stays opaque (NavigationView.cpp
-    /// PlayIndicatorAnimations). Both read the same 600ms clock.
-    indicator_anchor: f32 = 0,
-    indicator_from: f32 = 0,
-    indicator_to: f32 = 0,
-    indicator_start_ms: i64 = 0,
-    indicator_active: bool = false,
-    indicator_seeded: bool = false,
     motion_was_running: bool = false,
-    /// AnimatedSettingsVisualSource: pressing the gear winds it -20 degrees over
-    /// 150ms; activating the settings page then spins it from -20 to 360 over
-    /// 650ms, after which it hard-resets to 0 (invisible on a 6-toothed ring).
-    gear_pressed: bool = false,
-    gear_press_start_ms: i64 = 0,
-    gear_spin_start_ms: i64 = 0,
-    gear_spinning: bool = false,
-    /// Press/release animation state of the AnimatedIcon hamburger. WinUI drives
-    /// it from visual-state transitions: press squashes the bars over 150ms,
-    /// release lets them bounce past the resting length over 316.7ms.
-    burger_anim: enum { none, pressing, releasing } = .none,
-    burger_start_ms: i64 = 0,
-    burger_from: f32 = anim.icon.hamburger.rest_length,
-    /// Content entrance on page switches: the outgoing page fades out over
-    /// 150ms, the incoming one stays hidden for those 150ms and then fades in
-    /// while sliding up 140 DIP (WinUI Frame EntranceNavigationTransitionInfo).
+    gear: anim.icon.gear.State = .idle,
     transition_from: ?Page = null,
-    transition_start_ms: i64 = 0,
-    transition_back: bool = false,
-    transition_active: bool = false,
+    transition: ?frame.Transition = null,
     /// Set while the outgoing page is re-painted; keeps its hit rects out of
     /// the input map during the 150ms hand-over.
     hit_suppressed: bool = false,
@@ -682,16 +995,12 @@ pub const App = struct {
     motion_mode: anim.Mode = .full,
     /// Pointer position in client pixels; WinUI's ScrollBar expands only while
     /// the pointer is over its 12px rail and after a 400ms hover delay.
-    pointer: d2d.Point = .{ .x = -1, .y = -1 },
-    scroll_zone: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
-    scroll_hovered: bool = false,
-    scroll_hover_at: i64 = 0,
-    scroll_left_at: i64 = 0,
-    /// Expanded until this timestamp after a wheel/drag scroll (2s idle).
-    scroll_show_until_ms: i64 = 0,
-    scroll_expand_tween: anim.Tween = .{ .from = 0, .to = 0 },
+    pointer: draw.Point = .{ .x = -1, .y = -1 },
+    regions: [std.enums.values(ScrollTarget).len]ScrollRegion = @splat(.{}),
+    scroll_drag: ?ScrollDrag = null,
+    first_rows: [nav_pages.len]usize = @splat(0),
     /// Focus underline growth on the focused field.
-    focus_tween: anim.Tween = .{ .from = 1, .to = 1 },
+    focus_tween: anim.Tween = .{ .from = 0, .to = 0 },
     /// 自动滚动 toggle knob.
     autoscroll_tween: anim.Tween = .{ .from = 1, .to = 1 },
     toggle_size_tween: anim.Tween = .{ .from = 0, .to = 0 },
@@ -762,16 +1071,12 @@ pub const App = struct {
     /// Owned window + D3D11/DirectComposition surface. The renderer paints into
     /// its swapchain, so the two live and die together.
     composition: host.Composition = undefined,
-    has_composition: bool = false,
-    renderer: d2d.Renderer = undefined,
+    renderer: draw.Renderer = undefined,
     has_renderer: bool = false,
-    /// GDI text backend for the hybrid painter (unused in the D2D build).
-    hybrid_text: gdi_text.Backend = .{},
+    recovering_device: bool = false,
     dirty: bool = true,
     scale: f32 = 1,
     mica: bool = false,
-    layout_width: f32 = 0,
-    layout_height: f32 = 0,
     memory_label_buf: [24]u8 = undefined,
     java_line_buf: [96]u8 = undefined,
 
@@ -784,62 +1089,79 @@ pub const App = struct {
     java_pick_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     instance_java_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
 
-    const design_width: f32 = 1000;
+    const design_width: f32 = (nav.Dimensions{}).expanded_at;
     const design_height: f32 = 680;
-    const nav_width: f32 = 220;
-    /// WinUI NavigationView compact pane: icons only, no labels.
-    const compact_nav_width: f32 = 56;
-    /// The custom top bar replaces the system caption entirely.
-    const titlebar_height: f32 = 48;
-    /// WinUI caption buttons are 46 DIP wide and span the top bar's height.
-    const caption_button_width: f32 = 46;
-
     // ------------------------------------------------------------------- lifecycle
 
     fn launcherDir(allocator: std.mem.Allocator) ![]u8 {
         return mcl.paths.launcherDataDirForSelf(allocator);
     }
 
-    /// Keeps the swapchain buffers in step with the client area. The render target
-    /// holds a reference to the old back buffer, so it has to be released while the
-    /// buffer still exists.
-    fn syncSurfaceSize(self: *App) void {
-        if (!self.has_composition) return;
+    fn createSurface(self: *App) !void {
         const size = self.clientSize();
-        const w: u32 = @intFromFloat(@max(size.w, 1));
-        const h: u32 = @intFromFloat(@max(size.h, 1));
-        if (w == self.composition.width and h == self.composition.height) return;
-
-        if (self.has_renderer) self.renderer.beforeResize();
-        self.composition.resize(w, h) catch |err| {
-            self.logger.log(.warn, "app", "调整交换链失败: {s}", .{@errorName(err)});
-            return;
-        };
-        if (self.has_renderer) self.renderer.afterResize();
+        self.composition = try host.Composition.init(self.hwnd, @intFromFloat(size.w), @intFromFloat(size.h));
+        errdefer self.composition.deinit();
+        self.renderer = try draw.init(&self.composition);
+        self.has_renderer = true;
     }
 
-    fn navWidth(self: *const App) f32 {
-        // Eased like WinUI's NavigationView pane motion: decelerate opening,
-        // accelerate closing.
-        const p = self.nav_tween.value(nowMs());
-        return App.compact_nav_width + (App.nav_width - App.compact_nav_width) * p;
+    fn releaseSurface(self: *App) void {
+        if (!self.has_renderer) return;
+        self.has_renderer = false;
+        draw.deinit(&self.renderer);
+        self.composition.deinit();
+    }
+
+    fn recoverSurface(self: *App, err: anyerror) void {
+        self.logger.log(.err, "app", "D3D11 绘制失败: {s}", .{@errorName(err)});
+        // Retry one lost device, not an endless series of failed Presents.
+        if (err != error.DeviceLost or self.recovering_device) {
+            c.PostQuitMessage(1);
+            return;
+        }
+        self.recovering_device = true;
+        self.releaseSurface();
+        self.createSurface() catch |init_error| {
+            self.logger.log(.err, "app", "重建设备失败: {s}", .{@errorName(init_error)});
+            c.PostQuitMessage(1);
+            return;
+        };
+        self.invalidate();
+    }
+
+    fn syncSurfaceSize(self: *App) void {
+        if (!self.has_renderer or self.minimized) return;
+        const size = self.clientSize();
+        const w: u32 = @intFromFloat(size.w);
+        const h: u32 = @intFromFloat(size.h);
+        if (w == self.composition.width and h == self.composition.height) return;
+        draw.beforeResize(&self.renderer);
+        self.composition.resize(w, h) catch |err| return self.recoverSurface(err);
+        draw.afterResize(&self.renderer, &self.composition) catch |err| self.recoverSurface(err);
     }
 
     // ------------------------------------------------------------------ motion
 
-    /// Sets keyboard focus, restarting the focus-underline tween from its
-    /// current position (WinUI's focus underline grows in / shrinks out).
     fn setFocus(self: *App, focus: Focus) void {
-        const now_ms = nowMs();
-        const from = self.focus_tween.value(now_ms);
-        const same = std.meta.eql(self.focus, focus);
+        const changed = !std.meta.eql(self.focus, focus);
         self.focus = focus;
-        if (same) return;
-        if (focus == .none) {
-            self.focus_tween.begin(now_ms, from, 0, anim.fast_ms, .fast_out_slow_in);
-        } else {
-            self.focus_tween.begin(now_ms, from, 1, anim.fast_ms, .fast_out_slow_in);
-        }
+        const now = nowMs();
+        self.caret_at_ms = now;
+        self.caret_on = true;
+        if (!changed) return;
+        self.focus_tween = .{ .from = 0, .to = 0 };
+        if (focus != .none) self.focus_tween.begin(now, 0, 1, self.motionMs(anim.fast_ms), .fast_out_slow_in);
+    }
+
+    fn textBoxState(self: *const App, comptime field: Focus) widgets.TextBoxState {
+        const focused = std.meta.eql(self.focus, field);
+        return .{
+            .focused = focused,
+            .focus_p = if (focused) self.focus_tween.value(nowMs()) else 0,
+            .hovered = sameHit(self.hot, @unionInit(Hit, @tagName(field), {})),
+            .caret_visible = focused and self.active and self.caret_on,
+            .text_right = if (field == .memory) 56 * self.scale else 0,
+        };
     }
 
     /// Motion durations collapse to a single frame when Windows is asked to
@@ -848,23 +1170,28 @@ pub const App = struct {
         return if (self.motion_mode == .reduced) 0 else ms;
     }
 
-    /// The flyout slides 8px toward the anchor while fading in, like the
-    /// WinUI Overlay/Split open animations.
+    /// Opening a flyout transfers keyboard input from its source control.
     fn openFlyout(self: *App, flyout: Flyout, anchor: Rect) void {
         const now_ms = nowMs();
         self.closeFlyout();
         self.flyout = flyout;
         self.flyout_anchor = anchor;
+        self.flyout_first = 0;
+        self.flyout_cursor = self.flyoutSelectedIndex() orelse 0;
+        self.setFocus(.none);
+        feedback.request(&self.sounds, .show);
+        self.invalidate();
         self.flyout_tween.begin(now_ms, 0, 1, self.motionMs(anim.popup.open_track.duration_ms), .fast_out_slow_in);
     }
 
     fn closeFlyout(self: *App) void {
-        if (self.flyout == .none) return;
+        if (self.flyout == .none or self.flyout_tween.to == 0) return;
+        feedback.request(&self.sounds, .hide);
         self.flyout_tween.begin(nowMs(), self.flyout_tween.value(nowMs()), 0, self.motionMs(anim.popup.close_track.duration_ms), .fast_out_slow_in);
     }
 
     fn flyoutOpen(self: *const App) bool {
-        return self.flyout != .none;
+        return self.flyout != .none and self.flyout_tween.to != 0;
     }
 
     fn flyoutAnimating(self: *const App, now_ms: i64) bool {
@@ -875,6 +1202,14 @@ pub const App = struct {
     /// How many options the open flyout shows.
     fn flyoutCount(self: *const App) usize {
         return switch (self.flyout) {
+            .nav_style => 2,
+            .nav_more => blk: {
+                var n: usize = 0;
+                for (self.menu) |item| {
+                    if (item.role == .primary and item.rect == null) n += 1;
+                }
+                break :blk n;
+            },
             .version => self.version_ids.items.len,
             .java => @as(usize, 1) + self.runtimes.len,
             .instance_java => @as(usize, 1) + self.runtimes.len,
@@ -885,6 +1220,8 @@ pub const App = struct {
     /// Index of the currently-selected option, or none when nothing matches.
     fn flyoutSelectedIndex(self: *App) ?usize {
         return switch (self.flyout) {
+            .nav_style => if (self.config.settings.nav_style == .left) 0 else 1,
+            .nav_more => null,
             .version => blk: {
                 const text = self.version.slice();
                 for (self.version_ids.items, 0..) |id, i| {
@@ -912,6 +1249,8 @@ pub const App = struct {
     /// Text for one flyout row, bound to a stable static buffer per call site.
     fn flyoutOptionText(self: *App, index: usize) []const u8 {
         switch (self.flyout) {
+            .nav_style => return l10n.text(self.lang, if (index == 0) .nav_style_left else .nav_style_top),
+            .nav_more => if (nav.overflowIndex(&self.menu, index)) |i| return self.menu[i].label,
             .version => {
                 if (index < self.version_ids.items.len) return self.version_ids.items[index];
             },
@@ -936,175 +1275,6 @@ pub const App = struct {
         return line;
     }
 
-    /// Kick the content transition for a page switch. `from` is the page that
-    /// was showing; its faded-out ghost covers the 150ms before the incoming
-    /// page fades in, so the content never blinks to empty.
-    fn beginPageTransition(self: *App, from: Page, back: bool) void {
-        if (from == self.page) return;
-        self.transition_from = from;
-        self.transition_start_ms = nowMs();
-        self.transition_back = back;
-        self.transition_active = true;
-    }
-
-    /// Start the selection-indicator transition toward the given page's row.
-    ///
-    /// WinUI's NavigationView.cpp AnimateSelectionChanged keeps the previous
-    /// selection's row centre and animates both visuals between the two rows:
-    /// the outgoing bar (opaque, then fading while it contracts) and the
-    /// incoming one (staying opaque). Interrupting a flight restarts from the
-    /// last committed row, which is what `indicator_anchor` holds.
-    fn beginIndicatorSlide(self: *App, page: Page) void {
-        const u = self.scale;
-        if (u <= 0) return;
-        const target_px = self.navPillTargetY(page) orelse return;
-        // Keep the anchor in DIPs: the row centre is a layout position, and the
-        // animation spec works in DIPs, so a DPI change mid-flight must not
-        // shift the bar.
-        const target = target_px / u;
-        if (!self.indicator_seeded) {
-            self.indicator_anchor = target;
-            self.indicator_seeded = true;
-            self.indicator_active = false;
-            return;
-        }
-        if (@abs(target - self.indicator_anchor) < 0.5) {
-            self.indicator_active = false;
-            return;
-        }
-        self.indicator_from = self.indicator_anchor;
-        self.indicator_to = target;
-        self.indicator_start_ms = nowMs();
-        self.indicator_active = true;
-        self.indicator_anchor = target;
-    }
-
-    /// Y of the nav pill for the page's row: rows start 8px below the top
-    /// bar with a 2px pitch, and the pill rides the row's vertical center.
-    /// The footer row (设置) is pinned to the pane bottom, so its row is
-    /// measured from the current window height.
-    fn tickBurger(self: *App, now: i64) void {
-        const pressed = sameHit(self.pressed, .hamburger);
-        switch (self.burger_anim) {
-            .none => {
-                if (pressed) {
-                    self.burger_from = anim.icon.hamburger.rest_length;
-                    self.burger_start_ms = now;
-                    self.burger_anim = .pressing;
-                }
-            },
-            .pressing => {
-                if (!pressed) {
-                    self.burger_from = self.burgerBarLength(now);
-                    self.burger_start_ms = now;
-                    self.burger_anim = .releasing;
-                }
-            },
-            .releasing => {
-                if (pressed) {
-                    self.burger_from = self.burgerBarLength(now);
-                    self.burger_start_ms = now;
-                    self.burger_anim = .pressing;
-                } else if (now - self.burger_start_ms >= self.motionMs(anim.icon.hamburger.release_ms)) {
-                    self.burger_anim = .none;
-                }
-            },
-        }
-    }
-
-    /// Current hamburger bar length in DIP (15 at rest, 7.82 pressed).
-    fn burgerBarLength(self: *const App, now: i64) f32 {
-        const spec = anim.icon.hamburger;
-        const elapsed = now - self.burger_start_ms;
-        if (self.motion_mode == .reduced) {
-            return switch (self.burger_anim) {
-                .none => spec.rest_length,
-                .pressing => spec.pressed_length,
-                .releasing => spec.rest_length,
-            };
-        }
-        return switch (self.burger_anim) {
-            .none => spec.rest_length,
-            .pressing => anim.curved(self.burger_from, spec.pressed_length, elapsed, spec.press_ms, anim.curve.hamburger_press),
-            .releasing => spec.releaseLength(self.burger_from, elapsed),
-        };
-    }
-
-    /// Draw the WinUI AnimatedIcon hamburger: three 15x1 bars with round caps,
-    /// 5 DIP apart vertically, squashing while pressed.
-    fn paintHamburger(self: *App, u: f32, rect: Rect) void {
-        const r = &self.renderer;
-        const p = &self.theme.palette;
-        const state = widgets.NavState{
-            .hovered = sameHit(self.hot, .hamburger),
-            .pressed = sameHit(self.pressed, .hamburger),
-        };
-        widgets.buttonIconBackground(r, &self.theme, rect, state, u);
-
-        const now = nowMs();
-        const length = self.burgerBarLength(now) * u;
-        const bar_h = @max(1 * u, 1);
-        const bar_radius = bar_h * 0.5;
-        const cx = rect.x + rect.w * 0.5;
-        const icon_top = rect.y + (rect.h - 16 * u) * 0.5;
-        const fill_color = if (state.pressed)
-            p.text_primary.withAlpha(@intFromFloat(@as(f32, @floatFromInt(p.text_primary.a)) * 0.5))
-        else
-            p.text_primary;
-        const rows = [3]f32{ 2, 7, 12 };
-        for (rows) |row_y| {
-            r.fillRound(
-                .{
-                    .x = cx - length * 0.5,
-                    .y = icon_top + row_y * u - bar_h * 0.5,
-                    .w = length,
-                    .h = bar_h,
-                },
-                bar_radius,
-                theme_mod.color(fill_color),
-            );
-        }
-    }
-
-    /// Gear angle as a fraction of a full turn at `now` — signed: negative
-    /// during the counter-clockwise wind-up. Three beats, like the WinUI
-    /// Gallery gear: a short wind-up, a fast forward swing, then a long
-    /// glide that spends most of the run on the last quarter turn.
-    fn scrollbarExpand(self: *const App, now: i64) f32 {
-        return self.scroll_expand_tween.value(now);
-    }
-
-    fn tickScrollbar(self: *App, now: i64) void {
-        const hovering = self.scroll_zone.w > 0 and self.scroll_zone.contains(self.pointer.x, self.pointer.y);
-        if (hovering) {
-            if (!self.scroll_hovered) {
-                self.scroll_hovered = true;
-                self.scroll_hover_at = now;
-            }
-        } else if (self.scroll_hovered) {
-            self.scroll_hovered = false;
-            self.scroll_left_at = now;
-        }
-        const hover_ready = self.scroll_hovered and now - self.scroll_hover_at >= anim.scrollbar.expand_delay_ms;
-        const scrolled = now < self.scroll_show_until_ms;
-        const leave_expired = !self.scroll_hovered and self.scroll_left_at != 0 and
-            now - self.scroll_left_at >= anim.scrollbar.collapse_delay_ms;
-        const wanted: f32 = if (hover_ready or scrolled)
-            1.0
-        else if (leave_expired)
-            0.0
-        else
-            self.scroll_expand_tween.to;
-        if (wanted != self.scroll_expand_tween.to) {
-            self.scroll_expand_tween.begin(now, self.scroll_expand_tween.value(now), wanted, self.motionMs(anim.fast_ms), .fast_out_slow_in);
-        }
-    }
-
-    /// Keep the scrollbar expanded for the 2s idle window after a scroll.
-    fn showScrollbar(self: *App) void {
-        self.scroll_show_until_ms = nowMs() + anim.scrollbar.idle_ms;
-    }
-
     /// ToggleSwitch knob size: 12 DIP at rest, 14 on hover, 17x14 pressed, over
     /// 83ms (the knob translation itself is a zero-duration jump in WinUI).
     fn toggleExpand(self: *const App, now: i64) f32 {
@@ -1112,71 +1282,18 @@ pub const App = struct {
     }
 
     fn tickToggle(self: *App, now: i64) void {
-        const active = sameHit(self.hot, .log_autoscroll) or sameHit(self.pressed, .log_autoscroll);
+        const active = sameHit(self.hot, .log_autoscroll) or sameHit(self.pressed, .log_autoscroll) or
+            sameHit(self.hot, .element_sound) or sameHit(self.pressed, .element_sound);
         const wanted: f32 = if (active) 1.0 else 0.0;
         if (wanted != self.toggle_size_tween.to) {
             self.toggle_size_tween.begin(now, self.toggle_size_tween.value(now), wanted, self.motionMs(anim.faster_ms), .fast_out_slow_in);
         }
     }
 
-    fn gearAngle(self: *const App, now: i64) f32 {
-        // AnimatedSettingsVisualSource: -20 degrees over 150ms while pressed,
-        // then -20 -> 360 over 650ms on (0,0,0,1) once the item is activated.
-        if (self.gear_pressed) {
-            if (self.motion_mode == .reduced) return anim.icon.gear.pressed_deg;
-            return anim.icon.gear.pressAngle(@max(0, now - self.gear_press_start_ms));
-        }
-        if (self.gear_spinning) {
-            const elapsed = now - self.gear_spin_start_ms;
-            if (elapsed >= self.motionMs(anim.icon.gear.spin_ms)) return 0;
-            return anim.icon.gear.spinAngle(@max(0, elapsed));
-        }
-        return 0;
-    }
-
-    fn gearSpinFraction(self: *const App, now: i64) f32 {
-        return self.gearAngle(now) / 360.0;
-    }
-
-    fn beginGearPress(self: *App, now: i64) void {
-        self.gear_pressed = true;
-        self.gear_press_start_ms = now;
-        self.gear_spinning = false;
-        self.invalidate();
-    }
-
-    fn beginGearSpin(self: *App, now: i64) void {
-        self.gear_pressed = false;
-        self.gear_press_start_ms = 0;
-        if (self.motion_mode == .reduced) {
-            self.gear_spinning = false;
-            return;
-        }
-        self.gear_spinning = true;
-        self.gear_spin_start_ms = now;
-    }
-
-    fn navPillTargetY(self: *const App, page: Page) ?f32 {
-        const u = self.scale;
-        if (u <= 0) return null;
-        const top: f32 = App.titlebar_height * u;
-        if (page == footer_page) {
-            if (self.layout_height <= 0) return null;
-            return self.layout_height - (tokens.sizes.nav_item_height + 8) * u + tokens.sizes.nav_item_height * u * 0.5;
-        }
-        for (nav_pages, 0..) |nav_page, i| {
-            if (nav_page != page) continue;
-            return top + 8 * u +
-                @as(f32, @floatFromInt(i)) * (tokens.sizes.nav_item_height + 2) * u +
-                tokens.sizes.nav_item_height * u * 0.5;
-        }
-        return null;
-    }
-
     /// Frameless since the custom top bar: the whole window rect is client area,
     /// so the outer size is the design size directly.
     fn resizeToDesignSize(hwnd: c.HWND) void {
-        const dpi = d2d.windowDpi(hwnd);
+        const dpi = draw.windowDpi(hwnd);
         const scale: f32 = @as(f32, @floatFromInt(dpi)) / 96.0;
 
         var width: c_int = @intFromFloat(App.design_width * scale);
@@ -1225,12 +1342,7 @@ pub const App = struct {
         logging.global = null;
         self.history.deinit(self.allocator);
         self.logger.deinit();
-        self.hybrid_text.deinit();
-        if (self.has_renderer) self.renderer.deinit();
-        if (self.has_composition) {
-            self.composition.deinit();
-            self.has_composition = false;
-        }
+        self.releaseSurface();
         mcl.instances.Store.freeList(self.allocator, self.instances);
         if (self.runtimes.len > 0) java_mod.freeRuntimes(self.allocator, self.runtimes);
         if (self.java_line.len > 0) self.allocator.free(self.java_line);
@@ -1937,6 +2049,7 @@ pub const App = struct {
             defer self.java_download.mutex.unlock();
             if (!self.java_download.finished or self.java_download.consumed) return;
             self.java_download.consumed = true;
+            self.java_worker = null;
             ok = self.java_download.ok;
             path_len = self.java_download.java_path_len;
             @memcpy(path_buf[0..path_len], self.java_download.java_path[0..path_len]);
@@ -2128,16 +2241,16 @@ pub const App = struct {
 
     // ----------------------------------------------------------------------- frame
 
-    fn tick(self: *App) void {
+    fn tick(self: *App) u32 {
         self.pollWorker();
         self.pollJavaDownload();
         pollMftSearch(self);
 
         const now = nowMs();
-        if (now - self.caret_at_ms > 530) {
+        if (self.active and self.focus != .none and now - self.caret_at_ms >= caret_period_ms) {
             self.caret_at_ms = now;
             self.caret_on = !self.caret_on;
-            if (self.focus != .none) self.invalidate();
+            self.invalidate();
         }
 
         // Drop the flyout once its fade-out has finished.
@@ -2146,16 +2259,26 @@ pub const App = struct {
             self.invalidate();
         }
 
-        // AnimatedIcon press/release state for the hamburger.
-        self.tickBurger(now);
+        if (self.sounds.pending != null) {
+            if (feedback.flush(&self.sounds, mcl.io.get(), if (self.config.settings.element_sound) .enabled else .muted)) |failure| {
+                logSoundFailure(self, failure);
+            } else |err| self.logger.log(.warn, "sound", "无法启动控件音效: {s}", .{@errorName(err)});
+        }
         // ScrollBar hover/idle expansion.
-        self.tickScrollbar(now);
+        const under_pointer = self.hitTest(self.pointer.x, self.pointer.y);
+        for (&self.regions, std.enums.values(ScrollTarget)) |*region, target| {
+            const dragging = if (self.scroll_drag) |drag| drag.target == target else false;
+            const hovering = sameHit(under_pointer, .{ .scroll_bar = target });
+            const event: frame.RailEvent = if (dragging) .drag else if (hovering) .hover else .away;
+            if (frame.advanceRail(&region.rail, event, now, self.motion_mode)) self.invalidate();
+        }
+        self.tickToggle(now);
 
         // Motion: keep repainting while any tween is in flight — and paint
         // one more frame when the last tween lands, so the resting state is
         // the settled one, not the last mid-flight frame (a gear or pill
         // that stops a degree short looks "crooked").
-        const running = self.anyTweenRunning(now);
+        const running = !self.minimized and self.anyTweenRunning(now);
         if (running or (self.motion_was_running and !running)) self.invalidate();
         self.motion_was_running = running;
 
@@ -2165,16 +2288,25 @@ pub const App = struct {
             self.dirty = false;
             _ = c.InvalidateRect(self.hwnd, null, 0);
         }
+        // An invalidated window wakes MsgWait immediately. Present(1) paces motion.
+        if (running) return 0;
+        var timeout: i64 = if (self.running or self.java_worker != null or self.mft_worker != null) 16 else std.math.maxInt(u32);
+        if (!self.minimized) {
+            if (self.active and self.focus != .none) timeout = @min(timeout, self.caret_at_ms + caret_period_ms - now);
+            for (self.regions) |region| {
+                if (frame.railDeadline(region.rail, now)) |deadline| timeout = @min(timeout, deadline - now);
+            }
+        }
+        return @intCast(@max(0, timeout));
     }
 
+    const caret_period_ms = 530;
+
     fn anyTweenRunning(self: *const App, now: i64) bool {
-        if (!self.nav_tween.settled(now)) return true;
-        if (self.indicator_active and now - self.indicator_start_ms < self.motionMs(anim.indicator.duration_ms)) return true;
-        if (self.transition_active and now - self.transition_start_ms < self.motionMs(anim.page.duration_ms)) return true;
-        if (self.burger_anim != .none) return true;
-        if (self.gear_pressed and now - self.gear_press_start_ms < self.motionMs(anim.icon.gear.press_ms)) return true;
-        if (self.gear_spinning and now - self.gear_spin_start_ms < self.motionMs(anim.icon.gear.spin_ms)) return true;
-        if (!self.scroll_expand_tween.settled(now)) return true;
+        if (nav.animating(&self.navigation, now) or title_bar.animating(&self.title_state, now)) return true;
+        if (frame.sample(self.transition, now, self.motion_mode).phase != .settled) return true;
+        if (anim.icon.gear.running(self.gear, now, self.motion_mode)) return true;
+        for (self.regions) |region| if (!region.rail.expand.settled(now)) return true;
         if (!self.toggle_size_tween.settled(now)) return true;
         if (!self.focus_tween.settled(now)) return true;
         if (!self.autoscroll_tween.settled(now)) return true;
@@ -2198,17 +2330,23 @@ pub const App = struct {
 
     fn pushHit(self: *App, rect: Rect, hit: Hit) void {
         if (self.hit_suppressed) return;
-        self.hits.append(self.allocator, .{ .rect = rect, .hit = hit }) catch {};
+        const stop: ui.input.Stop = switch (hit) {
+            .nav => |page| if (page == self.page) .selected else .group,
+            .nav_more => .group,
+            .cap_min, .cap_max, .cap_close, .dismiss, .dismiss_pane, .scroll_bar, .pane, .flyout_option => .skip,
+            else => .normal,
+        };
+        self.hits.append(self.allocator, .{ .rect = rect, .hit = hit, .stop = stop, .clip = if (self.hit_clip) |clip| .{ .rect = clip } else null }) catch |err| {
+            self.logger.log(.err, "ui", "无法登记控件: {s}", .{@errorName(err)});
+            return;
+        };
+        if (stop == .normal and sameHit(self.keyboard, hit) and self.focus == .none and !self.flyoutOpen()) {
+            widgets.focusRing(&self.renderer, &self.theme, rect, tokens.radii.control * self.scale);
+        }
     }
 
     fn hitTest(self: *App, x: f32, y: f32) ?Hit {
-        var index = self.hits.items.len;
-        while (index > 0) {
-            index -= 1;
-            const entry = self.hits.items[index];
-            if (entry.rect.contains(x, y)) return entry.hit;
-        }
-        return null;
+        return ui.input.hitTest(Hit, self.hits.items, .{ .x = x, .y = y });
     }
 
     fn sameHit(a: ?Hit, b: ?Hit) bool {
@@ -2217,26 +2355,19 @@ pub const App = struct {
         return std.meta.eql(left, right);
     }
 
-    /// `hybrid_painter.SurfaceSinkFn`: uploads the CPU canvas into the
-    /// swapchain back buffer right before the composition present.
-    fn surfaceSink(context: ?*anyopaque, surface: d2d.DibSurface) void {
-        const composition: *host.Composition = @ptrCast(@alignCast(context orelse return));
-        composition.blitSurface(surface.pixels, surface.width, surface.height);
-    }
-
     // ---------------------------------------------------------------------- paint
 
-    fn paint(self: *App) void {
-        // Nothing to draw into while minimized: the target is released and WM_PAINT
-        // would only recreate it.
+    fn paint(self: *App) !void {
         if (self.minimized) return;
         const size = self.clientSize();
-        self.scale = @as(f32, @floatFromInt(d2d.windowDpi(self.hwnd))) / 96.0;
+        self.scale = @as(f32, @floatFromInt(draw.windowDpi(self.hwnd))) / 96.0;
         if (self.scale <= 0) self.scale = 1;
         const u = self.scale;
 
-        self.layout_width = size.w;
-        self.layout_height = size.h;
+        for (&self.regions) |*region| {
+            region.bar = null;
+            region.viewport = null;
+        }
         self.hits.clearRetainingCapacity();
 
         const r = &self.renderer;
@@ -2247,352 +2378,28 @@ pub const App = struct {
         // contrast while the wallpaper keeps reading through. Without Mica we fall
         // back to the old opaque gradient.
         const overlay = self.theme.micaOverlay();
-        r.begin(if (self.mica) Color{ .r = 0, .g = 0, .b = 0, .a = 0 } else self.theme.backdropTop());
+        try draw.begin(r, if (self.mica) Color{ .r = 0, .g = 0, .b = 0, .a = 0 } else self.theme.backdropTop());
         if (self.mica) {
-            r.fillVerticalGradient(
+            draw.fillVerticalGradient(
+                r,
                 .{ .x = 0, .y = 0, .w = size.w, .h = size.h },
                 overlay.top,
                 overlay.bottom,
             );
         } else {
-            r.fillVerticalGradient(
+            draw.fillVerticalGradient(
+                r,
                 .{ .x = 0, .y = 0, .w = size.w, .h = size.h },
                 self.theme.backdropTop(),
                 self.theme.backdropBottom(),
             );
         }
 
-        self.paintTopBar(u, size.w);
-        self.paintNav(u, size.h);
-        self.paintContent(u, size);
+        paintShell(self, size, nowMs());
         self.paintFlyout(u, size.w, size.h);
-        if (r.end()) {
-            // Composition has no implicit present: D2D only fills the back buffer.
-            if (self.has_composition) {
-                // The hybrid painter presents through its surface sink, which
-                // uploads the CPU canvas into the swapchain first.
-                if (comptime @hasDecl(d2d.Renderer, "present")) {
-                    r.present();
-                } else {
-                    self.composition.present();
-                }
-            }
-        } else {
-            // D2D lost the device: drop the target so the next paint rebuilds it.
-            r.beforeResize();
-            r.afterResize();
-        }
-    }
-
-    /// The custom caption: hamburger, app identity (drag region), and the three
-    /// caption buttons. The window's title lives only here — the system caption
-    fn paintTopBar(self: *App, u: f32, width: f32) void {
-        const r = &self.renderer;
-        const p = &self.theme.palette;
-        const h = App.titlebar_height * u;
-
-        // Hairline top border: the removed system frame leaves nothing here, so
-        // the active window gets its own crisp edge (brighter than when inactive).
-        r.fillRect(.{ .x = 0, .y = 0, .w = width, .h = 1 }, theme_mod.color(if (self.active) p.divider else p.divider).withAlpha(if (self.active) 1.0 else 0.4));
-
-        // Hamburger toggles the nav pane between labels and icon-only.
-        // The back button only exists while the page history has an entry to pop,
-        // like WinUI Gallery: at launch it takes no space at all.
-        // Both buttons keep an equal 4u margin on every side of the top bar.
-        const show_back = self.history.items.len > 0;
-        const back = Rect{ .x = 4 * u, .y = (h - 40 * u) / 2, .w = 40 * u, .h = 40 * u };
-        if (show_back) {
-            const back_hover = sameHit(self.hot, .back);
-            const back_pressed = sameHit(self.pressed, .back);
-            if (back_pressed) {
-                r.fillRound(back, 6 * u, theme_mod.color(p.subtle_pressed));
-            } else if (back_hover) {
-                r.fillRound(back, 6 * u, theme_mod.color(p.subtle_hover));
-            }
-            widgets.glyph(r, back, "\u{e72b}", 14 * u, theme_mod.color(p.text_primary));
-            self.pushHit(back, .back);
-        }
-
-        const burger = Rect{ .x = if (show_back) back.right() + 4 * u else 4 * u, .y = (h - 40 * u) / 2, .w = 40 * u, .h = 40 * u };
-        self.paintHamburger(u, burger);
-        self.pushHit(burger, .hamburger);
-
-        // App identity: tile + product name, entirely a drag region (no hit).
-        const tile = Rect{ .x = burger.right() + 8 * u, .y = (h - 24 * u) / 2, .w = 24 * u, .h = 24 * u };
-        r.drawImageRound(tile, 5 * u, app_logo_bgra, app_logo_width, app_logo_height);
-        const title = "EzMinecraftLauncher";
-        const title_w = r.measure(title, tokens.typography.body_strong.size * u, true, .ui);
-        const title_rect = Rect{ .x = tile.right() + 10 * u, .y = 0, .w = title_w + 2, .h = h };
-        widgets.label(
-            r,
-            &self.theme,
-            title_rect,
-            title,
-            tokens.typography.body_strong,
-            theme_mod.color(if (self.active) p.text_primary else p.text_tertiary),
-            u,
-            .left,
-        );
-
-        // Caption buttons: minimize, maximize/restore, close.
-        const button_w = App.caption_button_width * u;
-        const states = [3]widgets.CaptionState{
-            .{ .hovered = sameHit(self.hot, .cap_min), .pressed = sameHit(self.pressed, .cap_min) },
-            .{ .hovered = sameHit(self.hot, .cap_max), .pressed = sameHit(self.pressed, .cap_max) },
-            .{ .hovered = sameHit(self.hot, .cap_close), .pressed = sameHit(self.pressed, .cap_close) },
-        };
-        const cap_rects = [3]Rect{
-            .{ .x = width - button_w * 3, .y = 0, .w = button_w, .h = h },
-            .{ .x = width - button_w * 2, .y = 0, .w = button_w, .h = h },
-            .{ .x = width - button_w, .y = 0, .w = button_w, .h = h },
-        };
-        widgets.captionButton(r, &self.theme, cap_rects[0], "\u{e921}", states[0], false, u);
-        widgets.captionButton(r, &self.theme, cap_rects[1], if (self.maximized) "\u{e923}" else "\u{e922}", states[1], false, u);
-        widgets.captionButton(r, &self.theme, cap_rects[2], "\u{e8bb}", states[2], true, u);
-        self.pushHit(cap_rects[0], .cap_min);
-        self.pushHit(cap_rects[1], .cap_max);
-        self.pushHit(cap_rects[2], .cap_close);
-    }
-
-    fn paintNav(self: *App, u: f32, height: f32) void {
-        const r = &self.renderer;
-        const p = &self.theme.palette;
-        const nav_w = self.navWidth() * u;
-        const top = App.titlebar_height * u;
-        const now = nowMs();
-        const expand_p = self.nav_tween.value(now);
-
-        // WinUI CompactInline: the pane content keeps the open layout and is
-        // revealed by a clip rectangle that slides open — labels are cut by the
-        // clip, never faded. The icon-only layout takes over only once the pane
-        // has reached the compact width.
-        const open_layout = self.nav_expanded or expand_p > 0.0;
-        const item_w = (if (open_layout) App.nav_width else App.compact_nav_width) * u - 16 * u;
-
-        // The rail sits on a slightly raised surface, like WinUI's NavigationView.
-        r.fillRect(.{ .x = 0, .y = top, .w = nav_w, .h = height - top }, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.12 else 0.03));
-        r.pushClip(.{ .x = 0, .y = top, .w = nav_w, .h = height - top });
-
-        // Selection indicator, exactly WinUI's two-visual motion: the outgoing
-        // bar (fading while it contracts) and the incoming one (opaque) run
-        // from the previous row centre to the new one over 600ms. At rest a
-        // single bar sits on the selected row.
-        if (!self.indicator_seeded) {
-            if (self.navPillTargetY(self.page)) |ty| {
-                self.indicator_anchor = ty / u;
-                self.indicator_seeded = true;
-            }
-        }
-        if (self.indicator_seeded) {
-            const width = anim.indicator.width * u;
-            const radius = anim.indicator.radius * u;
-            const half = anim.indicator.height * 0.5;
-            const fill = theme_mod.color(p.accent_fill);
-            if (self.indicator_active) {
-                const elapsed = now - self.indicator_start_ms;
-                if (elapsed >= anim.indicator.duration_ms) {
-                    self.indicator_active = false;
-                } else {
-                    // Anchors are row centres; the spec takes bar tops.
-                    const outgoing = anim.indicator.bar(
-                        self.indicator_from - half,
-                        self.indicator_to - half,
-                        true,
-                        elapsed,
-                    );
-                    const incoming = anim.indicator.bar(
-                        self.indicator_from - half,
-                        self.indicator_to - half,
-                        false,
-                        elapsed,
-                    );
-                    if (outgoing.alpha > 0.002) {
-                        r.fillRound(
-                            .{ .x = 3 * u, .y = outgoing.top * u, .w = width, .h = outgoing.height * u },
-                            radius,
-                            fill.withAlpha(fill.a * outgoing.alpha),
-                        );
-                    }
-                    if (incoming.alpha > 0.002) {
-                        r.fillRound(
-                            .{ .x = 3 * u, .y = incoming.top * u, .w = width, .h = incoming.height * u },
-                            radius,
-                            fill.withAlpha(fill.a * incoming.alpha),
-                        );
-                    }
-                }
-            }
-            if (!self.indicator_active) {
-                r.fillRound(
-                    .{
-                        .x = 3 * u,
-                        .y = (self.indicator_anchor - half) * u,
-                        .w = width,
-                        .h = anim.indicator.height * u,
-                    },
-                    radius,
-                    fill,
-                );
-            }
-        }
-
-        // Navigation items: labels when expanded, icon-only when collapsed.
-        const show_labels = open_layout;
-        var y = top + 8 * u;
-        for (nav_pages) |page| {
-            const visible_w = @max(@min(item_w, nav_w - 16 * u), 0);
-            const rect = Rect{ .x = 8 * u, .y = y, .w = item_w, .h = tokens.sizes.nav_item_height * u };
-            const selected = self.page == page;
-            const state = widgets.NavState{
-                .selected = selected,
-                .hovered = sameHit(self.hot, .{ .nav = page }),
-                .pressed = sameHit(self.pressed, .{ .nav = page }),
-                .text_alpha = 1.0,
-            };
-            widgets.navItem(r, &self.theme, rect, page.icon(), if (show_labels) page.title(self.lang) else "", state, u);
-            self.pushHit(.{ .x = rect.x, .y = rect.y, .w = visible_w, .h = rect.h }, .{ .nav = page });
-            y += tokens.sizes.nav_item_height * u + 2 * u;
-        }
-
-        // Settings is pinned to the pane footer, like WinUI NavigationView.
-        const footer_rect = Rect{
-            .x = 8 * u,
-            .y = height - tokens.sizes.nav_item_height * u - 8 * u,
-            .w = item_w,
-            .h = tokens.sizes.nav_item_height * u,
-        };
-        const footer_state = widgets.NavState{
-            .selected = self.page == footer_page,
-            .hovered = sameHit(self.hot, .{ .nav = footer_page }),
-            .pressed = sameHit(self.pressed, .{ .nav = footer_page }),
-            .text_alpha = 1.0,
-            .icon_spin = self.gearSpinFraction(now),
-        };
-        widgets.navItem(r, &self.theme, footer_rect, footer_page.icon(), if (show_labels) footer_page.title(self.lang) else "", footer_state, u);
-        self.pushHit(.{
-            .x = footer_rect.x,
-            .y = footer_rect.y,
-            .w = @max(@min(footer_rect.w, nav_w - 16 * u), 0),
-            .h = footer_rect.h,
-        }, .{ .nav = footer_page });
-
-        if (show_labels) {
-            // Footer: installed version count, above the settings row.
-            var footer_buf: [64]u8 = undefined;
-            const footer = l10n.footerInstalled(&footer_buf, self.lang, self.version_ids.items.len);
-            widgets.label(
-                r,
-                &self.theme,
-                .{ .x = 16 * u, .y = footer_rect.y - 28 * u, .w = App.nav_width * u - 24 * u, .h = 20 * u },
-                footer,
-                tokens.typography.caption,
-                theme_mod.color(p.text_tertiary),
-                u,
-                .left,
-            );
-        }
-
-        r.popClip();
-    }
-
-    fn paintContent(self: *App, u: f32, size: Size) void {
-        const r = &self.renderer;
-        const p = &self.theme.palette;
-
-        const left = self.navWidth() * u;
-        const padding = 24 * u;
-        const top = App.titlebar_height * u;
-        const content = Rect{
-            .x = left + padding,
-            .y = top + padding,
-            .w = size.w - left - padding * 2,
-            .h = size.h - top - padding * 2,
-        };
-
-        // The content region sits on its own translucent layer above the
-        // backdrop (WinUI's NavigationView content), with a rounded top-left
-        // corner and a hairline rim along that edge — this is what separates
-        // the pane from the page instead of a bare divider line.
-        const layer = Rect{ .x = left, .y = top, .w = size.w - left, .h = size.h - top };
-        r.fillRoundTopLeft(layer, 8 * u, theme_mod.color(p.layer_fill));
-        // Rim: only the top and left edges of the layer, inside the hairline.
-        r.line(layer.x, layer.y + 8 * u, layer.x, layer.bottom() - 1, theme_mod.color(p.card_stroke_bottom), 1);
-        r.line(layer.x + 8 * u, layer.y, layer.right() - 1, layer.y, theme_mod.color(p.card_stroke_bottom), 1);
-
-        // Header
-        const title_h = 44 * u;
-        widgets.label(
-            r,
-            &self.theme,
-            .{ .x = content.x, .y = content.y + 4 * u, .w = content.w * 0.5, .h = title_h },
-            self.page.title(self.lang),
-            tokens.typography.title,
-            theme_mod.color(p.text_primary),
-            u,
-            .left,
-        );
-        widgets.label(
-            r,
-            &self.theme,
-            .{ .x = content.x + content.w * 0.5, .y = content.y + 4 * u, .w = content.w * 0.5, .h = title_h },
-            self.page.subtitle(self.lang),
-            tokens.typography.body,
-            theme_mod.color(p.text_tertiary),
-            u,
-            .right,
-        );
-
-        // Frame content transition: the outgoing page fades out over 150ms
-        // while the incoming page waits hidden, then the incoming page appears
-        // and slides the last 140 DIP over 300ms. Only the body moves; the
-        // page header is shell chrome here.
-        const body = Rect{
-            .x = content.x,
-            .y = content.y + title_h + 12 * u,
-            .w = content.w,
-            .h = content.h - title_h - 12 * u,
-        };
-        if (self.transition_active) {
-            const elapsed = nowMs() - self.transition_start_ms;
-            const in_transition = if (self.transition_back) anim.page.back_in else anim.page.forward_in;
-            const out_transition = if (self.transition_back) anim.page.back_out else anim.page.forward_out;
-            const incoming = in_transition.opacity.running(elapsed) or in_transition.translate.running(elapsed);
-            const outgoing = out_transition.opacity.running(elapsed) or out_transition.translate.running(elapsed);
-            if (outgoing and self.transition_from != null) {
-                const alpha = out_transition.opacity.sample(elapsed, self.motion_mode);
-                const offset = out_transition.translate.sample(elapsed, self.motion_mode) * u;
-                if (alpha > 0.002) {
-                    var area = body;
-                    area.y += offset;
-                    r.pushClip(layer);
-                    r.pushOpacity(alpha);
-                    self.hit_suppressed = true;
-                    self.paintPage(self.transition_from.?, u, area);
-                    self.hit_suppressed = false;
-                    r.popOpacity();
-                    r.popClip();
-                }
-                return;
-            }
-            if (incoming) {
-                const alpha = in_transition.opacity.sample(elapsed, self.motion_mode);
-                const offset = in_transition.translate.sample(elapsed, self.motion_mode) * u;
-                if (alpha > 0.002) {
-                    var area = body;
-                    area.y += offset;
-                    r.pushClip(layer);
-                    r.pushOpacity(alpha);
-                    self.paintPage(self.page, u, area);
-                    r.popOpacity();
-                    r.popClip();
-                }
-                return;
-            }
-            self.transition_active = false;
-            self.transition_from = null;
-        }
-
-        self.paintPage(self.page, u, body);
+        try draw.end(r);
+        try self.composition.present();
+        self.recovering_device = false;
     }
 
     fn paintPage(self: *App, page: Page, u: f32, body: Rect) void {
@@ -2605,7 +2412,7 @@ pub const App = struct {
         }
     }
 
-    fn cardTitle(self: *App, r: *d2d.Renderer, rect: Rect, text: []const u8, u: f32) void {
+    fn cardTitle(self: *App, r: *draw.Renderer, rect: Rect, text: []const u8, u: f32) void {
         widgets.label(
             r,
             &self.theme,
@@ -2622,7 +2429,7 @@ pub const App = struct {
     /// paths and directories are the common case here.
     fn labelElided(
         self: *App,
-        r: *d2d.Renderer,
+        r: *draw.Renderer,
         rect: Rect,
         text: []const u8,
         style: tokens.TypeStyle,
@@ -2638,7 +2445,7 @@ pub const App = struct {
     /// path recognisable.
     fn labelPathElided(
         self: *App,
-        r: *d2d.Renderer,
+        r: *draw.Renderer,
         rect: Rect,
         text: []const u8,
         style: tokens.TypeStyle,
@@ -2650,7 +2457,7 @@ pub const App = struct {
         widgets.label(r, &self.theme, rect, clipped, style, color_value, u, .left);
     }
 
-    fn formLabel(self: *App, r: *d2d.Renderer, rect: Rect, text: []const u8, u: f32) void {
+    fn formLabel(self: *App, r: *draw.Renderer, rect: Rect, text: []const u8, u: f32) void {
         widgets.label(
             r,
             &self.theme,
@@ -2678,16 +2485,13 @@ pub const App = struct {
 
         self.cardTitle(r, .{ .x = inner.x, .y = inner.y, .w = inner.w, .h = 22 * u }, l10n.text(self.lang, .card_launch), u);
 
-        const label_w = 76 * u;
+        const label_w = widgets.labelColumn(r, &.{ l10n.text(self.lang, .label_username), l10n.text(self.lang, .label_version), l10n.text(self.lang, .env_dir), l10n.text(self.lang, .env_memory) }, u);
         const field_h = tokens.sizes.control_height * u;
         var y = inner.y + 32 * u;
 
         self.formLabel(r, .{ .x = inner.x, .y = y, .w = label_w, .h = field_h }, l10n.text(self.lang, .label_username), u);
         const user_rect = Rect{ .x = inner.x + label_w, .y = y, .w = inner.w - label_w, .h = field_h };
-        widgets.textBox(r, &self.theme, user_rect, self.username.slice(), l10n.text(self.lang, .placeholder_username), if (self.focus == .username and self.caret_on) self.username.caret else null, .{
-            .focused = self.focus == .username,
-            .hovered = sameHit(self.hot, .username),
-        }, u);
+        widgets.textBox(r, &self.theme, user_rect, self.username.slice(), l10n.text(self.lang, .placeholder_username), self.username.caret, self.textBoxState(.username), u);
         self.pushHit(user_rect, .username);
         y += field_h + gap;
 
@@ -2706,12 +2510,13 @@ pub const App = struct {
         const busy = self.running and !self.progress.finished;
         const game_running = self.game_pid != 0;
         const launch_rect = Rect{ .x = inner.x, .y = y, .w = 120 * u, .h = field_h };
+        const launch_disabled = busy or game_running or self.username.slice().len == 0 or self.version.slice().len == 0;
         widgets.button(r, &self.theme, launch_rect, l10n.text(self.lang, .btn_launch), .accent, .{
             .hovered = sameHit(self.hot, .launch),
             .pressed = sameHit(self.pressed, .launch),
-            .disabled = busy or game_running or self.username.slice().len == 0 or self.version.slice().len == 0,
+            .disabled = launch_disabled,
         }, u);
-        self.pushHit(launch_rect, .launch);
+        if (!launch_disabled) self.pushHit(launch_rect, .launch);
 
         const cancel_rect = Rect{ .x = launch_rect.right() + 8 * u, .y = y, .w = 96 * u, .h = field_h };
         widgets.button(r, &self.theme, cancel_rect, if (game_running) l10n.text(self.lang, .btn_stop_game) else l10n.text(self.lang, .btn_cancel), .standard, .{
@@ -2719,7 +2524,7 @@ pub const App = struct {
             .pressed = sameHit(self.pressed, .cancel),
             .disabled = !(busy or game_running),
         }, u);
-        self.pushHit(cancel_rect, .cancel);
+        if (busy or game_running) self.pushHit(cancel_rect, .cancel);
 
         const status = self.statusText();
         widgets.label(
@@ -2762,10 +2567,10 @@ pub const App = struct {
         };
         var row_y = env.y + 28 * u;
         for (rows) |row| {
-            self.formLabel(r, .{ .x = env.x, .y = row_y, .w = 76 * u, .h = 22 * u }, row.key, u);
+            self.formLabel(r, .{ .x = env.x, .y = row_y, .w = label_w, .h = 22 * u }, row.key, u);
             self.labelPathElided(
                 r,
-                .{ .x = env.x + 76 * u, .y = row_y, .w = env.w - 76 * u, .h = 22 * u },
+                .{ .x = env.x + label_w, .y = row_y, .w = env.w - label_w, .h = 22 * u },
                 row.value,
                 tokens.typography.caption,
                 theme_mod.color(p.text_secondary),
@@ -2780,11 +2585,10 @@ pub const App = struct {
     fn paintVersions(self: *App, u: f32, body: Rect) void {
         const r = &self.renderer;
         const p = &self.theme.palette;
-        const gap = 12 * u;
-        const list_w = @min(320 * u, body.w * 0.42);
+        const split = layouts.masterDetail(body, u);
         const count = self.version_ids.items.len;
 
-        const list_card = Rect{ .x = body.x, .y = body.y, .w = list_w, .h = body.h };
+        const list_card = split.list;
         widgets.card(r, &self.theme, list_card, u, false);
         const list_inner = list_card.inset(12 * u);
         self.cardTitle(r, .{ .x = list_inner.x, .y = list_inner.y, .w = list_inner.w, .h = 22 * u }, l10n.text(self.lang, .card_versions), u);
@@ -2811,12 +2615,13 @@ pub const App = struct {
             );
         } else {
             if (self.version_index >= count) self.version_index = count - 1;
-            var index: usize = 0;
-            while (index < count and index < visible) : (index += 1) {
+            const first = &self.first_rows[@backingInt(Page.versions)];
+            first.* = @min(first.*, count -| visible);
+            for (first.*..@min(count, first.* + visible), 0..) |index, row_index| {
                 const id = self.version_ids.items[index];
                 const rect = Rect{
                     .x = rows_area.x,
-                    .y = rows_area.y + @as(f32, @floatFromInt(index)) * row_h,
+                    .y = rows_area.y + @as(f32, @floatFromInt(row_index)) * row_h,
                     .w = rows_area.w,
                     .h = row_h - 4 * u,
                 };
@@ -2836,17 +2641,11 @@ pub const App = struct {
                 );
                 self.pushHit(rect, .{ .version_row = index });
             }
-            self.scroll_zone = Rect{ .x = rows_area.right() - 14 * u, .y = rows_area.y, .w = 14 * u, .h = rows_area.h };
-            widgets.scrollbar(r, &self.theme, rows_area, 0, visible, count, u, self.scrollbarExpand(nowMs()));
+            paintScrollBar(self, .list, rows_area, frame.rows(first.*, visible, count));
         }
 
         // ---- detail
-        const detail = Rect{
-            .x = list_card.right() + gap,
-            .y = body.y,
-            .w = body.w - list_w - gap,
-            .h = body.h,
-        };
+        const detail = split.detail;
         widgets.card(r, &self.theme, detail, u, false);
         const inner = detail.inset(20 * u);
 
@@ -2938,7 +2737,7 @@ pub const App = struct {
                 .hovered = sameHit(self.hot, action.hit),
                 .disabled = action.disabled,
             }, u);
-            self.pushHit(rect, action.hit);
+            if (!action.disabled) self.pushHit(rect, action.hit);
             action_x = rect.right() + version_gap;
         }
 
@@ -2987,17 +2786,16 @@ pub const App = struct {
             .hovered = sameHit(self.hot, .version_remote_install),
             .disabled = busy,
         }, u);
-        self.pushHit(rect, .version_remote_install);
+        if (!busy) self.pushHit(rect, .version_remote_install);
     }
 
     fn paintInstances(self: *App, u: f32, body: Rect) void {
         const r = &self.renderer;
         const p = &self.theme.palette;
-        const gap = 12 * u;
-        const list_w = @min(320 * u, body.w * 0.42);
+        const split = layouts.masterDetail(body, u);
         const busy = self.running and !self.progress.finished;
 
-        const list_card = Rect{ .x = body.x, .y = body.y, .w = list_w, .h = body.h };
+        const list_card = split.list;
         widgets.card(r, &self.theme, list_card, u, false);
         const list_inner = list_card.inset(12 * u);
 
@@ -3008,7 +2806,7 @@ pub const App = struct {
             .hovered = sameHit(self.hot, .instance_new),
             .disabled = busy or self.version.slice().len == 0,
         }, u);
-        self.pushHit(new_rect, .instance_new);
+        if (!busy and self.version.slice().len != 0) self.pushHit(new_rect, .instance_new);
 
         const rows_area = Rect{
             .x = list_inner.x,
@@ -3031,10 +2829,11 @@ pub const App = struct {
                 .left,
             );
         } else {
-            var index: usize = 0;
-            while (index < self.instances.len and index < visible) : (index += 1) {
+            const first = &self.first_rows[@backingInt(Page.instances)];
+            first.* = @min(first.*, self.instances.len -| visible);
+            for (first.*..@min(self.instances.len, first.* + visible), 0..) |index, row_index| {
                 const inst = &self.instances[index];
-                const rect = Rect{ .x = rows_area.x, .y = rows_area.y + @as(f32, @floatFromInt(index)) * row_h, .w = rows_area.w, .h = row_h - 4 * u };
+                const rect = Rect{ .x = rows_area.x, .y = rows_area.y + @as(f32, @floatFromInt(row_index)) * row_h, .w = rows_area.w, .h = row_h - 4 * u };
                 widgets.listRow(r, &self.theme, rect, .{
                     .selected = index == self.selected_instance,
                     .hovered = sameHit(self.hot, .{ .instance = index }),
@@ -3079,17 +2878,11 @@ pub const App = struct {
                 }
                 self.pushHit(rect, .{ .instance = index });
             }
-            self.scroll_zone = Rect{ .x = rows_area.right() - 14 * u, .y = rows_area.y, .w = 14 * u, .h = rows_area.h };
-            widgets.scrollbar(r, &self.theme, rows_area, 0, visible, self.instances.len, u, self.scrollbarExpand(nowMs()));
+            paintScrollBar(self, .list, rows_area, frame.rows(first.*, visible, self.instances.len));
         }
 
         // ---- detail panel
-        const detail = Rect{
-            .x = list_card.right() + gap,
-            .y = body.y,
-            .w = body.w - list_w - gap,
-            .h = body.h,
-        };
+        const detail = split.detail;
         widgets.card(r, &self.theme, detail, u, false);
         const inner = detail.inset(20 * u);
 
@@ -3098,11 +2891,7 @@ pub const App = struct {
             // The name doubles as the editable title: renaming is the only edit a
             // user expects to do in place, so it should not cost a dialog.
             const name_rect = Rect{ .x = inner.x, .y = inner.y - 6 * u, .w = @min(inner.w, 380 * u), .h = 34 * u };
-            const focused = self.focus == .instance_name;
-            widgets.textBox(r, &self.theme, name_rect, self.instance_name.slice(), l10n.text(self.lang, .placeholder_instance_name), if (focused) self.instance_name.caret else null, .{
-                .focused = focused,
-                .hovered = sameHit(self.hot, .instance_name),
-            }, u);
+            widgets.textBox(r, &self.theme, name_rect, self.instance_name.slice(), l10n.text(self.lang, .placeholder_instance_name), self.instance_name.caret, self.textBoxState(.instance_name), u);
             self.pushHit(name_rect, .instance_name);
         } else {
             widgets.label(
@@ -3146,12 +2935,13 @@ pub const App = struct {
 
         var row_y = inner.y + 80 * u;
         const small_h = 22 * u;
+        const label_w = widgets.labelColumn(r, &.{ l10n.text(self.lang, .label_version), l10n.text(self.lang, .label_check), l10n.text(self.lang, .env_memory), l10n.text(self.lang, .label_inst_jvm) }, u);
 
         // 版本 — read-only, the instance is bound to one version id.
-        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, l10n.text(self.lang, .label_version), u);
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = label_w, .h = small_h }, l10n.text(self.lang, .label_version), u);
         self.labelElided(
             r,
-            .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = small_h },
+            .{ .x = inner.x + label_w, .y = row_y, .w = inner.w - label_w, .h = small_h },
             if (inst) |it| it.version_id else "—",
             tokens.typography.caption,
             theme_mod.color(p.text_secondary),
@@ -3161,10 +2951,10 @@ pub const App = struct {
 
         // Java — "跟随全局" (empty path) or a pinned runtime; the picker is
         // a compact combo box whose flyout lists the detected runtimes.
-        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, "Java", u);
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = label_w, .h = small_h }, "Java", u);
         if (inst != null) {
             const inst_java_open = self.flyout == .instance_java;
-            const inst_java_rect = Rect{ .x = inner.x + 76 * u, .y = row_y - 5 * u, .w = inner.w - 76 * u, .h = small_h + 10 * u };
+            const inst_java_rect = Rect{ .x = inner.x + label_w, .y = row_y - 5 * u, .w = inner.w - label_w, .h = small_h + 10 * u };
             widgets.comboBox(r, &self.theme, inst_java_rect, java_text, l10n.text(self.lang, .follow_global), .{
                 .hovered = sameHit(self.hot, .instance_java_pick) and !inst_java_open,
                 .pressed = inst_java_open,
@@ -3175,7 +2965,7 @@ pub const App = struct {
         } else {
             self.labelPathElided(
                 r,
-                .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = small_h },
+                .{ .x = inner.x + label_w, .y = row_y, .w = inner.w - label_w, .h = small_h },
                 java_text,
                 tokens.typography.caption,
                 theme_mod.color(p.text_tertiary),
@@ -3185,10 +2975,10 @@ pub const App = struct {
         row_y += 24 * u;
 
         // 内存 — per-instance override of the global value.
-        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, l10n.text(self.lang, .env_memory), u);
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = label_w, .h = small_h }, l10n.text(self.lang, .env_memory), u);
         self.labelElided(
             r,
-            .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u - 72 * u, .h = small_h },
+            .{ .x = inner.x + label_w, .y = row_y, .w = inner.w - label_w - 72 * u, .h = small_h },
             memory_text,
             tokens.typography.caption,
             theme_mod.color(p.text_secondary),
@@ -3200,22 +2990,22 @@ pub const App = struct {
                 .hovered = sameHit(self.hot, .instance_memory_dec),
                 .disabled = busy,
             }, u);
-            self.pushHit(dec, .instance_memory_dec);
+            if (!busy) self.pushHit(dec, .instance_memory_dec);
 
             const inc = Rect{ .x = dec.right() + 6 * u, .y = row_y, .w = 30 * u, .h = small_h };
             widgets.button(r, &self.theme, inc, "+", .subtle, .{
                 .hovered = sameHit(self.hot, .instance_memory_inc),
                 .disabled = busy,
             }, u);
-            self.pushHit(inc, .instance_memory_inc);
+            if (!busy) self.pushHit(inc, .instance_memory_inc);
         }
         row_y += 24 * u;
 
         // 资源校验 — toggles per instance.
-        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = small_h }, l10n.text(self.lang, .label_check), u);
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = label_w, .h = small_h }, l10n.text(self.lang, .label_check), u);
         self.labelElided(
             r,
-            .{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u - 72 * u, .h = small_h },
+            .{ .x = inner.x + label_w, .y = row_y, .w = inner.w - label_w - 72 * u, .h = small_h },
             check_text,
             tokens.typography.caption,
             theme_mod.color(p.text_secondary),
@@ -3227,19 +3017,15 @@ pub const App = struct {
                 .hovered = sameHit(self.hot, .instance_check),
                 .disabled = busy,
             }, u);
-            self.pushHit(toggle, .instance_check);
+            if (!busy) self.pushHit(toggle, .instance_check);
         }
         row_y += 28 * u;
 
         // JVM 参数 — per-instance extra arguments; empty means "use the global set".
-        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = 76 * u, .h = 28 * u }, l10n.text(self.lang, .label_inst_jvm), u);
+        self.formLabel(r, .{ .x = inner.x, .y = row_y, .w = label_w, .h = 28 * u }, l10n.text(self.lang, .label_inst_jvm), u);
         if (inst != null) {
-            const jvm_rect = Rect{ .x = inner.x + 76 * u, .y = row_y, .w = inner.w - 76 * u, .h = 28 * u };
-            const jvm_focused = self.focus == .instance_jvm;
-            widgets.textBox(r, &self.theme, jvm_rect, self.instance_jvm.slice(), l10n.text(self.lang, .placeholder_inst_jvm), if (jvm_focused) self.instance_jvm.caret else null, .{
-                .focused = jvm_focused,
-                .hovered = sameHit(self.hot, .instance_jvm),
-            }, u);
+            const jvm_rect = Rect{ .x = inner.x + label_w, .y = row_y, .w = inner.w - label_w, .h = 28 * u };
+            widgets.textBox(r, &self.theme, jvm_rect, self.instance_jvm.slice(), l10n.text(self.lang, .placeholder_inst_jvm), self.instance_jvm.caret, self.textBoxState(.instance_jvm), u);
             self.pushHit(jvm_rect, .instance_jvm);
         }
 
@@ -3272,7 +3058,7 @@ pub const App = struct {
                 .hovered = sameHit(self.hot, action.hit),
                 .disabled = action.disabled,
             }, u);
-            self.pushHit(rect, action.hit);
+            if (!action.disabled) self.pushHit(rect, action.hit);
         }
 
         const secondary = [_]struct {
@@ -3293,7 +3079,7 @@ pub const App = struct {
                 .hovered = sameHit(self.hot, action.hit),
                 .disabled = action.disabled,
             }, u);
-            self.pushHit(rect, action.hit);
+            if (!action.disabled) self.pushHit(rect, action.hit);
             secondary_x = rect.right() + gap_between;
         }
     }
@@ -3303,26 +3089,22 @@ pub const App = struct {
     fn paintSettings(self: *App, u: f32, body: Rect) void {
         const r = &self.renderer;
         const p = &self.theme.palette;
-        const gap = 12 * u;
-
-        const left_w = body.w * 0.5 - gap * 0.5;
-        const right_x = body.x + left_w + gap;
-
-        // ---- appearance
-        const look = Rect{ .x = body.x, .y = body.y, .w = left_w, .h = 156 * u };
+        const cards = layouts.settings(body, u);
+        const look = cards.appearance;
         widgets.card(r, &self.theme, look, u, false);
         const look_inner = look.inset(20 * u);
         self.cardTitle(r, .{ .x = look_inner.x, .y = look_inner.y, .w = look_inner.w, .h = 22 * u }, l10n.text(self.lang, .card_look), u);
 
-        // Accent preview lives in the header so the body keeps two control rows.
-        const swatch = Rect{ .x = look_inner.right() - 92 * u, .y = look_inner.y + 1 * u, .w = 20 * u, .h = 20 * u };
-        r.fillRound(swatch, 4 * u, theme_mod.color(p.accent.base));
+        // Accent preview stays in the card header.
         var accent_buf: [32]u8 = undefined;
         const accent_text = l10n.accentSwatch(&accent_buf, self.lang, @as(u24, @intCast((@as(u32, self.theme.accent.r) << 16) | (@as(u32, self.theme.accent.g) << 8) | self.theme.accent.b)));
+        const accent_width = @ceil(draw.measure(r, accent_text, .{ .size = tokens.typography.caption.size * u, .bold = false, .family = .ui })) + 1;
+        const swatch = Rect{ .x = look_inner.right() - accent_width - 28 * u, .y = look_inner.y + 1 * u, .w = 20 * u, .h = 20 * u };
+        draw.fillRound(r, swatch, 4 * u, theme_mod.color(p.accent.base));
         widgets.label(
             r,
             &self.theme,
-            .{ .x = swatch.right() + 8 * u, .y = swatch.y, .w = 64 * u, .h = 20 * u },
+            .{ .x = swatch.right() + 8 * u, .y = swatch.y, .w = accent_width, .h = 20 * u },
             accent_text,
             tokens.typography.caption,
             theme_mod.color(p.text_secondary),
@@ -3330,99 +3112,66 @@ pub const App = struct {
             .left,
         );
 
-        self.formLabel(r, .{ .x = look_inner.x, .y = look_inner.y + 32 * u, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .label_theme), u);
-        const theme_requests = [_]struct { request: theme_mod.Request, label: []const u8 }{
-            .{ .request = .system, .label = l10n.text(self.lang, .theme_system) },
-            .{ .request = .light, .label = l10n.text(self.lang, .theme_light) },
-            .{ .request = .dark, .label = l10n.text(self.lang, .theme_dark) },
-        };
-        var x = look_inner.x + 76 * u;
-        const theme_row_w = @max(@min((look_inner.w - 76 * u - 16 * u) / 3, 110 * u), 64 * u);
-        for (theme_requests) |entry| {
-            const rect = Rect{ .x = x, .y = look_inner.y + 32 * u, .w = theme_row_w, .h = 32 * u };
-            widgets.radio(r, &self.theme, rect, self.theme.request == entry.request, .{
-                .hovered = sameHit(self.hot, .{ .theme = entry.request }),
-                .pressed = sameHit(self.pressed, .{ .theme = entry.request }),
-            }, u);
-            widgets.label(
-                r,
-                &self.theme,
-                .{ .x = rect.x + 28 * u, .y = rect.y, .w = rect.w - 28 * u, .h = rect.h },
-                entry.label,
-                tokens.typography.body,
-                theme_mod.color(if (self.theme.request == entry.request) p.text_primary else p.text_secondary),
-                u,
-                .left,
-            );
-            self.pushHit(rect, .{ .theme = entry.request });
-            x += theme_row_w + 8 * u;
-        }
+        const label_width = widgets.labelColumn(r, &.{ l10n.text(self.lang, .label_theme), l10n.text(self.lang, .label_language) }, u);
+        paintChoices(self, .{ .label = .label_theme, .label_width = label_width, .selected = .{ .theme = self.theme.request }, .rect = .{ .x = look_inner.x, .y = look_inner.y + 32 * u, .w = look_inner.w, .h = 32 * u } }, [_]Choice{
+            .{ .key = .theme_system, .hit = .{ .theme = .system } },
+            .{ .key = .theme_light, .hit = .{ .theme = .light } },
+            .{ .key = .theme_dark, .hit = .{ .theme = .dark } },
+        });
+        paintChoices(self, .{ .label = .label_language, .label_width = label_width, .selected = .{ .language = self.config.properties.language }, .rect = .{ .x = look_inner.x, .y = look_inner.y + 72 * u, .w = look_inner.w, .h = 32 * u } }, [_]Choice{
+            .{ .key = .lang_system, .hit = .{ .language = .system } },
+            .{ .key = .lang_zh, .hit = .{ .language = .zh_cn } },
+            .{ .key = .lang_en, .hit = .{ .language = .en_us } },
+        });
 
-        // language
-        self.formLabel(r, .{ .x = look_inner.x, .y = look_inner.y + 72 * u, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .label_language), u);
-        const language_requests = [_]struct { request: config_mod.Language, label: []const u8 }{
-            .{ .request = .system, .label = l10n.text(self.lang, .lang_system) },
-            .{ .request = .zh_cn, .label = l10n.text(self.lang, .lang_zh) },
-            .{ .request = .en_us, .label = l10n.text(self.lang, .lang_en) },
-        };
-        const language_row_w = @max(@min((look_inner.w - 76 * u - 16 * u) / 3, 110 * u), 64 * u);
-        var lang_x = look_inner.x + 76 * u;
-        for (language_requests) |entry| {
-            const rect = Rect{ .x = lang_x, .y = look_inner.y + 72 * u, .w = language_row_w, .h = 32 * u };
-            const checked = self.config.properties.language == entry.request;
-            widgets.radio(r, &self.theme, rect, checked, .{
-                .hovered = sameHit(self.hot, .{ .language = entry.request }),
-                .pressed = sameHit(self.pressed, .{ .language = entry.request }),
-            }, u);
-            widgets.label(
-                r,
-                &self.theme,
-                .{ .x = rect.x + 28 * u, .y = rect.y, .w = rect.w - 28 * u, .h = rect.h },
-                entry.label,
-                tokens.typography.body,
-                theme_mod.color(if (checked) p.text_primary else p.text_secondary),
-                u,
-                .left,
-            );
-            self.pushHit(rect, .{ .language = entry.request });
-            lang_x += language_row_w + 8 * u;
-        }
+        const style_row = Rect{ .x = look_inner.x, .y = look_inner.y + 112 * u, .w = look_inner.w, .h = 32 * u };
+        const picker_w = @min(156 * u, style_row.w * 0.48);
+        const picker = Rect{ .x = style_row.right() - picker_w, .y = style_row.y, .w = picker_w, .h = style_row.h };
+        self.formLabel(r, .{ .x = style_row.x, .y = style_row.y, .w = style_row.w - picker.w - 8 * u, .h = style_row.h }, l10n.text(self.lang, .label_nav_style), u);
+        const style_open = self.flyout == .nav_style;
+        const style_label = l10n.text(self.lang, if (self.config.settings.nav_style == .left) .nav_style_left else .nav_style_top);
+        widgets.comboBox(r, &self.theme, picker, style_label, "", .{
+            .hovered = sameHit(self.hot, .nav_style),
+            .pressed = style_open,
+            .focused = style_open,
+        }, if (style_open) self.flyout_tween.value(nowMs()) else 0, u);
+        self.nav_style_rect = picker;
+        self.pushHit(picker, .nav_style);
+        const sound_row = Rect{ .x = style_row.x, .y = style_row.y + 40 * u, .w = style_row.w, .h = style_row.h };
+        const sound_switch = Rect{ .x = sound_row.right() - 40 * u, .y = sound_row.y, .w = 40 * u, .h = sound_row.h };
+        self.formLabel(r, sound_row, l10n.text(self.lang, .label_element_sound), u);
+        widgets.toggleSwitch(r, &self.theme, sound_switch, self.config.settings.element_sound, .{
+            .hovered = sameHit(self.hot, .element_sound),
+            .pressed = sameHit(self.pressed, .element_sound),
+        }, self.toggleExpand(nowMs()), u);
+        self.pushHit(sound_row, .element_sound);
 
         // ---- account
-        const account = Rect{ .x = body.x, .y = look.bottom() + gap, .w = left_w, .h = 104 * u };
+        const label_w = widgets.labelColumn(r, &.{ l10n.text(self.lang, .label_username), l10n.text(self.lang, .env_dir), l10n.text(self.lang, .label_memory_mb), l10n.text(self.lang, .label_global_jvm) }, u);
+        const account = cards.account;
         widgets.card(r, &self.theme, account, u, false);
         const acc_inner = account.inset(20 * u);
         self.cardTitle(r, .{ .x = acc_inner.x, .y = acc_inner.y, .w = acc_inner.w, .h = 22 * u }, l10n.text(self.lang, .card_account), u);
-        self.formLabel(r, .{ .x = acc_inner.x, .y = acc_inner.y + 30 * u, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .label_username), u);
-        const user_rect = Rect{ .x = acc_inner.x + 76 * u, .y = acc_inner.y + 30 * u, .w = acc_inner.w - 76 * u, .h = 32 * u };
-        widgets.textBox(r, &self.theme, user_rect, self.username.slice(), l10n.text(self.lang, .placeholder_username), if (self.focus == .username and self.caret_on) self.username.caret else null, .{
-            .focused = self.focus == .username,
-            .hovered = sameHit(self.hot, .username),
-        }, u);
+        self.formLabel(r, .{ .x = acc_inner.x, .y = acc_inner.y + 30 * u, .w = label_w, .h = 32 * u }, l10n.text(self.lang, .label_username), u);
+        const user_rect = Rect{ .x = acc_inner.x + label_w, .y = acc_inner.y + 30 * u, .w = acc_inner.w - label_w, .h = 32 * u };
+        widgets.textBox(r, &self.theme, user_rect, self.username.slice(), l10n.text(self.lang, .placeholder_username), self.username.caret, self.textBoxState(.username), u);
         self.pushHit(user_rect, .username);
 
         // ---- game
-        const game = Rect{ .x = body.x, .y = account.bottom() + gap, .w = left_w, .h = 236 * u };
+        const game = cards.game;
         widgets.card(r, &self.theme, game, u, false);
         const game_inner = game.inset(20 * u);
         self.cardTitle(r, .{ .x = game_inner.x, .y = game_inner.y, .w = game_inner.w, .h = 22 * u }, l10n.text(self.lang, .card_game), u);
 
-        self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 30 * u, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .env_dir), u);
-        const root_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 30 * u, .w = game_inner.w - 76 * u, .h = 32 * u };
-        widgets.textBox(r, &self.theme, root_rect, self.game_root.slice(), "…\\.minecraft", if (self.focus == .game_root and self.caret_on) self.game_root.caret else null, .{
-            .focused = self.focus == .game_root,
-            .hovered = sameHit(self.hot, .game_root),
-        }, u);
+        self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 30 * u, .w = label_w, .h = 32 * u }, l10n.text(self.lang, .env_dir), u);
+        const root_rect = Rect{ .x = game_inner.x + label_w, .y = game_inner.y + 30 * u, .w = game_inner.w - label_w, .h = 32 * u };
+        widgets.textBox(r, &self.theme, root_rect, self.game_root.slice(), "…\\.minecraft", self.game_root.caret, self.textBoxState(.game_root), u);
         self.pushHit(root_rect, .game_root);
 
-        self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 74 * u, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .label_memory_mb), u);
+        self.formLabel(r, .{ .x = game_inner.x, .y = game_inner.y + 74 * u, .w = label_w, .h = 32 * u }, l10n.text(self.lang, .label_memory_mb), u);
         // NumberBox pattern: the text field carries two attached spin buttons.
-        const mem_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 74 * u, .w = 160 * u, .h = 32 * u };
-        widgets.textBox(r, &self.theme, mem_rect, self.memory.slice(), "2048", if (self.focus == .memory and self.caret_on) self.memory.caret else null, .{
-            .focused = self.focus == .memory,
-            .hovered = sameHit(self.hot, .memory),
-            .text_right = 56 * u,
-        }, u);
+        const mem_rect = Rect{ .x = game_inner.x + label_w, .y = game_inner.y + 74 * u, .w = 160 * u, .h = 32 * u };
+        widgets.textBox(r, &self.theme, mem_rect, self.memory.slice(), "2048", self.memory.caret, self.textBoxState(.memory), u);
         self.pushHit(mem_rect, .memory);
 
         const dec_rect = Rect{
@@ -3449,15 +3198,12 @@ pub const App = struct {
         }, u);
         self.pushHit(inc_rect, .memory_inc);
 
-        const jvm_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 158 * u, .w = game_inner.w - 76 * u, .h = 32 * u };
-        self.formLabel(r, .{ .x = game_inner.x, .y = jvm_rect.y, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .label_global_jvm), u);
-        widgets.textBox(r, &self.theme, jvm_rect, self.jvm_args.slice(), l10n.text(self.lang, .placeholder_jvm), if (self.focus == .jvm_args and self.caret_on) self.jvm_args.caret else null, .{
-            .focused = self.focus == .jvm_args,
-            .hovered = sameHit(self.hot, .jvm_args),
-        }, u);
+        const jvm_rect = Rect{ .x = game_inner.x + label_w, .y = game_inner.y + 158 * u, .w = game_inner.w - label_w, .h = 32 * u };
+        self.formLabel(r, .{ .x = game_inner.x, .y = jvm_rect.y, .w = label_w, .h = 32 * u }, l10n.text(self.lang, .label_global_jvm), u);
+        widgets.textBox(r, &self.theme, jvm_rect, self.jvm_args.slice(), l10n.text(self.lang, .placeholder_jvm), self.jvm_args.caret, self.textBoxState(.jvm_args), u);
         self.pushHit(jvm_rect, .jvm_args);
 
-        const check_rect = Rect{ .x = game_inner.x + 76 * u, .y = game_inner.y + 118 * u, .w = 260 * u, .h = 28 * u };
+        const check_rect = Rect{ .x = game_inner.x + label_w, .y = game_inner.y + 118 * u, .w = game_inner.w - label_w, .h = 28 * u };
         widgets.checkbox(r, &self.theme, check_rect, self.config.launch.check_resources, .{
             .hovered = sameHit(self.hot, .check_assets),
             .pressed = sameHit(self.pressed, .check_assets),
@@ -3465,7 +3211,7 @@ pub const App = struct {
         widgets.label(
             r,
             &self.theme,
-            .{ .x = check_rect.x + 28 * u, .y = check_rect.y, .w = 200 * u, .h = 28 * u },
+            .{ .x = check_rect.x + 28 * u, .y = check_rect.y, .w = check_rect.w - 28 * u, .h = 28 * u },
             l10n.text(self.lang, .check_verify_assets),
             tokens.typography.body,
             theme_mod.color(p.text_secondary),
@@ -3473,10 +3219,9 @@ pub const App = struct {
             .left,
         );
         self.pushHit(check_rect, .check_assets);
-        self.pushHit(.{ .x = check_rect.x + 28 * u, .y = check_rect.y, .w = 220 * u, .h = 28 * u }, .check_assets);
 
         // ---- java
-        const java_card = Rect{ .x = right_x, .y = body.y, .w = left_w, .h = 220 * u };
+        const java_card = cards.java;
         widgets.card(r, &self.theme, java_card, u, false);
         const java_inner = java_card.inset(20 * u);
         self.cardTitle(r, .{ .x = java_inner.x, .y = java_inner.y, .w = java_inner.w - 28 * u, .h = 22 * u }, l10n.text(self.lang, .card_java), u);
@@ -3528,7 +3273,7 @@ pub const App = struct {
             .hovered = sameHit(self.hot, .java_mft_search),
             .disabled = mft_pending and (!mft_active or mft_stopping),
         }, u);
-        self.pushHit(mft_search_rect, .java_mft_search);
+        if (!mft_pending or (mft_active and !mft_stopping)) self.pushHit(mft_search_rect, .java_mft_search);
 
         const refind_rect = Rect{ .x = java_inner.right() - 120 * u, .y = java_inner.bottom() - 32 * u, .w = 120 * u, .h = 32 * u };
         widgets.button(r, &self.theme, refind_rect, l10n.text(self.lang, .btn_refind), .standard, .{ .hovered = sameHit(self.hot, .refind_java) }, u);
@@ -3555,7 +3300,7 @@ pub const App = struct {
                 .hovered = sameHit(self.hot, .java_download),
                 .disabled = busy,
             }, u);
-            self.pushHit(download_rect, .java_download);
+            if (!busy) self.pushHit(download_rect, .java_download);
             combo_right = download_rect.x - 8 * u;
         }
         const java_combo_rect = Rect{ .x = java_inner.x, .y = refind_rect.y, .w = combo_right - java_inner.x, .h = 32 * u };
@@ -3565,43 +3310,21 @@ pub const App = struct {
             .focused = java_open,
             .disabled = self.runtimes.len == 0,
         }, if (java_open) self.flyout_tween.value(nowMs()) else 0, u);
-        self.pushHit(java_combo_rect, .java_pick);
+        if (self.runtimes.len > 0) self.pushHit(java_combo_rect, .java_pick);
         self.java_pick_rect = java_combo_rect;
 
         // ---- diagnostics
-        const diag = Rect{ .x = right_x, .y = java_card.bottom() + gap, .w = left_w, .h = 172 * u };
+        const diag = cards.diagnostics;
         widgets.card(r, &self.theme, diag, u, false);
         const diag_inner = diag.inset(20 * u);
         self.cardTitle(r, .{ .x = diag_inner.x, .y = diag_inner.y, .w = diag_inner.w, .h = 22 * u }, l10n.text(self.lang, .card_diag), u);
 
-        self.formLabel(r, .{ .x = diag_inner.x, .y = diag_inner.y + 32 * u, .w = 76 * u, .h = 32 * u }, l10n.text(self.lang, .label_level), u);
-        const levels = [_]struct { index: u8, label: []const u8 }{
-            .{ .index = 0, .label = l10n.text(self.lang, .level_debug) },
-            .{ .index = 1, .label = l10n.text(self.lang, .level_info) },
-            .{ .index = 2, .label = l10n.text(self.lang, .level_warn) },
-            .{ .index = 3, .label = l10n.text(self.lang, .level_err) },
-        };
-        var lx = diag_inner.x + 76 * u;
-        const level_row_w = @max(@min((diag_inner.w - 76 * u - 18 * u) / 4, 80 * u), 56 * u);
-        for (levels) |entry| {
-            const rect = Rect{ .x = lx, .y = diag_inner.y + 32 * u, .w = level_row_w, .h = 32 * u };
-            widgets.radio(r, &self.theme, rect, self.log_level == entry.index, .{
-                .hovered = sameHit(self.hot, .{ .log_level = entry.index }),
-                .pressed = sameHit(self.pressed, .{ .log_level = entry.index }),
-            }, u);
-            widgets.label(
-                r,
-                &self.theme,
-                .{ .x = rect.x + 28 * u, .y = rect.y, .w = rect.w - 28 * u, .h = rect.h },
-                entry.label,
-                tokens.typography.body,
-                theme_mod.color(if (self.log_level == entry.index) p.text_primary else p.text_secondary),
-                u,
-                .left,
-            );
-            self.pushHit(rect, .{ .log_level = entry.index });
-            lx += level_row_w + 6 * u;
-        }
+        paintChoices(self, .{ .label = .label_level, .label_width = widgets.labelColumn(r, &.{l10n.text(self.lang, .label_level)}, u), .selected = .{ .log_level = self.log_level }, .rect = .{ .x = diag_inner.x, .y = diag_inner.y + 32 * u, .w = diag_inner.w, .h = 32 * u } }, [_]Choice{
+            .{ .key = .level_debug, .hit = .{ .log_level = 0 } },
+            .{ .key = .level_info, .hit = .{ .log_level = 1 } },
+            .{ .key = .level_warn, .hit = .{ .log_level = 2 } },
+            .{ .key = .level_err, .hit = .{ .log_level = 3 } },
+        });
 
         const export_rect = Rect{ .x = diag_inner.x, .y = diag_inner.bottom() - 32 * u, .w = 140 * u, .h = 32 * u };
         widgets.button(r, &self.theme, export_rect, l10n.text(self.lang, .btn_export_diag), .standard, .{ .hovered = sameHit(self.hot, .export_diag) }, u);
@@ -3623,92 +3346,66 @@ pub const App = struct {
     /// 250ms (WinUI OverlayOpeningAnimation), closes over 167ms, lists every
     /// option with an accent pill on the selected one, and light-dismisses.
     fn paintFlyout(self: *App, u: f32, width: f32, height: f32) void {
-        const kind = self.flyout;
-        if (kind == .none) return;
-
+        if (self.flyout == .none) return;
         const r = &self.renderer;
-        const p = &self.theme.palette;
-        // value() already applies the curve; the open/close choice only
-        // decides which of the two Fluent curves is in effect.
-        const eased = self.flyout_tween.value(nowMs());
-        const alpha = eased;
-        const anchor = self.flyout_anchor;
-        const row_h = 32 * u;
-        const inset = 8 * u;
-        const count = self.flyoutCount();
-        if (count == 0) {
+        const alpha = self.flyout_tween.value(nowMs());
+        const top = title_bar.height * u;
+        const bounds = Rect{ .x = 0, .y = top, .w = width, .h = height - top };
+        const layout = ui.flyout.arrange(.{
+            .bounds = bounds,
+            .anchor = self.flyout_anchor,
+            .scale = u,
+            .count = self.flyoutCount(),
+            .first = self.flyout_first,
+            .reveal = self.flyout_cursor,
+            .progress = alpha,
+        }) orelse {
             self.flyout = .none;
             return;
-        }
-
-        // PopupThemeTransition: the sheet starts 50 DIP away from its resting
-        // position along the placement edge and slides in while fading; closing
-        // reverses it (offset 0/50, 250ms in, 167ms out).
-        const total_h = @as(f32, @floatFromInt(count)) * row_h + inset * 2;
-        const opens_down = anchor.y + anchor.h + total_h <= height - 8 * u;
-        const direction: f32 = if (opens_down) 1.0 else -1.0;
-        const slide = anim.popup.offset * u * (1.0 - eased) * direction;
-
-        var surface_w = anchor.w;
-        const surface_h = total_h;
-        var surface_x = anchor.x;
-        var surface_y = anchor.bottom() + 4 * u;
-        if (!opens_down) surface_y = anchor.y - 4 * u - surface_h;
-        surface_x = @max(@min(surface_x, width - surface_w - 8 * u), 8 * u);
-        surface_w = @max(@min(surface_w, width - 16 * u), 120 * u);
-        if (surface_y < 8 * u) surface_y = 8 * u;
-
-        // Light dismiss: a full-window hit under the option rows.
-        self.pushHit(Rect{ .x = 0, .y = 0, .w = width, .h = height }, .dismiss);
-
-        // Surface: a solid, theme-aware sheet (WinUI flyouts are opaque, and
-        // the open/close fade applies to the whole sheet), the translucent
-        // layer tint on top, the flyout stroke rim and a soft drop shadow.
-        // Every fill's alpha is the fade multiplied by its resting alpha.
-        const surface = Rect{ .x = surface_x, .y = surface_y + slide, .w = surface_w, .h = surface_h };
-        const layer_base = theme_mod.color(p.layer_fill);
-        r.fillRound(surface, 8 * u, Color{ .r = 0, .g = 0, .b = 0, .a = 0.30 * alpha });
-        r.fillRound(surface, 8 * u, theme_mod.color(p.window_background).withAlpha(alpha));
-        r.fillRound(surface, 8 * u, layer_base.withAlpha(layer_base.a * alpha));
-        r.strokeRound(surface, 8 * u, theme_mod.color(p.flyout_stroke).withAlpha(theme_mod.color(p.flyout_stroke).a * alpha), 1);
-
-        // Options: 32u rows, hover pill, accent pill on the selected row.
+        };
+        self.flyout_first = layout.first;
+        if (self.flyout_tween.to == 1) self.pushHit(.{ .x = 0, .y = 0, .w = width, .h = height }, .dismiss);
+        if (alpha <= 0.002) return;
+        draw.pushClip(r, draw.intersection(bounds, layout.rect.inset(-12 * u)));
+        defer draw.popClip(r);
+        if (alpha < 1) draw.pushOpacity(r, alpha);
+        defer if (alpha < 1) draw.popOpacity(r);
+        ui.flyout.paintSurface(r, &self.theme, layout);
         const selected = self.flyoutSelectedIndex();
-        var option_y = surface.y + inset;
-        var index: usize = 0;
-        while (index < count) : (index += 1) {
-            const row = Rect{ .x = surface.x + 4 * u, .y = option_y, .w = surface.w - 8 * u, .h = row_h };
-            const hovered = sameHit(self.hot, .{ .flyout_option = index }) and self.flyout_tween.to == 1;
-            if (hovered) {
-                const hover = theme_mod.color(p.subtle_hover);
-                r.fillRound(row, 4 * u, hover.withAlpha(hover.a * alpha));
-            }
-            if (selected == index) {
-                // WinUI ComboBoxItemPill: a 3x16 accent bar on the leading edge.
-                r.fillRound(
-                    .{ .x = row.x + 4 * u, .y = row.y + (row_h - 16 * u) / 2, .w = 3 * u, .h = 16 * u },
-                    1.5 * u,
-                    theme_mod.color(p.accent_fill).withAlpha(alpha),
-                );
-            }
-            widgets.label(
-                r,
-                &self.theme,
-                .{ .x = row.x + 16 * u, .y = row.y, .w = row.w - 20 * u, .h = row_h },
-                self.flyoutOptionText(index),
-                tokens.typography.body,
-                theme_mod.color(p.text_primary).withAlpha(alpha),
-                u,
-                .left,
-            );
-            self.pushHit(row, .{ .flyout_option = index });
-            option_y += row_h;
+        for (layout.first..layout.end) |index| {
+            const hit: Hit = .{ .flyout_option = index };
+            const icon = if (self.flyout == .nav_more) self.menu[nav.overflowIndex(&self.menu, index) orelse continue].icon else "";
+            const row = ui.flyout.paintOption(r, &self.theme, layout, index, .{
+                .label = self.flyoutOptionText(index),
+                .selected = selected == index,
+                .icon = icon,
+                .hovered = sameHit(self.hot, hit),
+                .focused = self.keyboard != null and self.flyout_cursor == index,
+            });
+            if (self.flyout_tween.to == 1) self.pushHit(draw.intersection(row, bounds), hit);
         }
     }
 
     /// Applies the option the user just picked, then starts the close fade.
     fn commitFlyout(self: *App, index: usize) void {
+        if (self.flyout_tween.to == 0 or index >= self.flyoutCount()) return;
+        self.closeFlyout();
         switch (self.flyout) {
+            .nav_style => {
+                const style: config_mod.NavStyle = if (index == 0) .left else .top;
+                if (style != self.config.settings.nav_style) {
+                    self.config.settings.nav_style = style;
+                    self.flyout = .none;
+                    self.hot = null;
+                    self.scrolls[@backingInt(Page.settings)].offset = 0;
+                    self.saveConfig();
+                }
+            },
+            .nav_more => {
+                const i = nav.overflowIndex(&self.menu, index) orelse return;
+                self.flyout = .none;
+                navigate(self, nav_pages[i], .forward);
+            },
             .version => {
                 if (index < self.version_ids.items.len) {
                     self.version_index = index;
@@ -3719,7 +3416,6 @@ pub const App = struct {
             .instance_java => self.pickInstanceJava(index),
             .none => {},
         }
-        self.closeFlyout();
         self.invalidate();
     }
 
@@ -3755,8 +3451,7 @@ pub const App = struct {
             u,
             .left,
         );
-        self.pushHit(auto_rect, .log_autoscroll);
-        self.pushHit(.{ .x = auto_rect.x + 50 * u, .y = auto_rect.y, .w = 120 * u, .h = bar_h }, .log_autoscroll);
+        self.pushHit(.{ .x = auto_rect.x, .y = auto_rect.y, .w = 170 * u, .h = bar_h }, .log_autoscroll);
 
         var count_buf: [64]u8 = undefined;
         const count_text = l10n.logCount(&count_buf, self.lang, self.logCount());
@@ -3778,7 +3473,7 @@ pub const App = struct {
             .w = inner.w,
             .h = inner.h - bar_h - 10 * u,
         };
-        r.fillRound(log_rect, 4 * u, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.25 else 0.04));
+        draw.fillRound(r, log_rect, 4 * u, Color.hex(0x000000).withAlpha(if (self.theme.isDark()) 0.25 else 0.04));
 
         const line_h = 18 * u;
         const visible = @max(@as(usize, @intFromFloat(@floor((log_rect.h - 16 * u) / line_h))), 1);
@@ -3787,8 +3482,8 @@ pub const App = struct {
         if (self.log_scroll > max_scroll) self.log_scroll = max_scroll;
         const first = if (total > visible) total - visible - self.log_scroll else 0;
 
-        r.pushClip(log_rect);
-        defer r.popClip();
+        draw.pushClip(r, log_rect);
+        defer draw.popClip(r);
 
         var row: usize = 0;
         while (row < visible) : (row += 1) {
@@ -3801,7 +3496,7 @@ pub const App = struct {
             if (std.mem.indexOf(u8, line, "WARN") != null) color_value = p.caution;
             if (std.mem.indexOf(u8, line, "DEBUG") != null) color_value = p.text_tertiary;
 
-            r.text(line, .{
+            draw.text(r, line, .{
                 .x = log_rect.x + 12 * u,
                 .y = log_rect.y + 8 * u + @as(f32, @floatFromInt(row)) * line_h,
                 .w = log_rect.w - 28 * u,
@@ -3814,8 +3509,7 @@ pub const App = struct {
             });
         }
 
-        self.scroll_zone = Rect{ .x = log_rect.right() - 14 * u, .y = log_rect.y, .w = 14 * u, .h = log_rect.h };
-        widgets.scrollbar(r, &self.theme, log_rect.inset(6 * u), first, visible, total, u, self.scrollbarExpand(nowMs()));
+        paintScrollBar(self, .list, log_rect.inset(6 * u), frame.rows(first, visible, total));
     }
 
     // ------------------------------------------------------------------- launching
@@ -4095,6 +3789,11 @@ pub const App = struct {
 
     fn activate(self: *App, hit: Hit) void {
         switch (hit) {
+            .cap_min, .cap_max, .cap_close, .back, .hamburger, .dismiss, .dismiss_pane, .scroll_bar, .pane, .flyout_option, .nav_more, .nav_style, .version, .java_pick, .instance_java_pick, .username, .game_root, .memory, .instance_name, .instance_jvm, .jvm_args => {},
+            else => feedback.request(&self.sounds, .invoke),
+        }
+        switch (hit) {
+            .pane, .scroll_bar => return,
             .java_mft_search => {
                 if (mftSearchBusy(self)) {
                     requestMftSearchCancel(self);
@@ -4104,37 +3803,22 @@ pub const App = struct {
                 self.invalidate();
             },
             .back => {
-                const last = self.history.pop() orelse {
-                    self.invalidate();
-                    return;
-                };
-                const previous = self.page;
-                self.page = last;
+                const last = self.history.pop() orelse return;
+                feedback.request(&self.sounds, .go_back);
+                navigate(self, last, .back);
+            },
+            .hamburger, .dismiss_pane => {
+                if (hit == .dismiss_pane and !nav.isOverlayOpen(&self.navigation)) return;
                 self.setFocus(.none);
-                self.beginPageTransition(previous, true);
-                self.beginIndicatorSlide(last);
-                if (last == footer_page) self.beginGearSpin(nowMs());
-                switch (last) {
-                    .settings => self.ensureRuntimes(),
-                    .instances => self.ensureInstances(),
-                    .logs => self.ensureLogRing(),
-                    else => {},
-                }
+                nav.toggle(&self.navigation, nowMs(), self.motion_mode);
+                feedback.request(&self.sounds, if (self.navigation.expansion.to == 1) .show else .hide);
                 self.invalidate();
             },
-            .hamburger => {
-                self.nav_expanded = !self.nav_expanded;
-                self.setFocus(.none);
-                // SplitView pane: opens over 200ms, closes over 100ms, both on
-                // the same (0, 0.35, 0.15, 1) spline.
-                const track = if (self.nav_expanded) anim.pane.open else anim.pane.close;
-                self.nav_tween.begin(
-                    nowMs(),
-                    self.nav_tween.value(nowMs()),
-                    if (self.nav_expanded) 1 else 0,
-                    self.motionMs(track.duration_ms),
-                    anim.curve.split_view_pane,
-                );
+            .nav_more => self.openFlyout(.nav_more, self.more_rect orelse return),
+            .nav_style => self.openFlyout(.nav_style, self.nav_style_rect),
+            .element_sound => {
+                self.config.settings.element_sound = !self.config.settings.element_sound;
+                self.saveConfig();
                 self.invalidate();
             },
             .cap_min => {
@@ -4150,37 +3834,14 @@ pub const App = struct {
             .cap_close => {
                 c.PostQuitMessage(0);
             },
-            .nav => |page| {
-                const previous = self.page;
-                if (previous != page) {
-                    // Back navigation pops instead of pushing, so the stack holds
-                    // only real forward transitions. Keep it bounded anyway.
-                    if (self.history.items.len >= 64) {
-                        std.mem.copyForwards(Page, self.history.items[0 .. self.history.items.len - 1], self.history.items[1..]);
-                        self.history.items[self.history.items.len - 1] = previous;
-                    } else {
-                        self.history.append(self.allocator, previous) catch {};
-                    }
-                }
-                self.page = page;
-                self.setFocus(.none);
-                self.beginPageTransition(previous, false);
-                self.beginIndicatorSlide(page);
-                if (page == footer_page) self.beginGearSpin(nowMs());
-                switch (page) {
-                    .settings => self.ensureRuntimes(),
-                    .instances => self.ensureInstances(),
-                    .logs => self.ensureLogRing(),
-                    else => {},
-                }
-                self.invalidate();
-            },
+            .nav => |page| navigate(self, page, .forward),
             .launch, .instance_launch => self.startLaunch(),
             .instance_verify => self.startLaunchMode(.verify),
             .cancel => if (self.game_pid != 0) self.terminateGame() else self.progress.requestCancel(),
-            .username => {
-                self.focus = .username;
-                self.username.caret = self.username.len;
+            inline .username, .game_root, .memory, .instance_name, .instance_jvm, .jvm_args => |_, tag| {
+                self.setFocus(@unionInit(Focus, @tagName(tag), {}));
+                const field = &@field(self, @tagName(tag));
+                field.caret = field.len;
                 self.invalidate();
             },
             .version => {
@@ -4195,31 +3856,6 @@ pub const App = struct {
                     self.setFocus(.none);
                     self.openFlyout(.version, self.version_rect);
                 }
-                self.invalidate();
-            },
-            .game_root => {
-                self.focus = .game_root;
-                self.game_root.caret = self.game_root.len;
-                self.invalidate();
-            },
-            .memory => {
-                self.focus = .memory;
-                self.memory.caret = self.memory.len;
-                self.invalidate();
-            },
-            .instance_name => {
-                self.focus = .instance_name;
-                self.instance_name.caret = self.instance_name.len;
-                self.invalidate();
-            },
-            .instance_jvm => {
-                self.focus = .instance_jvm;
-                self.instance_jvm.caret = self.instance_jvm.len;
-                self.invalidate();
-            },
-            .jvm_args => {
-                self.focus = .jvm_args;
-                self.jvm_args.caret = self.jvm_args.len;
                 self.invalidate();
             },
             .theme => |request| {
@@ -4299,8 +3935,7 @@ pub const App = struct {
                 if (self.version_index < self.version_ids.items.len) {
                     self.version.set(self.version_ids.items[self.version_index]);
                     self.createInstance();
-                    self.page = .instances;
-                    self.invalidate();
+                    navigate(self, .instances, .forward);
                 }
             },
             .version_remote_install => self.startRemoteInstall(),
@@ -4422,46 +4057,54 @@ pub const App = struct {
         };
     }
 
-    fn cycleFocus(self: *App) void {
-        self.setFocus(switch (self.focus) {
-            .none => .username,
-            .username => .game_root,
-            .game_root => .memory,
-            .memory => .instance_name,
-            .instance_name => .instance_jvm,
-            .instance_jvm => .jvm_args,
-            .jvm_args => .none,
-        });
-        if (self.focusedField()) |field| field.caret = field.len;
-        self.invalidate();
-    }
-
     fn onKeyDown(self: *App, vk: usize) void {
         const ctrl = (@as(u16, @bitCast(c.GetKeyState(c.VK_CONTROL))) & 0x8000) != 0;
-
-        if (vk == c.VK_TAB) {
-            self.cycleFocus();
-            return;
-        }
-        if (vk == c.VK_ESCAPE and self.flyoutOpen()) {
-            self.closeFlyout();
+        const shift = (@as(u16, @bitCast(c.GetKeyState(c.VK_SHIFT))) & 0x8000) != 0;
+        if (self.flyoutOpen()) return flyoutKey(self, vk);
+        if (vk == c.VK_ESCAPE) {
+            if (nav.isOverlayOpen(&self.navigation)) self.activate(.dismiss_pane);
+            self.keyboard = null;
+            self.setFocus(.none);
             self.invalidate();
             return;
         }
-        if (vk == c.VK_RETURN and self.flyoutOpen()) {
-            // Enter picks the selected option (or closes on a no-match list).
-            self.commitFlyout(self.flyoutSelectedIndex() orelse self.flyoutCount());
+        const direction: ui.input.Direction = if (shift) .previous else .next;
+        if (vk == c.VK_TAB) return focusStep(self, .{ .direction = direction, .scope = if (nav.isOverlayOpen(&self.navigation)) .group else .tab });
+        if (vk == c.VK_F6) {
+            if (self.navigation.mode == .minimal and !nav.isOverlayOpen(&self.navigation)) self.activate(.hamburger);
+            self.keyboard = .{ .nav = self.page };
+            self.setFocus(.none);
+            feedback.request(&self.sounds, .focus);
+            self.invalidate();
             return;
+        }
+        if (vk == c.VK_PRIOR or vk == c.VK_NEXT) {
+            if (nav.isOverlayOpen(&self.navigation)) return;
+            const focused_row = if (self.keyboard) |key| key == .instance or key == .version_row else false;
+            const target: ScrollTarget = if (self.page == .logs or focused_row) .list else .page;
+            const bar = self.regions[@backingInt(target)].bar orelse return;
+            _ = scrollBy(self, target, if (vk == c.VK_PRIOR) -bar.view.visible else bar.view.visible);
+            return;
+        }
+        if (self.keyboard) |key| {
+            if (self.focus == .none and (vk == c.VK_RETURN or vk == c.VK_SPACE)) {
+                for (self.hits.items) |entry| {
+                    if (sameHit(entry.hit, key)) return self.activate(key);
+                }
+                return;
+            }
+            if (key == .nav or key == .nav_more) {
+                const top = self.navigation.mode == .top;
+                if (vk == (if (top) @as(usize, c.VK_LEFT) else c.VK_UP)) return focusStep(self, .{ .scope = .group, .direction = .previous });
+                if (vk == (if (top) @as(usize, c.VK_RIGHT) else c.VK_DOWN)) return focusStep(self, .{ .scope = .group });
+            }
+            if (vk == c.VK_DOWN and (key == .nav_style or key == .version or key == .java_pick or key == .instance_java_pick)) return self.activate(key);
         }
         if (vk == c.VK_RETURN) {
             if (self.focus != .none) self.commitField(self.focus);
-            self.startLaunch();
-            return;
-        }
-        if (vk == c.VK_ESCAPE) {
-            self.setFocus(.none);
-            self.closeFlyout();
-            self.invalidate();
+            if (self.page == .home and !nav.isOverlayOpen(&self.navigation)) {
+                for (self.hits.items) |entry| if (entry.hit == .launch) return self.activate(.launch);
+            }
             return;
         }
         if (vk == 0x56 and ctrl) {
@@ -4518,16 +4161,20 @@ pub const App = struct {
     }
 
     fn onMouseWheel(self: *App, delta: i16) void {
-        if (self.page != .logs) return;
-        const lines: usize = 3;
-        if (delta > 0) {
-            self.log_scroll = @min(self.log_scroll + lines, self.logCount());
-            self.log_autoscroll = false;
-        } else {
-            self.log_scroll = if (self.log_scroll > lines) self.log_scroll - lines else 0;
-            if (self.log_scroll == 0) self.log_autoscroll = true;
+        if (delta == 0 or nav.isOverlayOpen(&self.navigation)) return;
+        if (self.flyoutOpen()) {
+            self.flyout_cursor = null;
+            self.flyout_first = if (delta > 0) self.flyout_first -| 3 else self.flyout_first + 3;
+            self.invalidate();
+            return;
         }
-        self.invalidate();
+        if (self.regions[@backingInt(ScrollTarget.list)].viewport) |viewport| {
+            if (self.page == .logs or viewport.contains(self.pointer.x, self.pointer.y)) {
+                const rows: f32 = @floatFromInt(@max(1, @divTrunc(@as(i32, @intCast(@abs(delta))), 40)));
+                if (scrollBy(self, .list, if (delta > 0) -rows else rows)) return;
+            }
+        }
+        _ = scrollBy(self, .page, -@as(f32, @floatFromInt(delta)) * 0.8);
     }
 
     // ------------------------------------------------------------------- window
@@ -4642,48 +4289,18 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
     g_app = self;
     defer g_app = null;
 
-    // The composition target must exist before any paint: it builds the D3D11
-    // device, the swapchain and the DComp visual tree.
-    self.composition = host.Composition.init(self.hwnd, @intFromFloat(App.design_width), @intFromFloat(App.design_height)) catch |err| {
-        self.logger.log(.err, "app", "创建合成窗口失败: {s}", .{@errorName(err)});
-        return err;
-    };
-    self.has_composition = true;
-
     self.mica = system.applyBackdrop(self.hwnd, .mica);
     system.setCorners(self.hwnd, .round);
     system.setDarkTitleBar(self.hwnd, self.theme.isDark());
 
-    window.show();
-    // Size after showing: the client rect drives the swapchain dimensions.
+    // Create only the final, DPI-sized swapchain. WM_SIZE can arrive synchronously.
     App.resizeToDesignSize(self.hwnd);
-    self.syncSurfaceSize();
-
-    self.renderer = try d2d.Renderer.init(&self.composition);
-    self.has_renderer = true;
-    // Hybrid painter seams: GDI text rasterization and the CPU-surface upload
-    // into the swapchain. The D2D renderer has neither declaration, so these
-    // blocks compile away in the D2D build.
-    if (comptime @hasDecl(d2d.Renderer, "setTextBackend")) {
-        d2d.Renderer.setTextBackend(&self.renderer, .{
-            .context = &self.hybrid_text,
-            .draw = gdi_text.draw,
-            .measure = gdi_text.measure,
-        });
-    }
-    if (comptime @hasDecl(d2d.Renderer, "setSurfaceSink")) {
-        d2d.Renderer.setSurfaceSink(&self.renderer, .{
-            .context = &self.composition,
-            .present = App.surfaceSink,
-        });
-    }
-    // Startup record: which painter the binary carries and the DPI scale its
-    // first frame will use. This is the fastest way to tell a hybrid build from
-    // the D2D one when two installed binaries are in play.
-    self.logger.log(.info, "app", "渲染后端 {s}，DPI={d} scale={d:.2}", .{
-        @typeName(d2d.Renderer),
-        d2d.windowDpi(self.hwnd),
-        @as(f32, @floatFromInt(d2d.windowDpi(self.hwnd))) / 96.0,
+    try self.createSurface();
+    window.show();
+    self.logger.log(.info, "app", "D3D11 {s}，DPI={d} scale={d:.2}", .{
+        @tagName(self.composition.driver),
+        draw.windowDpi(self.hwnd),
+        @as(f32, @floatFromInt(draw.windowDpi(self.hwnd))) / 96.0,
     });
 
     self.logger.log(.info, "app", "界面已启动，配置目录 {s}", .{self.launcher_dir});
@@ -4691,10 +4308,14 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
     window.requestRedraw();
 
     while (host.pump()) {
-        self.tick();
-        std.Io.sleep(mcl.io.get(), .fromMilliseconds(4), .awake) catch {};
+        const timeout = self.tick();
+        if (timeout != 0) host.waitForInput(timeout) catch |err| {
+            self.logger.log(.err, "app", "等待窗口消息失败: {s}", .{@errorName(err)});
+            break;
+        };
     }
 
+    logSoundFailure(self, feedback.deinit(&self.sounds, mcl.io.get()));
     if (self.running) {
         self.progress.requestCancel();
     } else if (self.javaDownloadBusy()) {
@@ -4786,16 +4407,22 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
         // the whole window rect as client area (inset when maximized so the
         // off-screen resize frame does not clip content), and WM_NCHITTEST
         // re-adds the resize borders and the drag region by hand.
+        c.WM_GETMINMAXINFO => {
+            const limits: *c.MINMAXINFO = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            const u = @as(f32, @floatFromInt(draw.windowDpi(hwnd))) / 96;
+            limits.ptMinTrackSize = .{ .x = @intFromFloat(400 * u), .y = @intFromFloat(360 * u) };
+            return 0;
+        },
         c.WM_NCCALCSIZE => {
             if (wparam != 0) {
                 if (c.IsZoomed(hwnd) != 0) {
-                    const dpi = d2d.windowDpi(hwnd);
-                    const frame = system.frameExtent(dpi);
+                    const dpi = draw.windowDpi(hwnd);
+                    const inset = system.frameExtent(dpi);
                     const rect: *c.RECT = @ptrFromInt(@as(usize, @bitCast(lparam)));
-                    rect.left += frame;
-                    rect.top += frame;
-                    rect.right -= frame;
-                    rect.bottom -= frame;
+                    rect.left += inset;
+                    rect.top += inset;
+                    rect.right -= inset;
+                    rect.bottom -= inset;
                 }
                 return 0;
             }
@@ -4809,7 +4436,7 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
             if (c.GetWindowRect(hwnd, &window_rect) == 0) return c.HTCLIENT;
             const maximized = c.IsZoomed(hwnd) != 0;
             if (!maximized) {
-                const dpi = d2d.windowDpi(hwnd);
+                const dpi = draw.windowDpi(hwnd);
                 const border: c_int = system.frameExtent(dpi);
                 const on_left = x < window_rect.left + border;
                 const on_right = x >= window_rect.right - border;
@@ -4827,7 +4454,7 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
 
             var pt: c.POINT = .{ .x = x, .y = y };
             _ = c.ScreenToClient(hwnd, &pt);
-            const top_h: i32 = @intFromFloat(App.titlebar_height * self.scale);
+            const top_h: i32 = @intFromFloat(title_bar.height * self.scale);
             if (pt.y < top_h) {
                 // Interactive chrome keeps clicks; everything else drags.
                 const hit = self.hitTest(@floatFromInt(pt.x), @floatFromInt(pt.y));
@@ -4860,16 +4487,15 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
             var ps: c.PAINTSTRUCT = undefined;
             _ = c.BeginPaint(hwnd, &ps);
             defer _ = c.EndPaint(hwnd, &ps);
-            if (self.has_renderer) {
-                self.paint();
-                // D2D can lose the target (display mode change, RDP session);
-                // the next WM_PAINT rebuilds it.
-                if (!self.renderer.hasTarget()) self.invalidate();
-            }
+            if (self.has_renderer) self.paint() catch |err| self.recoverSurface(err);
             return 0;
         },
         c.WM_ERASEBKGND => return 1,
         c.WM_SIZE => {
+            releaseScrollDrag(self);
+            self.hover_tip = null;
+            self.flyout = .none;
+            self.hot = null;
             self.maximized = c.IsZoomed(hwnd) != 0;
             if (wparam == c.SIZE_MINIMIZED) {
                 self.minimized = true;
@@ -4881,24 +4507,72 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
             return 0;
         },
         c.WM_MOUSEMOVE => {
-            const x = loword(lparam);
-            const y = hiword(lparam);
-            self.pointer = .{ .x = @floatFromInt(x), .y = @floatFromInt(y) };
-            const hit = self.hitTest(@floatFromInt(x), @floatFromInt(y));
+            self.pointer = mousePoint(lparam);
+            if (self.scroll_drag) |drag| {
+                setScrollOffset(self, drag.target, frame.dragOffset(drag.grab, self.pointer.y));
+                return 0;
+            }
+            const hit = self.hitTest(self.pointer.x, self.pointer.y);
             if (!App.sameHit(hit, self.hot)) {
                 self.hot = hit;
+                self.hover_tip = null;
+                if (hit) |target| {
+                    var track = c.TRACKMOUSEEVENT{
+                        .cbSize = @sizeOf(c.TRACKMOUSEEVENT),
+                        .dwFlags = if (target == .nav or target == .nav_more) c.TME_LEAVE | c.TME_HOVER else c.TME_LEAVE,
+                        .hwndTrack = hwnd,
+                        .dwHoverTime = c.HOVER_DEFAULT,
+                    };
+                    if (c.TrackMouseEvent(&track) == 0) self.logger.log(.warn, "ui", "无法跟踪鼠标离开: {d}", .{c.GetLastError()});
+                }
                 self.invalidate();
             }
             return 0;
         },
+        c.WM_MOUSEHOVER => {
+            const point = mousePoint(lparam);
+            const hit = self.hitTest(point.x, point.y) orelse return 0;
+            if ((hit == .nav or hit == .nav_more) and App.sameHit(self.hot, hit) and self.pressed == null) {
+                self.hover_tip = hit;
+                self.invalidate();
+            }
+            return 0;
+        },
+        c.WM_MOUSELEAVE => {
+            self.hover_tip = null;
+            self.hot = null;
+            self.pointer = .{ .x = -1, .y = -1 };
+            if (self.scroll_drag == null) self.pressed = null;
+            if (self.gear == .pressed) self.gear = .idle;
+            self.invalidate();
+            return 0;
+        },
         c.WM_LBUTTONDOWN => {
+            self.hover_tip = null;
             _ = c.SetFocus(hwnd);
-            const x = loword(lparam);
-            const y = hiword(lparam);
-            if (self.hitTest(@floatFromInt(x), @floatFromInt(y))) |hit| {
+            self.keyboard = null;
+            self.pointer = mousePoint(lparam);
+            if (self.hitTest(self.pointer.x, self.pointer.y)) |hit| {
+                if (self.focus != .none and !std.mem.eql(u8, @tagName(self.focus), @tagName(hit))) {
+                    self.commitField(self.focus);
+                    self.setFocus(.none);
+                }
                 self.pressed = hit;
                 switch (hit) {
-                    .nav => |page| if (page == footer_page) self.beginGearPress(nowMs()),
+                    .nav => |page| {
+                        if (page == footer_page) self.gear = .{ .pressed = nowMs() };
+                    },
+                    .scroll_bar => |target| {
+                        self.pressed = null;
+                        const bar = self.regions[@backingInt(target)].bar orelse return 0;
+                        switch (frame.pressBar(bar, self.pointer.y)) {
+                            .page => |offset| setScrollOffset(self, target, offset),
+                            .grab => |grab| {
+                                _ = c.SetCapture(hwnd);
+                                if (c.GetCapture() == hwnd) self.scroll_drag = .{ .target = target, .grab = grab };
+                            },
+                        }
+                    },
                     // Text fields commit on mouse-down; the combo boxes open
                     // their flyout on mouse-down too, like WinUI.
                     .username, .game_root, .memory, .version, .java_pick, .instance_java_pick => self.activate(hit),
@@ -4906,6 +4580,7 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
                 }
             } else {
                 self.pressed = null;
+                if (self.focus != .none) self.commitField(self.focus);
                 self.setFocus(.none);
                 if (self.flyoutOpen()) {
                     self.closeFlyout();
@@ -4914,10 +4589,21 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
             self.invalidate();
             return 0;
         },
+        c.WM_CAPTURECHANGED, c.WM_CANCELMODE => {
+            releaseScrollDrag(self);
+            self.pressed = null;
+            if (self.gear == .pressed) self.gear = .idle;
+            self.invalidate();
+            return c.DefWindowProcW(hwnd, msg, wparam, lparam);
+        },
         c.WM_LBUTTONUP => {
-            const x = loword(lparam);
-            const y = hiword(lparam);
-            const hit = self.hitTest(@floatFromInt(x), @floatFromInt(y));
+            self.pointer = mousePoint(lparam);
+            if (self.scroll_drag) |drag| {
+                setScrollOffset(self, drag.target, frame.dragOffset(drag.grab, self.pointer.y));
+                releaseScrollDrag(self);
+                return 0;
+            }
+            const hit = self.hitTest(self.pointer.x, self.pointer.y);
             if (self.pressed) |pressed| {
                 if (hit != null and App.sameHit(hit, pressed)) {
                     switch (pressed) {
@@ -4929,22 +4615,29 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
                 }
             }
             // Released without activating: PressedToNormal snaps the gear back.
-            if (self.gear_pressed and !self.gear_spinning) self.gear_pressed = false;
+            if (self.gear == .pressed) self.gear = .idle;
             self.pressed = null;
             self.invalidate();
             return 0;
         },
         c.WM_MOUSEWHEEL => {
             const signed: i16 = @bitCast(@as(u16, @truncate(wparam >> 16)));
-            self.showScrollbar();
+            var point = c.POINT{ .x = lowordSigned(lparam), .y = hiwordSigned(lparam) };
+            if (c.ScreenToClient(hwnd, &point) != 0) self.pointer = .{ .x = @floatFromInt(point.x), .y = @floatFromInt(point.y) };
             self.onMouseWheel(signed);
             return 0;
         },
         c.WM_KEYDOWN => {
+            if (self.hover_tip != null) self.invalidate();
+            self.hover_tip = null;
             self.onKeyDown(wparam);
             return 0;
         },
         c.WM_SYSKEYDOWN => {
+            if (wparam == c.VK_LEFT and (lparam & (1 << 29)) != 0) {
+                if (self.flyoutOpen()) self.closeFlyout() else if (nav.isOverlayOpen(&self.navigation)) self.activate(.dismiss_pane) else self.activate(.back);
+                return 0;
+            }
             // The window has no WS_SYSMENU, so Windows no longer translates
             // Alt+F4 into a close; do it here instead.
             if (wparam == c.VK_F4 and (@as(u16, @bitCast(c.GetAsyncKeyState(c.VK_MENU))) & 0x8000) != 0) {
@@ -4958,6 +4651,7 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
         },
         c.WM_SETFOCUS => {
             self.caret_on = true;
+            self.caret_at_ms = nowMs();
             self.invalidate();
             return 0;
         },
@@ -5012,8 +4706,8 @@ fn loword(value: c.LPARAM) u16 {
     return @truncate(@as(usize, @bitCast(value)));
 }
 
-fn hiword(value: c.LPARAM) u16 {
-    return @truncate(@as(usize, @bitCast(value)) >> 16);
+fn mousePoint(value: c.LPARAM) draw.Point {
+    return .{ .x = @floatFromInt(lowordSigned(value)), .y = @floatFromInt(hiwordSigned(value)) };
 }
 
 /// Screen coordinates in `WM_NCHITTEST` are signed and can be negative on a

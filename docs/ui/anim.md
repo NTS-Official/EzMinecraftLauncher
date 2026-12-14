@@ -1,4 +1,4 @@
-# ui/winui3/anim.zig
+# ui/fluent/anim.zig
 
 Fluent 动效内核：XAML 主题字典与 WinUI 控件源码中的数值在这里以纯函数/纯数据
 形式重放。模块无 I/O、无全局状态，可直接单测。
@@ -33,7 +33,8 @@ Fluent 动效内核：XAML 主题字典与 WinUI 控件源码中的数值在这�
 
 ```zig
 // 单段补间：任意 from→to
-const v = anim.curved(from, to, elapsed_ms, duration_ms, .fast_out_slow_in);
+const anim = @import("fluent").anim;
+const v = anim.curved(from, to, elapsed_ms, duration_ms, anim.curve.fast_out_slow_in);
 
 // 阶跃：只跳到终点（WinUI 的 DiscreteObjectKeyFrame）
 const p = anim.stepped(0.5);
@@ -44,7 +45,7 @@ const track = anim.Track{
     .keys = &.{
         .{ .at = 0.0, .value = 0.0, .ease = .linear },
         .{ .at = 1.0 / 3.0, .value = 1.0, .ease = .step },
-        .{ .at = 1.0, .value = 1.0, .ease = .bezier(anim.curve.indicator_grow) },
+        .{ .at = 1.0, .value = 1.0, .ease = .{ .bezier = anim.curve.indicator_grow } },
     },
 };
 const x = track.sample(elapsed_ms, .full); // t 按 delay_ms 平移后夹紧
@@ -52,8 +53,7 @@ const y = track.endValue();
 if (track.running(elapsed_ms)) { ... }
 ```
 
-`anim.Mode` 取 `.full` 或 `.reduced`；`.reduced` 时 `sample` 直接返回终点值，
-调用侧同时把时长归零（见下方“减少动态效果”）。
+`anim.Mode` 取 `.full` 或 `.reduced`；`.reduced` 时保留轨道延迟，延迟过后跳到终值。
 
 ## 具名动效规格
 
@@ -73,17 +73,13 @@ if (track.running(elapsed_ms)) { ... }
 底边钉在旧行底部、顶边先伸到新行顶部（等价 WinUI 把 `CenterPoint.Y` 取
 `0` 或 `dimension`），因此上下切换的拉伸手感一致。
 
-`bar` 的 `from_px` / `to_px` 是**条顶边的 DIP 坐标**：离场条从旧行飞到新行，
-入场条从新行飞到旧行（两者同一公式，只有透明度关键帧不同）。外壳的
-`navPillTargetY` 返回行中心像素，所以 `shell.zig` 进入动画时把中心除以
-UI 比例换成 DIP，绘制两帧条时再减去 `indicator.height / 2`；静止条同样按
-`anchor - height / 2` 定位，保证飞行起止与静止位置重合。
+`navigation.indicator` 根据当前矩形计算端点，`navigation.paint` 把左栏的 Y 或顶部栏的 X 换算成 DIP 输入 `bar`，返回值沿相应轴绘制。标题栏或 DPI 改变后重新布局即可。
 
 `anim.page`（Frame 页面切换）
 
 - `duration_ms = 450`；`forward_in` / `forward_out` / `back_in` / `back_out`
   各是一条 `Transition{ opacity, translate }`（`Track`）。
-- 前进：旧页 150ms 淡出；新页位移 140→0 DIP 在 0..450ms，透明度在 0..150ms 内阶跃到 1。
+- 前进：旧页 150ms 淡出；新页在 150ms 时出现，接着在 300ms 内从下方 140 DIP 移入。
 - 返回：旧页立即下落 0→140 DIP 并淡出；新页前 150ms 不透明度为 0，之后 300ms 淡入。
 
 `anim.pane`：SplitView 窗格，打开 `open.duration_ms = 200`，关闭 `close.duration_ms = 100`，
@@ -97,21 +93,15 @@ UI 比例换成 DIP，绘制两帧条时再减去 `indicator.height / 2`；静�
 
 `anim.toggle`：滑块位移 20 DIP，常态 12、悬停 14、按下 17×14 DIP，轨道 40×20。
 
-`anim.progress_ring(start_ms, elapsed_ms)` 返回 `{ rotation_deg, trim_start, trim_end }`
-（2000ms 周期）；`anim.progress_bar(start_ms, elapsed_ms)` 返回两条不确定进度条的
+`anim.progress_ring.frame(elapsed_ms)` 返回 `{ rotation_deg, trim_start, trim_end }`
+（2000ms 周期）；`anim.progress_bar.indicators(elapsed_ms)` 返回两条不确定进度条的
 位移比例 `[2]f32`。宿主当前只画确定进度，这两组规格供将来使用。
 
 `anim.icon.hamburger`：导轨长 15 DIP，按下压缩到 7.82，回弹越过 15.72；
 `pressLength(elapsed)`（150ms）、`releaseLength(pressed_from, elapsed)`（317ms）。
 
-`anim.icon.gear`：按下转到 -20°（150ms），松开旋转到 360°（650ms）；
-`pressAngle(elapsed)` / `spinAngle(elapsed)` 返回角度（度）。外壳把它当两段
-状态机用：按下时记 `gear_press_start_ms` 取 `pressAngle`；松开（触发页面切换）
-后从 `gear_spin_start_ms` 起取 `spinAngle`，650ms 后归零，届时下一次按压
-重新从 0 起算。
+`anim.icon.gear.State` 记录 `.idle`、`.pressed` 或 `.spinning`；后两项携带起始时间。按下转到 -20°（150ms），触发后转到 360°（650ms）。`fraction` 返回旋转圈数，`running` 表明是否还需要动画帧。
 
 ## 减少动态效果
 
-`anim.Mode` 由宿主根据 `system.prefersReducedMotion()` 选定，并在
-`WM_SETTINGCHANGE` 时刷新；`.reduced` 下所有 `Track.sample` 返回终点值，
-宿主把时长归零（`motionMs` 助手），因此动画在一帧内完成，不做时间缩放。
+`anim.Mode` 由宿主根据 `system.prefersReducedMotion()` 选定，并在 `WM_SETTINGCHANGE` 时刷新。`frame.sample` 在 `.reduced` 下直接返回稳定页面，`navigation.arrange` 将展开进度置为目标值并清除移动中的指示条。需要立即到位的数值用 `Tween.set`。

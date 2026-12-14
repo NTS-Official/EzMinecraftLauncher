@@ -3,13 +3,12 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const hybrid = b.option(bool, "hybrid", "Use the hybrid painter") orelse false;
 
     // The single Win32/DirectX translation unit. Zig 0.17 removed `@cImport`,
     // so the headers are translated ahead of time by the build system itself
     // and the result is exposed as the `win32_c` module. Every other module
     // imports that one module, which also keeps a single nominal set of
-    // HWND/ID2D1* types across the tree.
+    // HWND/ID3D11* types across the tree.
     const win32_translate = b.addTranslateC(.{
         .root_source_file = b.path("src/platform/win/win32.h"),
         .target = target,
@@ -19,7 +18,7 @@ pub fn build(b: *std.Build) void {
 
     // Pure-std logic: version parsing, rules, downloads, natives, launching,
     // configuration and logging. Kept free of win32 *and* of the UI so
-    // `zig build test` needs no window, no GPU and no D2D import libraries.
+    // core tests need no window or graphics device.
     const emcl_mod = b.createModule(.{
         .root_source_file = b.path("src/core/root.zig"),
         .target = target,
@@ -53,29 +52,66 @@ pub fn build(b: *std.Build) void {
         emcl_mod.linkSystemLibrary("winhttp", .{ .use_pkg_config = .no });
     }
 
-    // Win32 platform layer: the translated headers, the Direct2D renderer, the
-    // composition host that owns the toplevel window, and system integration
-    // (theme, accent, backdrop, dark title bar).
+    // Win32 platform layer and build-time shader bytecode.
     const platform_win32_mod = b.createModule(.{
         .root_source_file = b.path("src/platform/win/root.zig"),
         .target = target,
         .optimize = optimize,
     });
     platform_win32_mod.addImport("win32_c", win32_c_mod);
-    const platform_options = b.addOptions();
-    platform_options.addOption(bool, "hybrid", hybrid);
-    platform_win32_mod.addOptions("platform_options", platform_options);
+    // Both device types use the same D3D11 renderer, DXBC and font collection.
+    const driver = b.option(enum { auto, warp }, "d3d11-driver", "D3D11 device: auto (hardware, then WARP) or warp") orelse .auto;
+    const device_options = b.addOptions();
+    device_options.addOption(bool, "force_warp", driver == .warp);
+    platform_win32_mod.addOptions("d3d11_device", device_options);
+    const shader_compiler = b.addExecutable(.{
+        .name = "compile_shaders",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/platform/win/compile_shaders.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    shader_compiler.root_module.linkSystemLibrary("d3dcompiler_47", .{ .use_pkg_config = .no });
+    const compile_shaders = b.addRunArtifact(shader_compiler);
+    compile_shaders.addFileArg(b.path("src/platform/win/ui.hlsl"));
+    const shader_files = b.addWriteFiles();
+    inline for (.{ "vertex", "geometry", "texture", "glyph" }) |name| {
+        const filename = name ++ ".dxbc";
+        _ = shader_files.addCopyFile(compile_shaders.addOutputFileArg(filename), filename);
+    }
+    const shader_root = shader_files.add("shaders.zig",
+        \\pub const vertex = @embedFile("vertex.dxbc");
+        \\pub const geometry = @embedFile("geometry.dxbc");
+        \\pub const texture = @embedFile("texture.dxbc");
+        \\pub const glyph = @embedFile("glyph.dxbc");
+    );
+    platform_win32_mod.addImport("shaders", b.createModule(.{
+        .root_source_file = shader_root,
+        .target = target,
+        .optimize = optimize,
+    }));
+    const shader_step = b.step("shaders", "Compile Windows UI shaders");
+    shader_step.dependOn(&shader_files.step);
 
     // Linux platform (PLACEHOLDER)
     const platform_linux_mod = b.createModule(.{ .root_source_file = b.path("src/platform/linux/root.zig"), .target = target, .optimize = optimize });
 
-    // WinUI3 layer: tokens, theme, control visuals, shell. It may import the
-    // platform layer and the core, never the other way around.
+    // Reusable controls have no dependency on launcher pages, configuration or translations.
+    const fluent = b.addModule("fluent", .{
+        .root_source_file = b.path("src/ui/fluent/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    fluent.addImport("win32", platform_win32_mod);
+    linkWin32Ui(fluent);
+
     const winui_mod = b.createModule(.{
         .root_source_file = b.path("src/ui/winui3/root.zig"),
         .target = target,
         .optimize = optimize,
     });
+    winui_mod.addImport("fluent", fluent);
     winui_mod.addImport("emcl", emcl_mod);
     winui_mod.addImport("win32", platform_win32_mod);
     winui_mod.addImport("jsonz", jsonz_dep.module("jsonz"));
@@ -98,7 +134,7 @@ pub fn build(b: *std.Build) void {
     });
     winui_mod.addImport("i18n_embed", i18n_embed_mod);
 
-    try linkWin32Ui(winui_mod);
+    linkWin32Ui(winui_mod);
 
     // Gnome UI (PLACEHOLDER)
     const gnome_ui_mod = b.createModule(.{
@@ -135,11 +171,11 @@ pub fn build(b: *std.Build) void {
     exe.use_llvm = true;
     // Debug keeps a console so --print-command output is visible.
     exe.subsystem = switch (optimize) {
-        .Debug => .console,
+        .debug => .console,
         else => .windows,
     };
 
-    try linkWin32Ui(exe_mod);
+    linkWin32Ui(exe_mod);
 
     b.installArtifact(exe);
 
@@ -165,26 +201,35 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_unit_tests.step);
 
-    // UI tests: theme tokens, control geometry and eliding. These touch
-    // Direct2D types through the translated headers but never create a window,
-    // so they run headlessly as well.
+    const win32_unit_tests = b.addTest(.{ .root_module = platform_win32_mod });
+    linkWin32Ui(win32_unit_tests.root_module);
+    test_step.dependOn(&b.addRunArtifact(win32_unit_tests).step);
+
+    const test_ui = b.step("test-ui", "Test the standalone Fluent controls and example");
+    test_ui.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fluent })).step);
+    const example = b.createModule(.{
+        .root_source_file = b.path("src/ui/examples/fluent.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    example.addImport("fluent", fluent);
+    test_ui.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = example })).step);
+    test_step.dependOn(test_ui);
+
+    // Launcher-specific UI tests run headlessly.
     const ui_unit_tests = b.addTest(.{ .root_module = winui_mod });
-    try linkWin32Ui(ui_unit_tests.root_module);
+    linkWin32Ui(ui_unit_tests.root_module);
     test_step.dependOn(&b.addRunArtifact(ui_unit_tests).step);
 }
 
-/// Everything that reaches win32/Direct2D needs libc plus the D2D/DirectWrite/
-/// DWM import libraries. The composition host additionally links d3d11, dxgi
-/// and dcomp.
-fn linkWin32Ui(mod: *std.Build.Module) !void {
+/// System libraries used by the Windows UI and platform modules.
+fn linkWin32Ui(mod: *std.Build.Module) void {
     mod.link_libc = true;
     inline for (.{
-        "d2d1",
         "dwrite",
         "d3d11",
         "dxgi",
         "user32",
-        "gdi32",
         "dwmapi",
         "shcore",
         "advapi32",

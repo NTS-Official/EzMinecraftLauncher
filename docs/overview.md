@@ -1,8 +1,8 @@
 # EzMinecraftLauncher
 
-一个用 **Zig + Win32 + D3D11 + Direct2D** 手写的 Minecraft 启动器（离线模式）。
+一个用 **Zig + Win32 + D3D11 + DirectWrite** 手写的 Minecraft 启动器（离线模式）。
 窗口、消息循环、合成交换链与 DirectComposition 由平台层自持，界面由
-Direct2D / DirectWrite 绘制，视觉参照 WinUI 3 / Fluent Design，背景是真正的 DWM Mica。
+[D3D11 着色器与 DirectWrite](win/renderer.md) 绘制，视觉参照 WinUI 3 / Fluent Design，背景是真正的 DWM Mica。
 
 当前范围：离线认证、26.x 版本解析与启动、实例（隔离存档目录、独立内存/JVM 参数/Java 路径）、
 本机 Java 运行时枚举与手动选择（含 NTFS MFT 深度搜索）、Mojang 运行时自动下载、
@@ -13,10 +13,14 @@ Direct2D / DirectWrite 绘制，视觉参照 WinUI 3 / Fluent Design，背景是
 ```powershell
 zig build                 # 生成 zig-out\bin\EzMinecraftLauncher.exe
 zig build run             # 直接运行
-zig build test            # 核心 + UI 单元测试，无需窗口
+zig build test            # 核心、UI、DirectWrite 和 WARP 离屏绘制测试，无需窗口
+zig build test-ui         # 单独测试 fluent 和双页示例
+zig build shaders         # 只编译 HLSL
+zig build -Doptimize=ReleaseSmall
+zig build -Doptimize=ReleaseSmall -Dd3d11-driver=warp --prefix zig-out/warp
 ```
 
-要求 **Zig 0.17.1**、Windows 10 1809+ / Windows 11。唯一的外部依赖是 `jsonz`
+要求 **Zig 0.17.1**、Windows 10 1809+ / Windows 11。包依赖为 `jsonz`、`toml`
 （`build.zig.zon` 声明，构建时自动拉取）；Win32 头文件由构建系统自带的 `addTranslateC`
 在构建期翻译（`src/platform/win/win32.h` → `win32_c` 模块）。
 
@@ -72,11 +76,13 @@ src/
     auth/             离线账户                       → docs/core/auth.md
     launch/           启动计划、参数展开、进程、准备流程编排 → docs/core/launch.md
   platform/win/       win32 平台层                   → docs/win/platform.md
-  ui/winui3/          Direct2D 手绘界面              → docs/ui/winui3.md
+  ui/fluent/          Windows 控件库               → docs/ui/fluent.md
+  ui/examples/        独立示例                     → docs/ui/fluent.md
+  ui/winui3/          启动器页面与业务操作         → docs/ui/winui3.md
   ui/gnome/、platform/linux/   非 Windows 占位       → docs/linux/root.md
 ```
 
-依赖方向单向：`app → ui → platform`，`ui → core`，`platform → core`；
+Windows 界面依赖方向：`app → winui → fluent → win32`。`winui` 另行导入 `core`，控件库不依赖启动器业务。
 `core` 不依赖任何上层，平台相关输入（`std.Io`、环境变量）由 `main` 启动时注入
 （`mcl.io.install(init.io, init.minimal.environ)`），因此核心逻辑换平台不用改。
 
@@ -91,23 +97,25 @@ src/
 | [core/java](core/java.md) | release 元数据探测、有界扫描、安装去重 |
 | [core/auth](core/auth.md) | 离线 UUID 与会话 |
 | [core/launch](core/launch.md) | 启动计划（launch_plan）、参数展开、进程创建、pipeline |
-| [ui/winui3](ui/winui3.md) | 界面层总览（含 tokens/theme/anim/widgets/shell/l10n 等分文档） |
-| [win/platform](win/platform.md) | 平台层总览（win32/host/dcomp/d2d/hybrid_painter/system/mft 分文档） |
+| [ui/fluent](ui/fluent.md) | 可复用导航、页面边界、控件、动效与输入 |
+| [ui/winui3](ui/winui3.md) | 启动器页面、布局与语言 |
+| [win/platform](win/platform.md) | 平台层总览（win32/host/dcomp/renderer/system/mft 分文档） |
 | [linux/root](linux/root.md) | 非 Windows 占位后端 |
 
 ## 页面
 
 | 页面 | 作用 |
 | --- | --- |
-| 主页 | 选实例、填用户名、启动 / 取消，显示阶段、进度与环境摘要 |
+| 主页 | 选版本、填用户名、启动 / 取消，显示阶段、进度与环境摘要 |
 | 版本 | 列出 `versions\` 下的 26.x；选中后可直接启动、校验并修复、开新实例或打开版本目录 |
-| 实例 | 左侧实例列表，右侧编辑名称、内存、Java、资源校验与 JVM 参数；启动 / 校验 / 打开目录 / 复制 / 设为默认 / 删除 |
-| 设置 | 外观（主题 + 强调色）、账户、游戏（目录 / 内存 / 资源校验）、Java 运行时、日志与诊断 |
+| 实例 | 选择实例，编辑名称、内存、Java、资源校验与 JVM 参数；启动 / 校验 / 打开目录 / 复制 / 设为默认 / 删除 |
+| 设置 | 外观（主题、语言、导航样式、交互音效）、账户、游戏（目录 / 内存 / 资源校验）、Java 运行时、日志与诊断 |
 | 日志 | 启动过程与运行日志，可清空、自动滚动；文件以 UTC 记录，页面按本地时区显示 |
 
+在[设置 → 外观](ui/shell.md)选择左侧或顶部导航、开关交互音效。F6 定位导航，方向键移动，Enter 确认，Alt+左方向键返回。
+
 页面数据懒加载（首次进入才取）：日志环形缓冲、实例列表、Java 运行时枚举、
-版本 Java 要求、DirectWrite 字体格式——启动时只构建主页，空载开销
-几乎全是 D3D11 设备、合成交换链与 DirectWrite 字体缓存。
+版本 Java 要求和 DirectWrite 字体格式。启动时只构建主页。
 
 ## Java 运行时
 
@@ -180,7 +188,7 @@ src/
 - **登录**：仅离线模式。
 - **实例管理**：可新建/复制/删除/重命名/设为默认，内存、Java、资源校验、JVM 参数
   均可在实例详情里改；尚不能导入整合包。
-- **文本输入**：TextField 按 UTF-8 字形边界编辑，WM_CHAR 重组 UTF-16 代理对，
+- **文本输入**：TextField 按 UTF-8 码点边界编辑，WM_CHAR 重组 UTF-16 代理对，
   中文可正常输入；版本号字段只收 ASCII。
 - **Java 常规发现**：环境变量、PATH 与 Program Files 有界扫描；Program Files
   之外的非标准位置由 MFT 深度搜索覆盖（仅 NTFS 驱动器号卷）。

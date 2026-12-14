@@ -1,4 +1,9 @@
 {
+  "label_nav_style": "Navigation style",
+  "nav_style_left": "Left",
+  "nav_style_top": "Top",
+  "label_element_sound": "Interaction sounds",
+  "nav_more": "More",
   "nav_home": "Home",
   "nav_versions": "Versions",
   "nav_instances": "Instances",
@@ -60,7 +65,7 @@
 
   "card_look": "Appearance",
   "label_theme": "Theme",
-  "theme_system": "Follow system",
+  "theme_system": "System",
   "theme_light": "Light",
   "theme_dark": "Dark",
   "card_account": "Account",
@@ -86,7 +91,7 @@
   "level_err": "Error",
   "btn_export_diag": "Export diagnostics",
   "label_language": "Language",
-  "lang_system": "Follow system",
+  "lang_system": "System",
   "lang_zh": "简体中文",
   "lang_en": "English",
 
