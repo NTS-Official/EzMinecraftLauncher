@@ -9,7 +9,7 @@ SamplerState linearClamp : register(s0);
 
 struct Quad {
     float4 box : TEXCOORD0;
-    float4 shape : TEXCOORD1; // top-left radius, other radii, signed stroke width, AA outset
+    float4 shape : TEXCOORD1; // top-left radius, other radii (negative for glow), signed stroke width, AA outset
     float4 top : TEXCOORD2;
     float4 bottom : TEXCOORD3;
     float4 bounds : TEXCOORD4;
@@ -81,7 +81,14 @@ float shapeCoverage(Fragment f) {
 
 float4 psGeometry(Fragment f) : SV_Target {
     float4 tint = lerp(f.top, f.bottom, saturate(f.local.y / (2 * f.local.w) + 0.5));
-    return float4(tint.rgb, 1) * (tint.a * clipCoverage(f, shapeCoverage(f)));
+    float coverage;
+    if (f.shape.y < 0) {
+        // Normalize by the two ellipse radii so the fade reaches zero at the edge.
+        coverage = 1 - smoothstep(0, 1, length(f.local.xy / f.local.zw));
+    } else {
+        coverage = shapeCoverage(f);
+    }
+    return float4(tint.rgb, 1) * (tint.a * clipCoverage(f, coverage));
 }
 
 float4 psTexture(Fragment f) : SV_Target {

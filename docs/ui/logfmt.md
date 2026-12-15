@@ -8,5 +8,5 @@
 - `daysFromCivil(y, m, d) i64`：民用历天数（Howard Hinnant 算法），
   供日期 → epoch 换算。
 
-日志页用它把 `launcher.log`（UTC 记录）的时间戳换算成本地时区显示；
+调试页用它把 `launcher.log`（UTC 记录）的时间戳换算成本地时区显示；
 换算失败或无时间戳的行按原样渲染。

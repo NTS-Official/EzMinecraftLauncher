@@ -9,6 +9,7 @@ const Name = [*:0]const u16;
 const FamilyNames = std.enums.EnumArray(types.Family, ?Name);
 
 const ui_text = wide("Segoe UI Variable Text");
+const ui_small = wide("Segoe UI Variable Small");
 const ui_display = wide("Segoe UI Variable Display");
 const segoe = wide("Segoe UI");
 const yahei_ui = wide("Microsoft YaHei UI");
@@ -21,6 +22,7 @@ const mdl2 = wide("Segoe MDL2 Assets");
 const icon_names = [_]Name{ fluent, mdl2 };
 const preferred_names = std.enums.EnumArray(types.Family, []const Name).init(.{
     .ui = &.{ ui_text, segoe, ui_display },
+    .small = &.{ ui_small, ui_text, segoe },
     .display = &.{ ui_display, segoe, ui_text },
     .mono = &.{ cascadia, consolas },
     .icon = &icon_names,

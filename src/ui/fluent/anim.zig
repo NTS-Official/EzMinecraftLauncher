@@ -4,17 +4,17 @@
 //! (ControlNormalAnimationDuration = 250ms, ControlFastAnimationDuration =
 //! 167ms, ControlFasterAnimationDuration = 83ms) and the "Timing and easing"
 //! design guidance: entrances use cubic-bezier(0,0,0,1) (fast out, slow in),
-//! exits use cubic-bezier(1,0,1,1) (slow out, fast in). Hover backgrounds are
-//! discrete (instant) in WinUI, so nothing here is used for them.
+//! exits use cubic-bezier(1,0,1,1) (slow out, fast in). Hover transitions use the faster track.
 
 const std = @import("std");
+const motion_tokens = @import("tokens.zig").motion;
 
-/// ControlNormalAnimationDuration — page entrances, flyouts, pane motion.
-pub const normal_ms: i64 = 250;
-/// ControlFastAnimationDuration — focus underline, flyout close.
-pub const fast_ms: i64 = 167;
-/// ControlFasterAnimationDuration — toggle knob, fast state feedback.
-pub const faster_ms: i64 = 83;
+/// ControlNormalAnimationDuration — dialog entrance and pane motion.
+pub const normal_ms: i64 = motion_tokens.normal_ms;
+/// ControlFastAnimationDuration — focus underline, selectors, toggles and flyouts.
+pub const fast_ms: i64 = motion_tokens.fast_ms;
+/// ControlFasterAnimationDuration — hover, press and fast state feedback.
+pub const faster_ms: i64 = motion_tokens.faster_ms;
 
 /// Cubic-bezier timing function with the same parameter space as CSS.
 pub const Curve = struct {
@@ -404,7 +404,7 @@ pub const pane = struct {
 
 pub const popup = struct {
     /// The placement offset WinUI applies through PopupThemeTransition.
-    pub const offset: f32 = 50;
+    pub const offset: f32 = 14;
 
     const open_keys = [_]Keyframe{
         .{ .at = 0.0, .value = 0.0 },
@@ -414,8 +414,8 @@ pub const popup = struct {
         .{ .at = 0.0, .value = 1.0 },
         .{ .at = 1.0, .value = 0.0, .ease = .{ .bezier = curve.linear } },
     };
-    pub const open_track = Track{ .duration_ms = 250, .keys = &open_keys };
-    pub const close_track = Track{ .duration_ms = 167, .keys = &close_keys };
+    pub const open_track = Track{ .duration_ms = fast_ms, .keys = &open_keys };
+    pub const close_track = Track{ .duration_ms = fast_ms, .keys = &close_keys };
 };
 
 // ---------------------------------------------------------------------------
@@ -470,8 +470,17 @@ pub const scrollbar = struct {
 // ToggleSwitch
 // ---------------------------------------------------------------------------
 
+pub const button = struct {
+    pub const pressed_scale: f32 = 0.975;
+
+    /// Pure geometry; the caller provides the eased press/release sample.
+    pub fn scale(press_fraction: f32) f32 {
+        return lerp(1, pressed_scale, std.math.clamp(press_fraction, 0, 1));
+    }
+};
+
 pub const toggle = struct {
-    /// The knob travels instantly; only its size and the colors animate.
+    /// Center-to-center travel of the knob at its normal size.
     pub const travel: f32 = 20;
     pub const knob_normal: f32 = 12;
     pub const knob_hover: f32 = 14;
@@ -722,4 +731,10 @@ test "progress ring and bar loop on their source periods" {
     try std.testing.expectApproxEqAbs(@as(f32, 3.0), bars[0], 0.01);
     try std.testing.expect(progress_bar.indicators(1999)[0] == 3.0);
     try std.testing.expectApproxEqAbs(@as(f32, -1.0), progress_bar.indicators(2000)[0], 0.001);
+}
+
+test "button press scales linearly from normal to the clamped pressed size" {
+    try std.testing.expectEqual(@as(f32, 1), button.scale(-1));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9875), button.scale(0.5), 0.00001);
+    try std.testing.expectEqual(@as(f32, 0.975), button.scale(2));
 }

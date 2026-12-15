@@ -111,6 +111,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const identity = b.addOptions();
+    identity.addOption([]const u8, "version", @import("build.zig.zon").version);
+    winui_mod.addOptions("identity", identity);
     winui_mod.addImport("fluent", fluent);
     winui_mod.addImport("emcl", emcl_mod);
     winui_mod.addImport("win32", platform_win32_mod);
@@ -200,6 +203,18 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_unit_tests.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe_mod })).step);
+
+    // Live Mojang metadata is opt-in: ordinary tests stay offline and deterministic.
+    const vanilla_mod = b.createModule(.{
+        .root_source_file = b.path("src/vanilla_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    vanilla_mod.addImport("emcl", emcl_mod);
+    const vanilla_run = b.addRunArtifact(b.addTest(.{ .root_module = vanilla_mod }));
+    vanilla_run.has_side_effects = true;
+    b.step("test-vanilla", "Check live Mojang release profiles and asset indexes (metadata only)").dependOn(&vanilla_run.step);
 
     const win32_unit_tests = b.addTest(.{ .root_module = platform_win32_mod });
     linkWin32Ui(win32_unit_tests.root_module);

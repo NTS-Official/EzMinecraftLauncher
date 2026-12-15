@@ -17,7 +17,7 @@ win.requestRedraw();                      // InvalidateRect 封装（跨线程�
 - `Window.create`：`RegisterClassExW` + `CreateWindowExW`，样式带
   `WS_EX_NOREDIRECTIONBITMAP`——没有这个标志，DWM 按不透明合成，
   `Clear(alpha 0)` 也看不到 Mica。
-- 尺寸按 PerMonitorV2 DPI 换算；`WM_DPICHANGED` 后由 ui 层重排。
+- 尺寸按 PerMonitorV2 DPI 换算；`WM_DPICHANGED` 后由 UI 层重排，启动器最小窗口为 400 × 360 DIP。启动器通过 `GWLP_USERDATA` 关联窗口和对应的 `App`，销毁前解除关联。
 
 ## Composition
 
@@ -26,7 +26,10 @@ var comp = try host.Composition.init(hwnd, width, height);
 defer comp.deinit();
 ```
 
-默认创建硬件 D3D11 设备，创建失败后尝试 WARP。`comp.driver` 表示当前设备。
+`comp.driver` 表示实际使用的设备。默认先用 `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`
+创建硬件设备，减少驱动额外工作线程的常驻开销。创建失败时去掉该标志再试一次硬件，仍失败才回退到 WARP。
+[指定 WARP 构建](renderer.md) 会跳过硬件设备。两种路径下 WARP 都保留并行光栅化。
+
 合成交换链为双缓冲 BGRA8、预乘 alpha、`FLIP_SEQUENTIAL`。创建时将交换链绑定到
 窗口的 DirectComposition 视觉树并 `Commit`，绘制时直接调用 `try comp.present()`。
 
@@ -35,7 +38,7 @@ defer comp.deinit();
 窗口最小化时暂停绘制。遇到 `error.DeviceLost`，按渲染器、合成对象的顺序释放，
 用当前客户区重建；若连续失败则结束消息循环并记录错误。
 
-`host.waitForInput(timeout_ms)` 等待消息或超时，`std.math.maxInt(u32)` 表示无限等待。
+空闲时，启动器用 `GetMessageW` 等待输入。存在后台任务或下一次定时刷新时，使用 `host.waitForInput(timeout_ms)` 等待消息或超时。
 背景清成透明色，再由 `theme.micaOverlay()` 叠加渐变。Mica 不可用时绘制不透明背景。
 
 ## 图标

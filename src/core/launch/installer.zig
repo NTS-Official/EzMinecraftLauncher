@@ -2,7 +2,7 @@
 //! preparation, without launching anything.
 //!
 //! An install is "make the version playable": write the version JSON, then run
-//! the same file-preparation phase a launch runs (`pipeline.prepareFiles`), so
+//! the same file-preparation phase a launch runs (`pipeline.verify`), so
 //! the first launch after an install finds every jar, asset object, and
 //! natives artifact already in place. Nothing here touches java or spawns a
 //! process — `dry_run` semantics without the command assembly.
@@ -11,12 +11,9 @@
 //! the UI worker that polls launches can poll installs unchanged.
 
 const std = @import("std");
-const io_fs = @import("../base/io_fs.zig");
-const launch_plan = @import("launch_plan.zig");
 const manifest = @import("../game/version_manifest.zig");
 const paths_mod = @import("../storage/paths.zig");
 const pipeline = @import("pipeline.zig");
-const version_mod = @import("../game/version.zig");
 
 /// The Mojang catalog. A mirror serving the same shape can be passed instead
 /// to `fetchCatalog`/`listRemoteVersions`.
@@ -30,7 +27,7 @@ pub const InstallOutcome = struct {
     version_id: []const u8,
     /// `inheritsFrom` parent, when the version names one. Arena-owned.
     inherits_from: ?[]const u8,
-    /// What `prepareFiles` did (download/asset counts). Slices are arena-owned.
+    /// What `verify` did (download/asset counts). Slices are arena-owned.
     prepared: pipeline.Prepared,
 };
 
@@ -59,22 +56,7 @@ pub fn install(
     defer allocator.free(installed.id);
     defer if (installed.inherits_from) |parent| allocator.free(parent);
 
-    // 2. Parse it back through the ordinary version parser — the same code the
-    //    launch path uses, so an install can never diverge from a launch.
-    const json_path = try dirs.versionJson(installed.id);
-    defer allocator.free(json_path);
-    const json_bytes = try io_fs.cwd().readFileAlloc(arena, json_path, 16 * 1024 * 1024);
-    const version = try version_mod.parse(arena, json_bytes);
-
-    // 3. Plan + files: turn the parsed document into a loader-neutral launch
-    //    plan, then run the same preparation phase a launch runs — no second
-    //    code path to keep in sync.
-    const plan = try launch_plan.planLaunch(arena, dirs, version, installed.id, dirs.root, version_mod.Target.current());
-    const prepared = try pipeline.prepareFiles(arena, allocator, plan, dirs, .{}, true, true, 0, progress);
-
-    progress.mutex.lock();
-    progress.stage = .done;
-    progress.mutex.unlock();
+    const prepared = try pipeline.verify(arena, allocator, dirs, .{ .version_id = installed.id }, progress);
 
     return .{
         .version_id = try arena.dupe(u8, installed.id),
@@ -148,10 +130,3 @@ const manifest_fixture_for_filter_test =
     \\  { "id": "b1.7.3", "type": "old_beta", "url": "https://example.org/3.json" }
     \\] }
 ;
-
-test "install writes the version json and prepares an empty-asset version" {
-    // install() is network-bound end to end (fetchBody + object downloads);
-    // its halves are covered by version_manifest.zig (JSON write, checksums)
-    // and pipeline.zig (prepareFiles) tests. The glue added here — reparse and
-    // stage bookkeeping — is exercised through those paths.
-}

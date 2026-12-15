@@ -18,7 +18,7 @@ pub const Surface = struct {
 
 /// Matches NavigationViewContentGrid: the border consumes space inside the outer bounds.
 pub fn surface(bounds: Rect, edge: Edge, scale: f32) Surface {
-    const stroke = @max(1, @round(scale));
+    const stroke: f32 = 1;
     const left = if (edge == .top_left) stroke else 0;
     const radius = if (edge == .top_left) @max(0, @min(tokens.radii.overlay * scale, bounds.w / 2, bounds.h / 2)) else 0;
     return .{ .bounds = bounds, .edge = edge, .radius = radius, .stroke = stroke, .inner = .{
@@ -174,7 +174,7 @@ pub fn dragOffset(grab: Grab, y: f32) f32 {
 test "page clip excludes the rounded corner, border and pixels outside the panel" {
     const panel = surface(.{ .x = 72, .y = 72, .w = 600, .h = 500 }, .top_left, 1.5);
     try std.testing.expectEqual(@as(f32, 12), panel.radius);
-    try std.testing.expectEqual(@as(f32, 2), panel.stroke);
+    try std.testing.expectEqual(@as(f32, 1), panel.stroke);
     try std.testing.expect(!contains(panel.inner, .{ .x = 74, .y = 74 }));
     try std.testing.expect(contains(panel.inner, .{ .x = 84, .y = 74 }));
     try std.testing.expect(!contains(panel.inner, .{ .x = 672, .y = 100 }));

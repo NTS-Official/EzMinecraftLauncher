@@ -20,6 +20,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const jsonz = @import("jsonz");
+const manifest = @import("version_manifest.zig");
 
 pub const Error = error{
     NotAnObject,
@@ -40,7 +41,10 @@ pub const Target = struct {
     os_version: []const u8 = "",
 
     pub fn current() Target {
-        return .{ .os = currentOs(), .arch = currentArch(), .os_version = "" };
+        // Windows 10 and 11 both expose kernel 10.0. The official profiles
+        // use ^10\. to select the old LWJGL Windows compatibility arguments.
+        const version = if (builtin.os.tag == .windows and std.os.windows.peb().OSMajorVersion == 10) "10.0" else "";
+        return .{ .os = currentOs(), .arch = currentArch(), .os_version = version };
     }
 
     /// Copy with a known OS version string (test helper).
@@ -91,7 +95,7 @@ pub const Target = struct {
 };
 
 pub fn currentOs() Os {
-    return switch (builtin.os.tag) {
+    return switch (builtin.target.os.tag) {
         .windows => .windows,
         .linux => .linux,
         .macos => .osx,
@@ -100,7 +104,7 @@ pub fn currentOs() Os {
 }
 
 pub fn currentArch() Arch {
-    return switch (builtin.cpu.arch) {
+    return switch (builtin.target.cpu.arch) {
         .x86_64 => .x86_64,
         .aarch64 => .aarch64,
         .x86 => .x86,
@@ -205,7 +209,7 @@ fn matchHere(pattern: []const u8, text: []const u8) bool {
 fn atomLen(pattern: []const u8) usize {
     return switch (pattern[0]) {
         '\\' => if (pattern.len < 2) 0 else 2,
-        '[' => if (std.mem.indexOfScalar(u8, pattern[1..], ']')) |close| close + 2 else 0,
+        '[' => if (std.mem.findScalar(u8, pattern[1..], ']')) |close| close + 2 else 0,
         else => 1,
     };
 }
@@ -327,7 +331,7 @@ pub const Gradle = struct {
 
     /// `artifact-version[-classifier].extension`
     pub fn fileName(self: Gradle, allocator: std.mem.Allocator) ![]const u8 {
-        var buf = std.ArrayListUnmanaged(u8).empty;
+        var buf = std.ArrayList(u8).empty;
         errdefer buf.deinit(allocator);
         try buf.appendSlice(allocator, self.artifact);
         try buf.append(allocator, '-');
@@ -347,13 +351,13 @@ pub const Gradle = struct {
         const name = try self.fileName(allocator);
         defer allocator.free(name);
 
-        var group_dir = std.ArrayListUnmanaged(u8).empty;
+        var group_dir = std.ArrayList(u8).empty;
         defer group_dir.deinit(allocator);
         for (self.group) |ch| {
-            try group_dir.append(allocator, if (ch == '.') std.fs.path.sep else ch);
+            try group_dir.append(allocator, if (ch == '.') std.Io.Dir.path.sep else ch);
         }
 
-        return std.fs.path.join(allocator, &.{
+        return std.Io.Dir.path.join(allocator, &.{
             group_dir.items,
             self.artifact,
             self.version,
@@ -367,8 +371,8 @@ pub const Gradle = struct {
         const name = try self.fileName(arena);
         defer arena.free(name);
 
-        var group_dir = std.ArrayListUnmanaged(u8).empty;
-        errdefer group_dir.deinit(arena);
+        var group_dir = std.ArrayList(u8).empty;
+        defer group_dir.deinit(arena);
         for (self.group) |ch| {
             try group_dir.append(arena, if (ch == '.') '/' else ch);
         }
@@ -384,7 +388,7 @@ pub const Gradle = struct {
 pub fn parseGradle(name: []const u8) !Gradle {
     var rest = name;
     var extension: ?[]const u8 = null;
-    if (std.mem.indexOfScalar(u8, rest, '@')) |at| {
+    if (std.mem.findScalar(u8, rest, '@')) |at| {
         extension = rest[at + 1 ..];
         rest = rest[0..at];
         if (extension.?.len == 0) extension = null;
@@ -445,6 +449,8 @@ pub const NativeArtifact = struct {
 pub const Library = struct {
     name: []const u8,
     gradle: Gradle,
+    /// Classifier-only downloads do not imply a plain Maven jar.
+    has_artifact: bool = true,
     rules: []const Rule = &.{},
     /// `downloads.artifact.path`, when Mojang provides it. Preferred over the
     /// derived gradle path because it is authoritative.
@@ -499,7 +505,7 @@ pub const Library = struct {
     /// The name to place on the classpath. Caller owns the result.
     pub fn fileName(self: Library, allocator: std.mem.Allocator) ![]const u8 {
         if (self.path_hint) |hint| {
-            return allocator.dupe(u8, std.fs.path.basename(hint));
+            return allocator.dupe(u8, std.Io.Dir.path.basename(hint));
         }
         return self.gradle.fileName(allocator);
     }
@@ -508,30 +514,22 @@ pub const Library = struct {
     /// authoritative; otherwise it is derived from the library's repository
     /// base (pre-1.6-era libraries) over the gradle path with `/` separators.
     pub fn artifactUrl(self: Library, allocator: std.mem.Allocator) !?[]const u8 {
+        if (!self.has_artifact) return null;
         if (self.url) |u| return u;
         if (self.path_hint) |hint| {
             return try self.joinUrlBase(allocator, hint);
         }
-        // gradle.toPath uses platform separators; URLs always want '/'.
-        var buf = std.ArrayListUnmanaged(u8).empty;
-        errdefer buf.deinit(allocator);
-        for (self.gradle.group) |ch| try buf.append(allocator, if (ch == '.') '/' else ch);
-        for ([_][]const u8{ "/", self.gradle.artifact, "/", self.gradle.version, "/" }) |part| {
-            try buf.appendSlice(allocator, part);
-        }
-        try buf.appendSlice(allocator, try self.fileName(allocator));
-        return try self.joinUrlBase(allocator, buf.items);
+        const path = try self.gradle.toPathForward(allocator);
+        defer allocator.free(path);
+        return try self.joinUrlBase(allocator, path);
     }
 
-    fn joinUrlBase(self: Library, allocator: std.mem.Allocator, tail: []const u8) !?[]const u8 {
+    fn joinUrlBase(self: Library, allocator: std.mem.Allocator, tail: []const u8) ![]const u8 {
         const base = if (self.url_base.len > 0) self.url_base else "https://libraries.minecraft.net/";
         return try std.mem.concat(allocator, u8, &.{ base, if (base.len > 0 and base[base.len - 1] != '/') "/" else "", tail });
     }
 
-    /// Resolves the legacy natives bundle for `target`, or null when the
-    /// library has no `natives` map (or no entry for the current OS).
-    /// The gradle specifier with `classifier` appended, as a fresh value in
-    /// `arena`.
+    /// The gradle specifier with `classifier` appended, allocated in `arena`.
     fn gradleWithClassifier(self: Library, arena: std.mem.Allocator, classifier: []const u8) !Gradle {
         const name = try std.mem.concat(arena, u8, &.{
             self.gradle.group, ":", self.gradle.artifact, ":", self.gradle.version, ":", classifier,
@@ -558,7 +556,7 @@ pub fn nativeArtifact(lib: Library, target: Target, arena: std.mem.Allocator) !?
 
     // `${arch}` substitution, as Prism's classifier handling does.
     const arch_bits = archBits(target.arch);
-    const classifier = if (std.mem.indexOf(u8, classifier_pattern, "${arch}")) |at|
+    const classifier = if (std.mem.find(u8, classifier_pattern, "${arch}")) |at|
         try std.mem.concat(arena, u8, &.{
             classifier_pattern[0..at],
             arch_bits,
@@ -587,11 +585,10 @@ pub fn nativeArtifact(lib: Library, target: Target, arena: std.mem.Allocator) !?
 
     // Fall back to a derived gradle artifact over the library's base URL.
     const derived = try lib.gradleWithClassifier(arena, classifier);
-    const base = if (lib.url_base.len > 0) lib.url_base else "https://libraries.minecraft.net/";
-    const slash: []const u8 = if (base.len > 0 and base[base.len - 1] != '/') "/" else "";
+    const rel = try derived.toPathForward(arena);
     return .{
-        .url = try std.mem.concat(arena, u8, &.{ base, slash, try derived.toPathForward(arena) }),
-        .rel_path = try derived.toPathForward(arena),
+        .url = try lib.joinUrlBase(arena, rel),
+        .rel_path = rel,
         .sha1 = null,
         .size = null,
         .exclude = lib.extract_exclude,
@@ -614,8 +611,8 @@ pub fn collectArgs(
     allocator: std.mem.Allocator,
     entries: []const ArgEntry,
     target: Target,
-) !std.ArrayListUnmanaged([]const u8) {
-    var out = std.ArrayListUnmanaged([]const u8).empty;
+) !std.ArrayList([]const u8) {
+    var out = std.ArrayList([]const u8).empty;
     errdefer out.deinit(allocator);
     for (entries) |entry| {
         if (rulesHaveFeatures(entry.rules)) continue;
@@ -644,6 +641,7 @@ pub const Version = struct {
     client_sha1: ?[]const u8 = null,
     client_size: ?u64 = null,
     java_major: ?u32 = null,
+    java_component: ?[]const u8 = null,
     libraries: []const Library = &.{},
     jvm_args: []const ArgEntry = &.{},
     game_args: []const ArgEntry = &.{},
@@ -657,6 +655,7 @@ pub const Version = struct {
     log_arg: ?[]const u8 = null,
     log_url: ?[]const u8 = null,
     log_sha1: ?[]const u8 = null,
+    log_size: ?u64 = null,
     log_file_id: ?[]const u8 = null,
 
     /// Active libraries in JSON order (the main jar is added separately, last).
@@ -664,8 +663,8 @@ pub const Version = struct {
         self: Version,
         allocator: std.mem.Allocator,
         target: Target,
-    ) !std.ArrayListUnmanaged(*const Library) {
-        var out = std.ArrayListUnmanaged(*const Library).empty;
+    ) !std.ArrayList(*const Library) {
+        var out = std.ArrayList(*const Library).empty;
         errdefer out.deinit(allocator);
         for (self.libraries) |*lib| {
             if (lib.isActive(target)) try out.append(allocator, lib);
@@ -673,20 +672,23 @@ pub const Version = struct {
         return out;
     }
 
-    /// Legacy natives bundles for `target`, one per active library with a
-    /// `natives` map. All strings live in `arena`.
+    /// Legacy natives bundles for `target` in first-seen path order.
+    /// All strings live in `arena`.
     pub fn nativeArtifacts(
         self: Version,
         arena: std.mem.Allocator,
         target: Target,
-    ) !std.ArrayListUnmanaged(NativeArtifact) {
-        var out = std.ArrayListUnmanaged(NativeArtifact).empty;
+    ) !std.ArrayList(NativeArtifact) {
+        var out = std.ArrayList(NativeArtifact).empty;
         errdefer out.deinit(arena);
+        // LaunchWrapper versions repeat JInput; unzip each destination once.
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(arena);
         for (self.libraries) |lib| {
             if (!lib.isActive(target)) continue;
-            if (try nativeArtifact(lib, target, arena)) |artifact| {
-                try out.append(arena, artifact);
-            }
+            const artifact = try nativeArtifact(lib, target, arena) orelse continue;
+            if ((try seen.getOrPut(arena, artifact.rel_path)).found_existing) continue;
+            try out.append(arena, artifact);
         }
         return out;
     }
@@ -708,7 +710,7 @@ fn uint(obj: jsonz.dom.Node, key: []const u8) ?u64 {
 
 fn parseRules(arena: std.mem.Allocator, value: jsonz.dom.Node) ![]const Rule {
     var array = value.arrayIterator() catch return Error.WrongType;
-    var rules = std.ArrayListUnmanaged(Rule).empty;
+    var rules = std.ArrayList(Rule).empty;
     while (array.next()) |item| {
         const action = str(item, "action") orelse return Error.InvalidRule;
         const allow = if (std.mem.eql(u8, action, "allow"))
@@ -721,6 +723,7 @@ fn parseRules(arena: std.mem.Allocator, value: jsonz.dom.Node) ![]const Rule {
         var rule = Rule{ .allow = allow };
         if (field(item, "os")) |os_obj| {
             rule.os_name = str(os_obj, "name");
+            rule.os_arch = str(os_obj, "arch");
             rule.os_version = str(os_obj, "version");
         }
         if (field(item, "features") != null) rule.has_features = true;
@@ -734,7 +737,7 @@ fn parseArgs(
     value: jsonz.dom.Node,
 ) ![]const ArgEntry {
     var array = value.arrayIterator() catch return Error.WrongType;
-    var entries = std.ArrayListUnmanaged(ArgEntry).empty;
+    var entries = std.ArrayList(ArgEntry).empty;
     while (array.next()) |item| {
         if (item.asString()) |string_value| {
             const vals = try arena.alloc([]const u8, 1);
@@ -745,7 +748,7 @@ fn parseArgs(
         if (!item.isObject()) return Error.WrongType;
 
         const value_field = field(item, "value") orelse return Error.MissingField;
-        var vals = std.ArrayListUnmanaged([]const u8).empty;
+        var vals = std.ArrayList([]const u8).empty;
         if (value_field.asString()) |string_value| {
             try vals.append(arena, string_value);
         } else {
@@ -767,7 +770,7 @@ fn parseArgs(
 
 fn parseLibraries(arena: std.mem.Allocator, value: jsonz.dom.Node) ![]const Library {
     var array = value.arrayIterator() catch return Error.WrongType;
-    var libs = std.ArrayListUnmanaged(Library).empty;
+    var libs = std.ArrayList(Library).empty;
     while (array.next()) |item| {
         const name = str(item, "name") orelse return Error.MissingField;
         const gradle = parseGradle(name) catch continue;
@@ -777,7 +780,7 @@ fn parseLibraries(arena: std.mem.Allocator, value: jsonz.dom.Node) ![]const Libr
         if (field(item, "rules")) |rules| lib.rules = try parseRules(arena, rules);
         if (field(item, "extract")) |extract| {
             if (field(extract, "exclude")) |exclude| {
-                var list = std.ArrayListUnmanaged([]const u8).empty;
+                var list = std.ArrayList([]const u8).empty;
                 var it = exclude.arrayIterator() catch return Error.WrongType;
                 while (it.next()) |entry| {
                     const prefix = entry.asString() orelse return Error.WrongType;
@@ -790,7 +793,7 @@ fn parseLibraries(arena: std.mem.Allocator, value: jsonz.dom.Node) ![]const Libr
             // Legacy map: `"<os>": "<classifier>"`. Empty or non-object maps
             // count as no map at all.
             if (natives_map.isObject() and (natives_map.len() catch 0) != 0) {
-                var entries = std.ArrayListUnmanaged(OsNativesEntry).empty;
+                var entries = std.ArrayList(OsNativesEntry).empty;
                 var map = natives_map.objectIterator() catch return Error.WrongType;
                 while (map.next()) |kv| {
                     const classifier = kv.value.asString() orelse return Error.WrongType;
@@ -800,14 +803,18 @@ fn parseLibraries(arena: std.mem.Allocator, value: jsonz.dom.Node) ![]const Libr
             }
         }
         if (field(item, "downloads")) |downloads| {
-            if (field(downloads, "artifact")) |artifact| {
+            if (!downloads.isObject()) return Error.WrongType;
+            const main_jar = field(downloads, "artifact");
+            lib.has_artifact = main_jar != null;
+            if (main_jar) |artifact| {
+                if (!artifact.isObject()) return Error.WrongType;
                 lib.path_hint = str(artifact, "path");
                 lib.url = str(artifact, "url");
                 lib.sha1 = str(artifact, "sha1");
                 lib.size = uint(artifact, "size");
             }
             if (field(downloads, "classifiers")) |classifiers| {
-                var list = std.ArrayListUnmanaged(ClassifierArtifact).empty;
+                var list = std.ArrayList(ClassifierArtifact).empty;
                 var map = classifiers.objectIterator() catch return Error.WrongType;
                 while (map.next()) |kv| {
                     var artifact = ClassifierArtifact{ .classifier = kv.key };
@@ -819,6 +826,9 @@ fn parseLibraries(arena: std.mem.Allocator, value: jsonz.dom.Node) ![]const Libr
                 }
                 lib.classifiers = try list.toOwnedSlice(arena);
             }
+        } else {
+            // Only plain coordinates without download metadata imply a derived jar.
+            lib.has_artifact = !lib.hasNativesMap();
         }
         try libs.append(arena, lib);
     }
@@ -828,7 +838,7 @@ fn parseLibraries(arena: std.mem.Allocator, value: jsonz.dom.Node) ![]const Libr
 /// The fixed JVM argument set Mojang's old launcher applied to versions
 /// without a modern `arguments` block.
 fn legacyJvmEntries(arena: std.mem.Allocator) ![]const ArgEntry {
-    var entries = std.ArrayListUnmanaged(ArgEntry).empty;
+    var entries = std.ArrayList(ArgEntry).empty;
     errdefer entries.deinit(arena);
     const fixed = [_][]const u8{
         "-Djava.library.path=${natives_directory}",
@@ -848,7 +858,7 @@ fn legacyJvmEntries(arena: std.mem.Allocator) ![]const ArgEntry {
 /// Splits a legacy `minecraftArguments` string into game argument entries:
 /// whitespace-separated tokens, no rules.
 fn parseLegacyGameArgs(arena: std.mem.Allocator, arguments: []const u8) ![]const ArgEntry {
-    var entries = std.ArrayListUnmanaged(ArgEntry).empty;
+    var entries = std.ArrayList(ArgEntry).empty;
     errdefer entries.deinit(arena);
     var it = std.mem.tokenizeAny(u8, arguments, " \t");
     while (it.next()) |token| {
@@ -869,9 +879,10 @@ pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Version {
     const id = str(root, "id") orelse return Error.MissingField;
     const main_class = str(root, "mainClass") orelse return Error.MissingField;
 
+    const kind = str(root, "type");
     var version = Version{
         .id = id,
-        .type_ = str(root, "type") orelse "release",
+        .type_ = kind orelse "release",
         .main_class = main_class,
         .assets = str(root, "assets") orelse "",
         .asset_index_id = "",
@@ -895,7 +906,20 @@ pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Version {
     }
 
     if (field(root, "javaVersion")) |java| {
-        if (uint(java, "majorVersion")) |major| version.java_major = @intCast(major);
+        if (!java.isObject()) return Error.WrongType;
+        if (field(java, "majorVersion")) |major| {
+            version.java_major = major.asNumber(.u32) orelse return Error.WrongType;
+        }
+        if (field(java, "component")) |component| {
+            version.java_component = component.asString() orelse return Error.WrongType;
+        }
+    } else if (std.mem.eql(u8, kind orelse "", "release") and
+        std.mem.startsWith(u8, id, "1.6.") and manifest.isVanillaRelease(id))
+    {
+        // The 1.6 releases omit javaVersion. Do not use the display default
+        // for an absent type to infer a runtime for a local profile.
+        version.java_major = 8;
+        version.java_component = "jre-legacy";
     }
 
     if (field(root, "libraries")) |libs| version.libraries = try parseLibraries(arena, libs);
@@ -908,7 +932,8 @@ pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Version {
         // JVM block. Normalize exactly like Prism's legacy profile does.
         version.minecraft_arguments = legacy_args;
         version.game_args = try parseLegacyGameArgs(arena, legacy_args);
-        version.jvm_args = try legacyJvmEntries(arena);
+        version.legacy_jvm_args = try legacyJvmEntries(arena);
+        version.jvm_args = version.legacy_jvm_args;
     }
 
     if (field(root, "logging")) |logging| {
@@ -918,6 +943,7 @@ pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Version {
                 version.log_file_id = str(file, "id");
                 version.log_url = str(file, "url");
                 version.log_sha1 = str(file, "sha1");
+                version.log_size = uint(file, "size");
             }
         }
     }
@@ -1014,6 +1040,7 @@ test "parse extracts the top-level version fields" {
     try std.testing.expectEqualStrings("0c8f43b2", version.asset_index_sha1.?);
     try std.testing.expectEqual(@as(u64, 1234), version.asset_index_size.?);
     try std.testing.expectEqual(@as(u32, 25), version.java_major.?);
+    try std.testing.expectEqualStrings("java-runtime-epsilon", version.java_component.?);
     try std.testing.expectEqual(@as(u64, 41483720), version.client_size.?);
     try std.testing.expectEqual(@as(usize, 4), version.libraries.len);
     try std.testing.expectEqualStrings("client-1.21.2.xml", version.log_file_id.?);
@@ -1153,6 +1180,7 @@ test "legacy minecraftArguments normalizes into game args with fixed jvm default
     try std.testing.expectEqualStrings("1.7.10", version.game_args[3].values[0]);
     // Fixed legacy JVM set: library path, classpath, launcher brand/version.
     try std.testing.expectEqual(@as(usize, 5), version.jvm_args.len);
+    try std.testing.expectEqual(version.jvm_args.len, version.legacy_jvm_args.len);
     try std.testing.expectEqualStrings("-cp", version.jvm_args[1].values[0]);
 
     const windows = Target{ .os = .windows, .arch = .x86_64 };
@@ -1235,6 +1263,7 @@ test "nativeArtifact resolves classifiers map entries and ${arch} patterns" {
     const arena = arena_state.allocator();
     const version = try parse(arena, json);
     const lib = version.libraries[0];
+    try std.testing.expect((try lib.artifactUrl(arena)) == null);
     try std.testing.expect(lib.hasNativesMap());
 
     // 64-bit target: the pattern expands to `natives-windows-64`, which is not
@@ -1305,4 +1334,75 @@ test "library relative path prefers the JSON path hint" {
     const derived = try version.libraries[1].relativePath(a);
     defer a.free(derived);
     try std.testing.expectEqualStrings("com\\example\\winonly\\1.0\\winonly-1.0.jar", derived);
+}
+
+test "parsed x86 JVM rules exclude both scalar and array arguments on Windows x64" {
+    const json =
+        \\{"id":"26.4","mainClass":"Main","arguments":{"jvm":[
+        \\  {"rules":[{"action":"allow","os":{"arch":"x86"}}],"value":"-Xss1M"},
+        \\  {"rules":[{"action":"allow","os":{"arch":"x86"}}],"value":["-XX:+UnlockDiagnosticVMOptions","-XX:-UseBASE64Intrinsics"]},
+        \\  "-cp","${classpath}"
+        \\]}}
+    ;
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const v = try parse(arena, json);
+    const x64 = try collectArgs(arena, v.jvm_args, .{ .os = .windows, .arch = .x86_64 });
+    const x86 = try collectArgs(arena, v.jvm_args, .{ .os = .windows, .arch = .x86 });
+    try std.testing.expectEqual(2, x64.items.len);
+    try std.testing.expectEqualStrings("-cp", x64.items[0]);
+    try std.testing.expectEqual(5, x86.items.len);
+}
+
+test "1.6 releases without javaVersion use Java 8" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    for ([_][]const u8{ "1.6.1", "1.6.2", "1.6.4" }) |id| {
+        const json = try arena.print(
+            \\{{"id":"{s}","type":"release","mainClass":"net.minecraft.client.main.Main"}}
+        , .{id});
+        const v = try parse(arena, json);
+        try std.testing.expectEqual(@as(?u32, 8), v.java_major);
+        try std.testing.expectEqualStrings("jre-legacy", v.java_component.?);
+    }
+}
+
+test "no Java default for previews, custom ids or incomplete metadata" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    for ([_][]const u8{
+        \\{"id":"1.6.4","type":"snapshot","mainClass":"Test"}
+        ,
+        \\{"id":"1.6.4-custom","type":"release","mainClass":"Test"}
+        ,
+        \\{"id":"1.6.4","mainClass":"Test"}
+        ,
+        \\{"id":"1.21.11","type":"release","mainClass":"Test"}
+        ,
+        \\{"id":"26.4","type":"release","mainClass":"Test"}
+        ,
+        \\{"id":"1.6.4","type":"release","mainClass":"Test","javaVersion":{}}
+        ,
+    }) |json| {
+        const v = try parse(arena, json);
+        try std.testing.expect(v.java_major == null);
+        try std.testing.expect(v.java_component == null);
+    }
+}
+
+test "explicit Java components win and invalid major versions return a typed error" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const v = try parse(arena,
+        \\{"id":"1.18.2","type":"release","mainClass":"Main","javaVersion":{"majorVersion":17,"component":"java-runtime-beta"}}
+    );
+    try std.testing.expectEqual(@as(?u32, 17), v.java_major);
+    try std.testing.expectEqualStrings("java-runtime-beta", v.java_component.?);
+    try std.testing.expectError(Error.WrongType, parse(arena,
+        \\{"id":"1.6.4","type":"release","mainClass":"Main","javaVersion":{"majorVersion":4294967296}}
+    ));
 }

@@ -9,6 +9,7 @@ const mcl = @import("emcl");
 const ui = @import("winui");
 const l10n = ui.l10n;
 const win32 = @import("win32");
+const bedrock = win32.bedrock;
 
 const paths = mcl.paths;
 const pipeline = mcl.pipeline;
@@ -23,6 +24,7 @@ const default_username = "Player";
 
 const Options = struct {
     mode: Mode = .gui,
+    bedrock_channel: bedrock.Channel = .release,
     version: []const u8 = "",
     username: []const u8 = default_username,
     root: ?[]const u8 = null,
@@ -35,10 +37,10 @@ const Options = struct {
     /// Console output follows the Windows UI language; assigned in main.
     lang: l10n.Lang = .zh_cn,
 
-    const Mode = enum { gui, print_command, list_versions, verify, install_java, diagnostics, install, list_remote };
+    const Mode = enum { gui, print_command, list_versions, verify, install_java, diagnostics, install, list_remote, list_bedrock, launch_bedrock };
 };
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
     mcl.io.install(init.io, init.minimal.environ);
     l10n.boot(init.arena.allocator());
     const allocator = init.gpa;
@@ -47,7 +49,7 @@ pub fn main(init: std.process.Init) !void {
     var options = parseArgs(args) catch |err| switch (err) {
         error.HelpRequested => {
             try stdoutWrite(l10n.usageText(languageForConsole()));
-            return;
+            return 0;
         },
         else => {
             try stderrWrite(l10n.usageText(languageForConsole()));
@@ -66,7 +68,40 @@ pub fn main(init: std.process.Init) !void {
         .diagnostics => try exportDiagnostics(allocator, options),
         .install => try installVersionCli(allocator, options),
         .list_remote => try listRemote(allocator, options),
+        .list_bedrock => {
+            for (std.enums.values(bedrock.Channel)) |channel| {
+                const installed = bedrock.find(channel) catch |err| {
+                    try writeBedrockError(options.lang, channel, err);
+                    return err;
+                };
+                if (installed) |game| {
+                    const v = game.version;
+                    try printStdout("{s}\t{d}.{d}.{d}.{d}\t{f}\n", .{
+                        @tagName(channel), v[0], v[1], v[2], v[3], std.unicode.fmtUtf16Le(std.mem.sliceTo(&game.app_id, 0)),
+                    });
+                } else try printStdout("{s}\t{s}\n", .{ @tagName(channel), l10n.text(options.lang, .cli_bedrock_absent) });
+            }
+        },
+        .launch_bedrock => {
+            const pid = bedrock.launch(options.bedrock_channel) catch |err| {
+                try writeBedrockError(options.lang, options.bedrock_channel, err);
+                if (err == error.NotInstalled) return 1;
+                return err;
+            };
+            try printStdout("{s}\t{s}: {d}\n", .{ @tagName(options.bedrock_channel), l10n.text(options.lang, .cli_bedrock_activation_pid), pid });
+        },
     }
+    return 0;
+}
+
+fn writeBedrockError(lang: l10n.Lang, channel: bedrock.Channel, err: bedrock.Error) !void {
+    const key: l10n.Key = switch (err) {
+        error.NotInstalled => .cli_bedrock_absent,
+        error.ActivationFailed, error.ActivationUnavailable => .cli_bedrock_activation_failed,
+        else => .cli_bedrock_query_failed,
+    };
+    var line: [512]u8 = undefined;
+    try stderrWrite(try std.mem.print(&line, "{s}: {s}\n", .{ @tagName(channel), l10n.text(lang, key) }));
 }
 
 fn stdoutWrite(bytes: []const u8) !void {
@@ -95,6 +130,13 @@ fn parseArgs(args: anytype) ArgError!Options {
         const arg = args[index];
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             return error.HelpRequested;
+        } else if (std.mem.eql(u8, arg, "--list-bedrock")) {
+            if (index != 1 or args.len != 2) return error.UnknownOption;
+            return .{ .mode = .list_bedrock };
+        } else if (std.mem.eql(u8, arg, "--launch-bedrock")) {
+            if (index != 1 or args.len > 3) return error.UnknownOption;
+            const channel = if (args.len == 2) bedrock.Channel.release else std.meta.stringToEnum(bedrock.Channel, args[index + 1]) orelse return error.UnknownOption;
+            return .{ .mode = .launch_bedrock, .bedrock_channel = channel };
         } else if (std.mem.eql(u8, arg, "--print-command")) {
             options.mode = .print_command;
         } else if (std.mem.eql(u8, arg, "--list-versions")) {
@@ -114,6 +156,7 @@ fn parseArgs(args: anytype) ArgError!Options {
         } else if (std.mem.eql(u8, arg, "--no-auto-complete")) {
             options.auto_complete = false;
         } else if (std.mem.eql(u8, arg, "--launch")) {
+            options.mode = .print_command;
             options.launch = true;
         } else if (std.mem.eql(u8, arg, "--root")) {
             index += 1;
@@ -134,16 +177,56 @@ fn parseArgs(args: anytype) ArgError!Options {
         }
     }
 
-    if (options.mode == .print_command and options.version.len == 0) {
-        return error.MissingValue;
-    }
-    if (options.mode == .verify and options.version.len == 0) {
-        return error.MissingValue;
-    }
-    if (options.mode == .install and options.version.len == 0) {
-        return error.MissingValue;
+    switch (options.mode) {
+        .install_java => {
+            if (std.mem.eql(u8, options.version, "auto")) {
+                if (positional != 2) return error.MissingValue;
+                options.version = options.username;
+            } else if (positional > 1) return error.UnknownOption;
+            if (options.version.len == 0) return error.MissingValue;
+        },
+        .print_command, .verify, .install => if (options.version.len == 0) return error.MissingValue,
+        else => {},
     }
     return options;
+}
+
+test "Bedrock listing and activation never accept Java arguments or arbitrary IDs" {
+    for ([_][]const []const u8{
+        &.{ "emcl", "--list-bedrock", "preview" },
+        &.{ "emcl", "--launch-bedrock", "1.21.11" },
+        &.{ "emcl", "--launch-bedrock", "release", "Player" },
+        &.{ "emcl", "--launch-bedrock", "--launch" },
+        &.{ "emcl", "--root", "somewhere", "--launch-bedrock" },
+    }) |args| try std.testing.expectError(error.UnknownOption, parseArgs(args));
+}
+
+test "Bedrock list is read-only and launch defaults to the release channel" {
+    const list = [_][]const u8{ "emcl", "--list-bedrock" };
+    const launch_args = [_][]const u8{ "emcl", "--launch-bedrock", "preview" };
+    const opts = try parseArgs(&list);
+    try std.testing.expectEqual(.list_bedrock, opts.mode);
+    const normal = try parseArgs(launch_args[0..2]);
+    try std.testing.expectEqual(.launch_bedrock, normal.mode);
+    try std.testing.expectEqual(.release, normal.bedrock_channel);
+    try std.testing.expectEqual(.preview, (try parseArgs(&launch_args)).bedrock_channel);
+    const explicit = [_][]const u8{ "emcl", "--launch-bedrock", "release" };
+    try std.testing.expectEqual(.release, (try parseArgs(&explicit)).bedrock_channel);
+}
+
+test "--launch runs a version even without --print-command" {
+    const args = [_][]const u8{ "emcl", "--launch", "1.0", "Player" };
+    const opts = try parseArgs(&args);
+    try std.testing.expectEqual(.print_command, opts.mode);
+    try std.testing.expect(opts.launch);
+}
+
+test "--install-java auto requires a version and accepts an alternate game root" {
+    const args = [_][]const u8{ "emcl", "--install-java", "auto", "1.6.4", "--root", "test-root" };
+    try std.testing.expectError(error.MissingValue, parseArgs(args[0..3]));
+    const opts = try parseArgs(&args);
+    try std.testing.expectEqualStrings("1.6.4", opts.version);
+    try std.testing.expectEqualStrings("test-root", opts.root.?);
 }
 
 fn openDirs(allocator: std.mem.Allocator, options: Options) !paths.GameDirs {
@@ -222,6 +305,10 @@ test "langFromLocale maps Chinese and English locale names" {
     try std.testing.expectEqual(null, langFromLocale("fr_FR.UTF-8"));
 }
 
+const w = std.os.windows;
+extern "kernel32" fn GetFileType(handle: w.HANDLE) callconv(.winapi) w.DWORD;
+extern "kernel32" fn SetHandleInformation(handle: w.HANDLE, mask: w.DWORD, flags: w.DWORD) callconv(.winapi) w.BOOL;
+
 fn printCommand(allocator: std.mem.Allocator, options: Options) !void {
     var dirs = try openDirs(allocator, options);
     defer dirs.deinit();
@@ -232,7 +319,10 @@ fn printCommand(allocator: std.mem.Allocator, options: Options) !void {
     var progress = pipeline.Progress{};
     defer progress.deinit(allocator);
 
+    const launcher_dir = try launcherDir(allocator);
+    defer allocator.free(launcher_dir);
     var outcome = pipeline.run(arena_state.allocator(), allocator, &dirs, .{
+        .launcher_dir = launcher_dir,
         .version_id = options.version,
         .username = options.username,
         .dry_run = true,
@@ -248,7 +338,7 @@ fn printCommand(allocator: std.mem.Allocator, options: Options) !void {
 
     try printStdout("{s}\n", .{progress.command_line_buf.items});
     try printStdout("// java: {s} ({d})\n", .{ outcome.java.path, outcome.java.major });
-    try printStdout("// libraries: {d} downloaded, assets {d} objects ({d} missing)\n", .{
+    try printStdout("// files: {d} downloaded, {d} asset entries ({d} restored)\n", .{
         outcome.downloaded,
         outcome.assets_total,
         outcome.assets_missing,
@@ -258,14 +348,21 @@ fn printCommand(allocator: std.mem.Allocator, options: Options) !void {
         // Same call the GUI's worker thread ends with (pipeline.zig run() tail),
         // except that we do not wait: the caller only wants to see the game
         // come up.
-        const cwd = dirs.root;
-        const child = try launch.spawn(allocator, outcome.command.argv.items, cwd);
+        // Windows inherits unrelated inheritable handles even with .stdout = .ignore.
+        // A caller capturing CLI output must get EOF when we exit, not when Java exits.
+        const file_type_pipe = 3;
+        const handle_flag_inherit = 1;
+        for ([_]std.Io.File{ .stdout(), .stderr(), .stdin() }) |stream| {
+            if (GetFileType(stream.handle) != file_type_pipe) continue;
+            if (!SetHandleInformation(stream.handle, handle_flag_inherit, 0).toBool()) return error.CannotDetachConsolePipe;
+        }
+        const child = try launch.spawn(allocator, outcome.command.argv.items, dirs.root);
         try printStdout("// launched pid {d}\n", .{launch.processId(&child)});
     }
 }
 
 /// 校验并修复：跑完整的准备流程（检查本地文件、补齐缺失文件、校验资源、解压本地库），
-/// 但停在启动之前。GUI 的「校验并修复」走同一条 `dry_run` 路径。
+/// 与 GUI 共用纯文件校验流程，无需账号或 Java。
 fn verifyOnly(allocator: std.mem.Allocator, options: Options) !void {
     var line_buf: [512]u8 = undefined;
     var dirs = try openDirs(allocator, options);
@@ -277,10 +374,8 @@ fn verifyOnly(allocator: std.mem.Allocator, options: Options) !void {
     var progress = pipeline.Progress{};
     defer progress.deinit(allocator);
 
-    var outcome = pipeline.run(arena_state.allocator(), allocator, &dirs, .{
+    const outcome = pipeline.verify(arena_state.allocator(), allocator, &dirs, .{
         .version_id = options.version,
-        .username = options.username,
-        .dry_run = true,
         .check_assets = options.check_assets,
         .auto_complete = options.auto_complete,
     }, &progress) catch |err| {
@@ -289,10 +384,8 @@ fn verifyOnly(allocator: std.mem.Allocator, options: Options) !void {
         printProgressDetail(&progress);
         return err;
     };
-    defer outcome.deinit(allocator);
 
     try printStdout("{s}\n", .{l10n.cliVersion(&line_buf, options.lang, options.version)});
-    try printStdout("{s}\n", .{l10n.cliJava(&line_buf, options.lang, outcome.java.path, outcome.java.major)});
     try printStdout("{s}\n", .{l10n.cliVerifySummary(&line_buf, options.lang, outcome.downloaded, outcome.assets_total, outcome.assets_missing)});
     try printStdout("{s}\n", .{l10n.cliVerifyDone(&line_buf, options.lang)});
 }
@@ -313,7 +406,7 @@ fn installJava(allocator: std.mem.Allocator, options: Options) !void {
     };
     defer allocator.free(launcher_dir);
 
-    const component = try resolveRuntimeComponent(allocator, options.version, options.lang);
+    const component = try resolveRuntimeComponent(allocator, &dirs, options.version);
     defer allocator.free(component);
 
     try printStdout("{s}\n", .{l10n.cliComponentManifest(&line_buf, options.lang, component)});
@@ -352,14 +445,16 @@ const ProgressReporter = struct {
         self.last_percent = percent;
         var buffer: [256]u8 = undefined;
         var writer = std.Io.File.stdout().writer(mcl.io.get(), &buffer);
-        writer.interface.print("\r{s}", .{l10n.cliProgress(&buffer, self.lang, percent, done_files, total_files)}) catch {};
+        var line: [192]u8 = undefined;
+        writer.interface.print("\r{s}", .{l10n.cliProgress(&line, self.lang, percent, done_files, total_files)}) catch return;
         if (done_files == total_files) writer.interface.writeAll("\n") catch {};
         writer.interface.flush() catch {};
     }
 };
 
 /// `<组件名>` 直接使用；`<版本号>` 则解析该版本的 `javaVersion.component`。
-fn resolveRuntimeComponent(allocator: std.mem.Allocator, spec: []const u8, lang: l10n.Lang) ![]u8 {
+fn resolveRuntimeComponent(allocator: std.mem.Allocator, dirs: *const paths.GameDirs, spec: []const u8) ![]u8 {
+    if (!mcl.version_manifest.isSafeVersionId(spec)) return error.UnknownRuntimeComponent;
     if (std.mem.startsWith(u8, spec, "java-runtime-") or
         std.mem.startsWith(u8, spec, "jre-") or
         std.mem.eql(u8, spec, "minecraft-java-exe"))
@@ -367,19 +462,10 @@ fn resolveRuntimeComponent(allocator: std.mem.Allocator, spec: []const u8, lang:
         return allocator.dupe(u8, spec);
     }
 
-    var dirs = try openDirs(allocator, .{ .version = spec });
-    defer dirs.deinit();
-    const json_path = try dirs.versionJson(spec);
-    defer dirs.allocator.free(json_path);
-
-    const json = mcl.io_fs.cwd().readFileAlloc(allocator, json_path, 8 * 1024 * 1024) catch |err| {
-        var msg_buf: [512]u8 = undefined;
-        std.debug.print("{s}\n", .{l10n.cliReadFailed(&msg_buf, lang, json_path, @errorName(err))});
-        return err;
-    };
-    defer allocator.free(json);
-
-    const component = mcl.runtime.componentOf(json) orelse return error.UnknownRuntimeComponent;
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const version = try pipeline.readVersion(scratch.allocator(), dirs, spec);
+    const component = version.java_component orelse return error.UnknownRuntimeComponent;
     return allocator.dupe(u8, component);
 }
 
@@ -418,7 +504,7 @@ fn listVersions(allocator: std.mem.Allocator, options: Options) !void {
     var dirs = try openDirs(allocator, options);
     defer dirs.deinit();
 
-    var ids = try dirs.listVersions(allocator, "26.");
+    var ids = try mcl.version_manifest.listInstalled(allocator, &dirs);
     defer {
         for (ids.items) |id| allocator.free(id);
         ids.deinit(allocator);

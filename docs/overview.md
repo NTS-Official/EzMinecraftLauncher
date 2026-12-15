@@ -1,11 +1,13 @@
 # EzMinecraftLauncher
 
-一个用 **Zig + Win32 + D3D11 + DirectWrite** 手写的 Minecraft 启动器（离线模式）。
+一个用 **Zig + Win32 + D3D11 + DirectWrite** 手写的 Minecraft 启动器。
 窗口、消息循环、合成交换链与 DirectComposition 由平台层自持，界面由
 [D3D11 着色器与 DirectWrite](win/renderer.md) 绘制，视觉参照 WinUI 3 / Fluent Design，背景是真正的 DWM Mica。
 
-当前范围：离线认证、26.x 版本解析与启动、实例（隔离存档目录、独立内存/JVM 参数/Java 路径）、
-本机 Java 运行时枚举与手动选择（含 NTFS MFT 深度搜索）、Mojang 运行时自动下载、
+Windows 基岩版可从[命令行](#命令行)查看和启动当前用户已安装的正式版或 Preview。
+
+Java 版支持离线账户、原版 1.0～26.x 正式版的安装与启动、实例（隔离存档目录、独立内存/JVM 参数/Java 路径）、
+本机 Java 运行时枚举与手动选择（含 NTFS MFT 深度搜索）、按需下载 Mojang 运行时、
 设置持久化、结构化日志与诊断导出。
 
 ## 构建与运行
@@ -14,6 +16,7 @@
 zig build                 # 生成 zig-out\bin\EzMinecraftLauncher.exe
 zig build run             # 直接运行
 zig build test            # 核心、UI、DirectWrite 和 WARP 离屏绘制测试，无需窗口
+zig build test-vanilla    # 联网校验 Mojang 正式版清单、启动计划、资源索引和 Java 组件，不运行游戏
 zig build test-ui         # 单独测试 fluent 和双页示例
 zig build shaders         # 只编译 HLSL
 zig build -Doptimize=ReleaseSmall
@@ -46,21 +49,31 @@ zig build -Doptimize=ReleaseSmall -Dd3d11-driver=warp --prefix zig-out/warp
 
 | 参数 | 说明 |
 | --- | --- |
-| `--list-versions` | 列出 `versions\` 下的 26.x 版本 |
+| `--list-bedrock` | 列出当前 Windows 用户的基岩版正式版、Preview，显示包版本与应用 ID，缺少时标为未安装 |
+| `--launch-bedrock [release\|preview]` | 通过 Windows 启动基岩版，默认 `release`，所选渠道未安装时返回非零退出码 |
+| `--list-versions` | 按版本号倒序列出本地原版正式版和 26.x 预览版 |
 | `--print-command <版本> [用户名]` | 只解析并打印最终 java 命令行，不启动 |
 | `--launch <版本> [用户名]` | 解析完成后直接拉起游戏进程并打印 pid，不等待退出 |
-| `--verify <版本> [用户名]` | 校验并修复版本文件（缺失的库、客户端 jar、资源对象），不启动 |
+| `--verify <版本>` | 校验并修复库、客户端 jar、日志配置、资源和本地库，无需 Java 或账户 |
 | `--install <版本>` | 从远程目录安装版本：下载版本 JSON 并备齐全部启动文件，不启动 |
 | `--list-remote` | 列出 Mojang 远程版本目录的全部条目 |
-| `--install-java <组件\|版本>` | 下载 Mojang 运行时；给版本号时从版本 JSON 的 `javaVersion.component` 推组件 |
+| `--install-java <组件\|版本>` | 按组件名或本地版本下载 Mojang 运行时，也可写 `--install-java auto <版本>` |
 | `--diagnostics` | 导出诊断信息（系统、配置、日志尾部）到 `diagnostics.txt` |
-| `--no-assets` | 跳过资源文件校验/下载 |
-| `--root <目录>` | 指定游戏目录（默认 `%APPDATA%\.minecraft`） |
+| `--no-assets` | 校验、打印或启动时跳过资源文件检查 |
+| `--no-auto-complete` | 校验、打印或启动时不下载缺失文件，缺文件会报错 |
+| `--root <目录>` | 指定游戏目录，支持相对路径（默认 `%APPDATA%\.minecraft`） |
 | `<版本> [用户名]` | 图形界面启动时预填版本与用户名 |
 
 ```powershell
-.\zig-out\bin\EzMinecraftLauncher.exe --print-command 26.3 Notch
+$exe = '.\zig-out\bin\EzMinecraftLauncher.exe'
+# ReleaseSmall 是窗口程序。管道让 PowerShell 等待每个安装步骤结束。
+& $exe --install 1.6.4 | Out-Host
+& $exe --install-java 1.6.4 | Out-Host
+& $exe --verify 1.6.4 --no-auto-complete | Out-Host
+& $exe --print-command 1.6.4 Player | Out-Host
 ```
+
+基岩版命令单独使用，不带 `--root`、Java 版版本号或用户名。登录和许可由游戏及 Windows 处理。返回的激活 PID 可能属于启动助手，不能拿它跟踪游戏退出。[基岩版实测](history/bedrock.md)
 
 ## 架构与分模块文档
 
@@ -104,38 +117,29 @@ Windows 界面依赖方向：`app → winui → fluent → win32`。`winui` 另�
 
 ## 页面
 
-| 页面 | 作用 |
-| --- | --- |
-| 主页 | 选版本、填用户名、启动 / 取消，显示阶段、进度与环境摘要 |
-| 版本 | 列出 `versions\` 下的 26.x；选中后可直接启动、校验并修复、开新实例或打开版本目录 |
-| 实例 | 选择实例，编辑名称、内存、Java、资源校验与 JVM 参数；启动 / 校验 / 打开目录 / 复制 / 设为默认 / 删除 |
-| 设置 | 外观（主题、语言、导航样式、交互音效）、账户、游戏（目录 / 内存 / 资源校验）、Java 运行时、日志与诊断 |
-| 日志 | 启动过程与运行日志，可清空、自动滚动；文件以 UTC 记录，页面按本地时区显示 |
+[七页操作与快捷键](ui/shell.md) · [Windows UI 模块](ui/winui3.md)
 
-在[设置 → 外观](ui/shell.md)选择左侧或顶部导航、开关交互音效。F6 定位导航，方向键移动，Enter 确认，Alt+左方向键返回。
-
-页面数据懒加载（首次进入才取）：日志环形缓冲、实例列表、Java 运行时枚举、
-版本 Java 要求和 DirectWrite 字体格式。启动时只构建主页。
+在“下载”选择远程版本或本地核心，新建实例。在“账户”添加离线账户，回到“启动”选择实例和账户。实例参数在“管理”修改，JVM 参数、Java 下载、日志与全局默认值在“调试”。“设置”管理启动器外观和行为，“关于”显示版本与许可。
 
 ## Java 运行时
 
 - **常规发现**（[docs/core/java.md](core/java.md)）：读每个安装的 `release`
-  元数据判定版本，范围限定为 `MCL_JAVA` → `JAVA_HOME` → `PATH` →
+  元数据判定版本，先检查启动器 `runtimes`，再查 `MCL_JAVA` → `JAVA_HOME` → `PATH` →
   Program Files 有界扫描；不启动任何候选可执行文件。
-- **NTFS MFT 深度搜索**（[docs/win/mft.md](win/mft.md)）：设置页手动触发，
+- **NTFS MFT 深度搜索**（[docs/win/mft.md](win/mft.md)）：调试页手动触发，
   只读遍历已挂载 NTFS 卷的 MFT，内存有界（固定缓冲 + 候选上限），
   可随时停止；结果校验去重后并入运行时列表。
-- **自动下载**（[docs/core/game.md](core/game.md)）：探测结果都不满足版本要求时，
+- **按需下载**（[docs/core/game.md](core/game.md)）：探测结果都不满足版本要求时，
   按版本 JSON 的 `javaVersion.component` 从 Mojang 元数据链下载官方运行时
   到 `<启动器数据目录>\runtimes\<组件>\`；同一逻辑即
   `--install-java` 命令行。
 
-启动选择优先级：实例 `java_path` → 全局 `java_path` → 满足版本要求的最小运行时。
+启动选择优先级：实例 `java_path` → 全局 `jvm.selected` → 最小兼容运行时。旧版要求 Java 8 时只选 8。切换实例会重新匹配，下载运行时不改手选路径。
 
 ## 本地库（natives）
 
 只有带旧式 `"natives": {…}` 映射的库才解压到 `versions/<id>/natives/`
-（覆盖写、跳过重复条目）。26.x 的 `:natives-windows` 制品是普通 classpath jar，
+（按清单排除指定前缀，重名文件以后一个 jar 为准）。26.x 的 `:natives-windows` 制品是普通 classpath jar，
 游戏自己解压到 `natives/lwjgl` 等子目录，走完整流程时不产生我们这边的解压动作。
 
 ## 数据位置
@@ -147,7 +151,7 @@ Windows 界面依赖方向：`app → winui → fluent → win32`。`winui` 另�
 | --- | --- |
 | 配置 | `<启动器数据目录>\launcher.toml` |
 | 日志 | `<启动器数据目录>\launcher.log`（轮转最多 5 个 × 2 MiB） |
-| 诊断包 | 设置 → 日志与诊断 → 导出诊断包 |
+| 诊断包 | 调试 → 导出诊断包（`<启动器数据目录>\diagnostics.txt`） |
 | 运行时 | `<启动器数据目录>\runtimes\<组件>\` |
 | 实例 | `<启动器数据目录>\instances\<id>\instance.json`，游戏目录为同级 `minecraft\` |
 | 游戏数据 | 默认 `%APPDATA%\.minecraft`，实例则使用各自的 `minecraft\` |
@@ -184,8 +188,8 @@ Windows 界面依赖方向：`app → winui → fluent → win32`。`winui` 另�
 - **进程生命周期**：`pipeline.run` 在工作线程阻塞等待游戏退出（不阻塞 UI）；
   界面显示"游戏运行中"，`取消` 变 `结束游戏`（按 PID 终止）；非零退出码时
   日志提示并列出最新 crash-report。
-- **版本范围**：只解析 26.x（`minecraftArguments` 旧格式不支持）。
-- **登录**：仅离线模式。
+- **Java 版范围**：Windows x64 原版 1.0～26.x 正式版，保留 26.x 的 snapshot、pre、rc。早期 Alpha/Beta、1.x 历史快照和模组加载器不在此范围。见[版本验证记录](history/vanilla-versions.md)。
+- **Java 版登录**：仅离线模式。
 - **实例管理**：可新建/复制/删除/重命名/设为默认，内存、Java、资源校验、JVM 参数
   均可在实例详情里改；尚不能导入整合包。
 - **文本输入**：TextField 按 UTF-8 码点边界编辑，WM_CHAR 重组 UTF-16 代理对，

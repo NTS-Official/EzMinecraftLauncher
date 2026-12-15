@@ -1,6 +1,6 @@
 # Windows 控件音效
 
-在启动器的“设置 → 外观 → 交互音效”中开启，默认关闭。应用使用 `@import("fluent").feedback`。每个进程保留一份地址固定的 `feedback.State`，输入分发时调用 `feedback.request(&state, cue)`，分发结束后调用 `try feedback.flush(&state, io, .enabled)`，不要在绘制时发声。
+在启动器的“设置 → 启动器行为 → 交互音效”中开启，默认关闭。应用使用 `@import("fluent").feedback`。每个进程保留一份地址固定的 `feedback.State`，输入分发时调用 `feedback.request(&state, cue)`，分发结束后调用 `try feedback.flush(&state, io, .enabled)`，不要在绘制时发声。
 
 关闭开关时用 `.muted` 调用 `flush`，退出前调用 `feedback.deinit(&state, io)`。两者都会取消并等待后台任务退出。`flush` 可能同步返回启动任务失败；成功时和 `deinit` 一样返回 `?Failure`，非空表示上一次后台播放的 `cue` 和 `reason`，交给宿主记录。
 

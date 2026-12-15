@@ -70,6 +70,75 @@ pub const Entry = struct {
     release_time: []const u8 = "",
 };
 
+// Numeric components keep 1.10 ahead of 1.9 and 1.21.11 ahead of 1.21.9.
+const Series = struct {
+    numbers: [3]u32 = @splat(0),
+    channel: enum { snapshot, pre, rc, release } = .release,
+    build: u32 = 0,
+};
+
+fn component(digits: []const u8) ?u32 {
+    if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return null;
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+    return std.fmt.parseInt(u32, digits, 10) catch null;
+}
+
+fn series(id: []const u8) ?Series {
+    if (id.len > 64) return null;
+    var sections = std.mem.splitScalar(u8, id, '-');
+    var numbers = std.mem.splitScalar(u8, sections.first(), '.');
+    var result = Series{};
+    result.numbers[0] = component(numbers.first()) orelse return null;
+    if (result.numbers[0] != 1 and result.numbers[0] != 26) return null;
+    result.numbers[1] = component(numbers.next() orelse return null) orelse return null;
+    if (numbers.next()) |patch| result.numbers[2] = component(patch) orelse return null;
+    if (numbers.next() != null) return null;
+    const label = sections.next() orelse return result;
+    if (result.numbers[0] != 26) return null;
+    result.channel = std.meta.stringToEnum(@TypeOf(result.channel), label) orelse return null;
+    if (result.channel == .release) return null;
+    result.build = component(sections.next() orelse return null) orelse return null;
+    if (sections.next() != null) return null;
+    return result;
+}
+
+/// Local and remote pickers share the same release and 26.x preview formats.
+pub fn isVanillaEntry(entry: Entry) bool {
+    const parsed = series(entry.id) orelse return false;
+    return entry.kind == (if (parsed.channel == .release) Kind.release else Kind.snapshot);
+}
+
+pub fn isVanillaRelease(id: []const u8) bool {
+    return (series(id) orelse return false).channel == .release;
+}
+
+fn newer(_: void, lhs: []const u8, rhs: []const u8) bool {
+    const a = series(lhs).?;
+    const b = series(rhs).?;
+    for (a.numbers, b.numbers) |x, y| if (x != y) return x > y;
+    if (a.channel != b.channel) return @backingInt(a.channel) > @backingInt(b.channel);
+    if (a.build != b.build) return a.build > b.build;
+    return std.mem.order(u8, lhs, rhs) == .gt;
+}
+
+/// Scans matching JSON files without parsing every profile at startup. Caller
+/// owns the list and each ID. Directory and allocation errors propagate.
+pub fn listInstalled(allocator: std.mem.Allocator, dirs: *const paths_mod.GameDirs) !std.ArrayListUnmanaged([]const u8) {
+    var ids = try dirs.listVersions(allocator, null);
+    var kept: usize = 0;
+    for (ids.items) |id| {
+        if (series(id) == null) {
+            allocator.free(id);
+            continue;
+        }
+        ids.items[kept] = id;
+        kept += 1;
+    }
+    ids.shrinkRetainingCapacity(kept);
+    std.mem.sort([]const u8, ids.items, {}, newer);
+    return ids;
+}
+
 pub const Catalog = struct {
     /// The ids under `latest`, for "open on newest" defaults.
     latest_release: ?[]const u8 = null,
@@ -219,13 +288,13 @@ pub fn installVersionFromBody(
     if (!isSafeVersionId(id)) return Error.InvalidVersionId;
 
     const dest = try dirs.versionJson(id);
-    defer allocator.free(dest);
+    defer dirs.allocator.free(dest);
 
     // Atomic publish: write beside the destination, then move over it, so a
     // crash never leaves a half-written version JSON that listVersions would
     // happily list.
     if (std.fs.path.dirname(dest)) |parent| try io_fs.cwd().makePath(parent);
-    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{dest});
+    const tmp = try allocator.print("{s}.tmp", .{dest});
     defer allocator.free(tmp);
     {
         var file = try io_fs.cwd().createFile(tmp, .{ .truncate = true });
@@ -250,6 +319,7 @@ pub fn installVersionFromBody(
 /// Real ids are short, ASCII, and contain no separators.
 pub fn isSafeVersionId(id: []const u8) bool {
     if (id.len == 0 or id.len > 64) return false;
+    if (id[id.len - 1] == '.' or id[id.len - 1] == ' ') return false;
     for (id) |ch| {
         switch (ch) {
             '/', '\\', ':', '*', '?', '"', '<', '>', '|' => return false,
@@ -404,4 +474,39 @@ test "installVersionFromBody rejects path-unsafe ids and missing fields" {
         null,
     ));
     try std.testing.expectError(Error.NotAnObject, installVersionFromBody(a, &dirs, "[]", null));
+}
+
+test "vanilla releases and preview IDs must agree with the catalog channel" {
+    for ([_][]const u8{ "1.0", "1.7.10", "1.21.11", "26.4" }) |id| {
+        try std.testing.expect(isVanillaEntry(.{ .id = id, .kind = .release, .url = "" }));
+    }
+    try std.testing.expect(isVanillaEntry(.{ .id = "26.4.1-rc-2", .kind = .snapshot, .url = "" }));
+    for ([_][]const u8{ "1.", "26.x", "1.8.9-Forge", "1.21.4-fabric", "1.21./..", "1.16.5.", "1.1 ", "1.0.1.2", "1.21.999999999999", "26.3-pre-2", "26.2-snapshot-2" }) |id| {
+        try std.testing.expect(!isVanillaEntry(.{ .id = id, .kind = .release, .url = "" }));
+    }
+}
+
+test "installed picker keeps both release families in numeric order" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = io_fs.Dir.fromRaw(tmp.dir);
+    const root = try dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    var dirs = try paths_mod.GameDirs.init(a, root);
+    defer dirs.deinit();
+    const expected = [_][]const u8{ "26.4", "26.4-rc-1", "26.4-snapshot-10", "26.4-snapshot-2", "1.21.11", "1.21.9", "1.10", "1.9", "1.0" };
+    for (expected ++ [_][]const u8{ "1.10-Fabric", "other" }) |id| {
+        const path = try dirs.versionJson(id);
+        defer a.free(path);
+        try io_fs.cwd().makePath(std.fs.path.dirname(path).?);
+        try io_fs.cwd().writeFile(.{ .sub_path = path, .data = "{}" });
+    }
+    var ids = try listInstalled(a, &dirs);
+    defer {
+        for (ids.items) |id| a.free(id);
+        ids.deinit(a);
+    }
+    try std.testing.expectEqual(expected.len, ids.items.len);
+    for (expected, ids.items) |wanted, found| try std.testing.expectEqualStrings(wanted, found);
 }

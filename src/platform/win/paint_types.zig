@@ -53,7 +53,7 @@ pub const Align = enum { left, center, right };
 
 /// Which font family a run of text uses. `ui` and `display` are the two
 /// Segoe UI Variable optical sizes Windows 11 uses; `mono` is for logs.
-pub const Family = enum { ui, display, mono, icon };
+pub const Family = enum { ui, display, mono, icon, small };
 
 pub const TextOpts = struct {
     size: f32 = 13,

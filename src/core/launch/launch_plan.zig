@@ -23,8 +23,7 @@ const version_mod = @import("../game/version.zig");
 
 /// One classpath library: download coordinates plus its path relative to
 /// `libraries/`. `url == null` means the artifact has no known download
-/// source — the executor treats it as local-only and skips it when absent,
-/// exactly like the version-driven path did.
+/// source. Such a jar must already exist locally.
 pub const LibraryPlan = struct {
     rel_path: []const u8,
     url: ?[]const u8 = null,
@@ -47,6 +46,7 @@ pub const LogPlan = struct {
     file_id: []const u8,
     url: []const u8,
     sha1: ?[]const u8 = null,
+    size: ?u64 = null,
 };
 
 /// The asset bundle a launch needs. The planner carries only what the
@@ -72,7 +72,7 @@ pub const AssetPlan = struct {
 /// Loader-neutral description of how natives reach the game.
 ///
 /// The vanilla planner emits `none` (26.x: natives are classpath jars LWJGL
-/// unpacks itself) or `extract` (pre-1.13: bundles unzipped into
+/// unpacks itself) or `extract` (through 1.18.2: bundles unzipped into
 /// `${natives_directory}` before java starts). `custom` is never produced by
 /// the vanilla planner; it exists so a loader-specific plan (e.g. a future
 /// Cleanroom build with its own native staging) can flow through the same
@@ -102,6 +102,7 @@ pub const LaunchPlan = struct {
     version_type: []const u8,
     main_class: []const u8,
     java_major: ?u32 = null,
+    java_component: ?[]const u8 = null,
 
     /// Classpath libraries in launch order; the client jar is appended last
     /// by the executor (Prism's ordering rule).
@@ -155,15 +156,21 @@ pub fn planLaunch(
         .version_type = try arena.dupe(u8, version.type_),
         .main_class = try arena.dupe(u8, version.main_class),
         .java_major = version.java_major,
+        .java_component = if (version.java_component) |component| try arena.dupe(u8, component) else null,
         .game_dir = try arena.dupe(u8, game_dir),
     };
 
     // ---- classpath ---------------------------------------------------------
-    var classpath = std.ArrayListUnmanaged(LibraryPlan).empty;
+    var classpath = std.ArrayList(LibraryPlan).empty;
     errdefer classpath.deinit(arena);
+    // Some releases repeat an artifact on a second row with a natives map.
+    // Filter only the classpath here; native resolution still needs both rows.
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(arena);
     for (version.libraries) |lib| {
-        if (!lib.isActive(target)) continue;
+        if (!lib.has_artifact or !lib.isActive(target)) continue;
         const rel_path = try lib.relativePath(arena);
+        if ((try seen.getOrPut(arena, rel_path)).found_existing) continue;
         try classpath.append(arena, .{
             .rel_path = rel_path,
             .url = if (try lib.artifactUrl(arena)) |url| try arena.dupe(u8, url) else null,
@@ -205,6 +212,7 @@ pub fn planLaunch(
             .file_id = try arena.dupe(u8, version.log_file_id orelse "client.xml"),
             .url = try arena.dupe(u8, url),
             .sha1 = version.log_sha1,
+            .size = version.log_size,
         };
     }
 
@@ -342,6 +350,8 @@ test "planning a modern version produces a classpath+classpath-natives plan" {
     try std.testing.expectEqual(@as(usize, 2), plan.jvm_args.len);
     try std.testing.expectEqualStrings("--username", plan.game_args[0]);
     try std.testing.expectEqual(@as(u32, 25), plan.java_major.?);
+    try std.testing.expectEqualStrings("java-runtime-epsilon", plan.java_component.?);
+    try std.testing.expectEqual(@as(u64, 1073), plan.log.?.size.?);
 
     try std.testing.expectEqualStrings("net.minecraft.client.main.Main", plan.main_class);
     try std.testing.expectEqualStrings("C:\\game", plan.game_dir);
@@ -358,6 +368,7 @@ test "planning a legacy version yields extract bundles and legacy asset hint" {
     const version = try version_mod.parse(arena, legacy_json);
     const plan = try planLaunch(arena, &dirs_state, version, "1.7.10", "C:\\game", .{ .os = .windows, .arch = .x86_64 });
 
+    try std.testing.expectEqual(0, plan.classpath.len);
     try std.testing.expect(plan.native_plan == .extract);
     const bundles = plan.native_plan.extract;
     try std.testing.expectEqual(@as(usize, 1), bundles.len);
@@ -398,4 +409,53 @@ test "a version with no assetIndex and no logging plans clean empties" {
     try std.testing.expect(!plan.assets.hasIndex());
     try std.testing.expect(plan.native_plan == .none);
     try std.testing.expectEqualStrings("net.minecraft.client.MinecraftApplet", plan.main_class);
+}
+
+test "LaunchWrapper keeps positional arguments and extracts duplicate classifier-only JInput once" {
+    const json =
+        \\{"id":"1.0","type":"release","mainClass":"net.minecraft.launchwrapper.Launch","assets":"pre-1.6",
+        \\ "minecraftArguments":"${auth_player_name} ${auth_session} --gameDir ${game_directory} --assetsDir ${game_assets}",
+        \\ "libraries":[
+        \\  {"name":"net.minecraft:launchwrapper:1.5"},
+        \\  {"name":"net.java.jinput:jinput-platform:2.0.5","natives":{"windows":"natives-windows"},"downloads":{"classifiers":{"natives-windows":{"url":"https://example.org/jinput.jar"}}}},
+        \\  {"name":"net.java.jinput:jinput-platform:2.0.5","natives":{"windows":"natives-windows"},"downloads":{"classifiers":{"natives-windows":{"url":"https://example.org/jinput.jar"}}}}
+        \\ ]}
+    ;
+    var state = arenaState();
+    defer state.deinit();
+    const arena = state.allocator();
+    var dirs = try paths_mod.GameDirs.init(std.testing.allocator, "C:\\mc");
+    defer dirs.deinit();
+    const v = try version_mod.parse(arena, json);
+    const plan = try planLaunch(arena, &dirs, v, v.id, "C:\\game", .{ .os = .windows, .arch = .x86_64 });
+    try std.testing.expectEqual(1, plan.classpath.len);
+    try std.testing.expectEqualStrings("https://libraries.minecraft.net/net/minecraft/launchwrapper/1.5/launchwrapper-1.5.jar", plan.classpath[0].url.?);
+    try std.testing.expectEqual(1, plan.native_plan.extract.len);
+    try std.testing.expect(plan.assets.legacy_hint);
+    try std.testing.expectEqualStrings("net.minecraft.launchwrapper.Launch", plan.main_class);
+    try std.testing.expectEqual(6, plan.game_args.len);
+    try std.testing.expectEqualStrings("${auth_player_name}", plan.game_args[0]);
+    try std.testing.expectEqualStrings("${auth_session}", plan.game_args[1]);
+    try std.testing.expectEqualStrings("${game_assets}", plan.game_args[5]);
+}
+
+test "LWJGL native map still contributes a distinct main artifact in classpath order" {
+    const json =
+        \\{"id":"1.18.2","mainClass":"Main","libraries":[
+        \\  {"name":"org.lwjgl:lwjgl:3.2.2","downloads":{"artifact":{"path":"lwjgl.jar"}}},
+        \\  {"name":"org.lwjgl:lwjgl:3.2.2","downloads":{"artifact":{"path":"lwjgl.jar"}},"natives":{"windows":"natives-windows"}},
+        \\  {"name":"org.lwjgl:lwjgl-stb:3.2.2","downloads":{"artifact":{"path":"stb.jar"}},"natives":{"windows":"natives-windows"}}
+        \\]}
+    ;
+    var state = arenaState();
+    defer state.deinit();
+    const arena = state.allocator();
+    var dirs = try paths_mod.GameDirs.init(std.testing.allocator, "C:\\mc");
+    defer dirs.deinit();
+    const v = try version_mod.parse(arena, json);
+    const plan = try planLaunch(arena, &dirs, v, v.id, "C:\\game", .{ .os = .windows, .arch = .x86_64 });
+    try std.testing.expectEqual(2, plan.classpath.len);
+    try std.testing.expectEqualStrings("lwjgl.jar", plan.classpath[0].rel_path);
+    try std.testing.expectEqualStrings("stb.jar", plan.classpath[1].rel_path);
+    try std.testing.expectEqual(2, plan.native_plan.extract.len);
 }

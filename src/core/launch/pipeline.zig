@@ -22,6 +22,7 @@ const mirror_mod = @import("../net/mirror.zig");
 const natives = @import("../game/natives.zig");
 const paths = @import("../storage/paths.zig");
 const scheduler_mod = @import("../net/scheduler.zig");
+const manifest = @import("../game/version_manifest.zig");
 const version_mod = @import("../game/version.zig");
 
 pub const Error = error{
@@ -29,6 +30,10 @@ pub const Error = error{
     NoVersion,
     NoClientJar,
     NoLibraries,
+    NoLogConfig,
+    NoAssetIndex,
+    MissingAssets,
+    IncompatibleJava,
 };
 
 /// Scheduler pool size for `options.concurrent_threads`: `0` keeps the
@@ -166,14 +171,14 @@ pub const Progress = struct {
 
 pub const Options = struct {
     version_id: []const u8,
-    username: []const u8,
+    username: []const u8 = "",
+    /// Launcher-owned runtimes are independent of the selected game root.
+    launcher_dir: ?[]const u8 = null,
     /// When false the pipeline stops right before spawning java.
     dry_run: bool = false,
     /// Optional override for the game directory.
     game_dir: ?[]const u8 = null,
-    /// Verify (and repair) the asset bundle described by the version's asset
-    /// index. Mirrors Prism's `ReconstructAssets`, minus the `virtual` /
-    /// `map_to_resources` layouts that no 26.x version uses.
+    /// Skip object verification only when requested. Old clients still use virtual paths.
     check_assets: bool = true,
     /// Auto completion: download missing libraries, the client jar, and asset
     /// objects during the launch. `false` makes the preparation a pure check
@@ -260,29 +265,34 @@ pub const Prepared = struct {
     game_assets_override: []const u8 = "",
 };
 
-/// Verifies and repairs everything a launch needs on disk, without touching
-/// java, arguments, or process spawning: missing libraries, the client jar,
-/// the log config, the asset bundle (both modern and legacy layouts), and the
-/// natives extraction. Used by `run` and by the installer — an "install" is
-/// exactly this phase, run ahead of the first launch.
-pub fn prepareFiles(
+const Check = enum { launch, verify };
+
+/// Ordinary launches check sizes; explicit repairs also detect same-size jar corruption.
+fn fileMatches(path: []const u8, size: ?u64, digest: ?[20]u8, check: Check) !bool {
+    const stat = io_fs.cwd().statFile(path) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    if (stat.kind != .file or (size != null and stat.size != size.?)) return false;
+    if (check == .launch and size != null) return true;
+    const expected = digest orelse return true;
+    var chunk: [64 * 1024]u8 = undefined;
+    var sha1 = std.crypto.hash.Sha1.init(.{});
+    _ = try download.warmupSha1(path, &sha1, &chunk);
+    return std.mem.eql(u8, &sha1.finalResult(), &expected);
+}
+
+fn prepareFiles(
     arena: std.mem.Allocator,
     allocator: std.mem.Allocator,
     plan: launch_plan_mod.LaunchPlan,
     dirs: *const paths.GameDirs,
-    mirror: mirror_mod.MirrorConfig,
-    /// User preference: false skips the asset verify/download phase entirely
-    /// (libraries, client jar, and natives are always checked).
-    check_assets: bool,
-    /// User preference: false turns the phase into a pure on-disk check —
-    /// missing files fail the launch instead of being downloaded, and the log
-    /// config is not fetched.
-    auto_complete: bool,
-    /// Fixed download pool size; `0` keeps the scheduler's adaptive default
-    /// (`settings.downloading_concurrent_threads`).
-    concurrent_threads: u32,
+    options: Options,
+    check: Check,
     progress: *Progress,
 ) !Prepared {
+    const auto_complete = options.auto_complete;
+    if (progress.isCancelled()) return Error.Cancelled;
     // ---- figure out what is missing --------------------------------------
     progress.mutex.lock();
     progress.publish(.checking_local);
@@ -309,13 +319,14 @@ pub fn prepareFiles(
             for (bundles) |nat| {
                 const nat_full = try dirs.library(nat.rel_path);
                 defer dirs.allocator.free(nat_full);
-                const nat_present = download.fileHasSize(arena, nat_full, nat.size) catch false;
+                const digest = if (nat.sha1) |hex| assets_mod.decodeHexSha1(hex) else null;
+                const nat_present = try fileMatches(nat_full, nat.size, digest, check);
                 if (!nat_present) {
                     if (!auto_complete) return Error.NoLibraries;
                     try download_tasks.append(arena, .{
                         .url = try arena.dupe(u8, nat.url),
                         .dest_path = try arena.dupe(u8, nat_full),
-                        .expected_sha1 = if (nat.sha1) |s| assets_mod.decodeHexSha1(s) else null,
+                        .expected_sha1 = digest,
                         .expected_size = nat.size,
                         .required = true,
                         .tag = "library",
@@ -337,12 +348,13 @@ pub fn prepareFiles(
         // The library's artifact always lands on the classpath.
         try classpath_list.append(arena, try arena.dupe(u8, full));
 
-        const present = download.fileHasSize(arena, full, entry.size) catch false;
+        if (progress.isCancelled()) return Error.Cancelled;
+        const present = try fileMatches(full, entry.size, entry.sha1, check);
         if (!present) {
             if (!auto_complete) return Error.NoLibraries;
             // `url == null` means the plan found no download source; the
             // artifact is local-only, exactly like the version-driven path.
-            const url = entry.url orelse continue;
+            const url = entry.url orelse return Error.NoLibraries;
             try download_tasks.append(arena, .{
                 .url = try arena.dupe(u8, url),
                 .dest_path = try arena.dupe(u8, full),
@@ -357,11 +369,7 @@ pub fn prepareFiles(
 
     // The client jar is the last classpath entry; Prism's comment is explicit
     // that order matters here.
-    const client_present = download.fileHasSize(
-        arena,
-        client_jar,
-        if (plan.client) |c| c.size else null,
-    ) catch false;
+    const client_present = try fileMatches(client_jar, if (plan.client) |c| c.size else null, if (plan.client) |c| c.sha1 else null, check);
     if (!client_present) {
         if (!auto_complete) return Error.NoClientJar;
         const client = plan.client orelse return Error.NoClientJar;
@@ -379,6 +387,24 @@ pub fn prepareFiles(
     // leaving it out after a repair would launch a game whose own classes are
     // missing from the classpath.
     try classpath_list.append(arena, try arena.dupe(u8, client_jar));
+
+    if (plan.log) |log| {
+        if (!manifest.isSafeVersionId(log.file_id)) return Error.NoLogConfig;
+        const log_path = try std.fs.path.join(arena, &.{ dirs.log_configs, log.file_id });
+        const digest = if (log.sha1) |hex| assets_mod.decodeHexSha1(hex) orelse return Error.NoLogConfig else null;
+        if (!try fileMatches(log_path, log.size, digest, .verify)) {
+            if (!auto_complete) return Error.NoLogConfig;
+            try download_tasks.append(arena, .{
+                .url = log.url,
+                .dest_path = log_path,
+                .expected_sha1 = digest,
+                .expected_size = log.size,
+                .required = true,
+                .tag = "log",
+            });
+            total_bytes += log.size orelse 0;
+        }
+    }
 
     // ---- download ---------------------------------------------------------
     progress.mutex.lock();
@@ -404,7 +430,7 @@ pub fn prepareFiles(
     // Multi-source routing + host health. Both live for the whole phase so
     // cooldowns learned during the libraries batch carry over to assets.
     var health = mirror_mod.HostHealthTable{};
-    var router = mirror_mod.MirrorRouter.init(mirror, &health);
+    var router = mirror_mod.MirrorRouter.init(options.mirror, &health);
 
     // Metadata sidecar cache for conditional GETs (assetIndex without a
     // published SHA-1). Lives in the regenerable `<root>/cache/` directory.
@@ -420,7 +446,7 @@ pub fn prepareFiles(
             download_tasks.items,
             try ensureTransport(allocator, &transport_slot),
             .{
-                .worker_count = workerCount(concurrent_threads),
+                .worker_count = workerCount(options.concurrent_threads),
                 .on_progress = progressHelper,
                 .progress_userdata = &ctx,
                 .is_cancelled = cancelHelper,
@@ -436,6 +462,7 @@ pub fn prepareFiles(
             // loop's first error did.
             if (batch.first_failure) |failure| {
                 if (std.mem.eql(u8, failure.task.tag, "client")) return Error.NoClientJar;
+                if (std.mem.eql(u8, failure.task.tag, "log")) return Error.NoLogConfig;
             }
             return Error.NoLibraries;
         }
@@ -443,26 +470,12 @@ pub fn prepareFiles(
         downloaded_bytes = batch.succeeded_bytes;
     }
 
-    // ---- log config -------------------------------------------------------
-    if (plan.log) |log| {
-        const log_path = try std.fs.path.join(arena, &.{ dirs.log_configs, log.file_id });
-        defer arena.free(log_path);
-        // Non-fatal: without it the game logs to stdout instead of a file.
-        // Auto completion off leaves the fetch out entirely.
-        if (auto_complete) {
-            download.ensureFile(allocator, log.url, log_path, log.sha1, null, null, null, cancelHelper, progress) catch {};
-        }
-    }
-
-    // ---- assets -----------------------------------------------------------
-    // Mirrors Prism's `ReconstructAssets` task. The index is treated as
-    // best-effort: a missing index or a failed object download degrades to a
-    // log line rather than blocking the launch, because the game itself still
-    // starts with a partial asset bundle (it just shows placeholders).
-    // Versions older than the asset system have no index id at all; there is
-    // nothing to verify and nothing to download.
     var assets_result = AssetsResult{};
-    if (plan.assets.hasIndex() and check_assets and auto_complete) {
+    if (plan.assets.hasIndex() and !manifest.isSafeVersionId(plan.assets.index_id)) return Error.NoAssetIndex;
+    if (plan.assets.legacy_hint) {
+        assets_result.game_assets = try std.fs.path.join(arena, &.{ dirs.assets, "virtual", plan.assets.index_id });
+    }
+    if (plan.assets.hasIndex() and options.check_assets) {
         progress.mutex.lock();
         progress.publish(.{ .verifying_assets = .init(plan.assets.index_id) });
         progress.stage = .assets;
@@ -470,13 +483,9 @@ pub fn prepareFiles(
         progress.total = 0;
         progress.mutex.unlock();
 
-        assets_result = verifyAssets(arena, allocator, dirs, progress, plan.assets, plan.game_dir, &transport_slot, &router, &meta_cache, concurrent_threads) catch |err| blk: {
-            progress.mutex.lock();
-            progress.publish(.{ .verify_skipped = .init(@errorName(err)) });
-            progress.mutex.unlock();
-            break :blk AssetsResult{};
-        };
+        assets_result = try verifyAssets(arena, allocator, dirs, progress, plan.assets, plan.game_dir, &transport_slot, &router, &meta_cache, options);
     }
+    if (progress.isCancelled()) return Error.Cancelled;
 
     // ---- natives ----------------------------------------------------------
     // Versions without legacy `natives` maps need no extraction at all: their
@@ -509,14 +518,49 @@ pub fn prepareFiles(
     return .{
         .classpath_entries = try classpath_list.toOwnedSlice(arena),
         .natives_dir = natives_dir,
-        .downloaded = downloaded,
-        .bytes = downloaded_bytes,
+        .downloaded = downloaded + assets_result.missing,
+        .bytes = downloaded_bytes + assets_result.bytes,
         .assets_total = assets_result.total,
         .assets_missing = assets_result.missing,
         .reconstructed_virtual = assets_result.reconstructed_virtual,
         .reconstructed_resources = assets_result.reconstructed_resources,
         .game_assets_override = assets_result.game_assets orelse "",
     };
+}
+
+/// Reads one installed profile into the caller's arena. No network or Java lookup.
+pub fn readVersion(arena: std.mem.Allocator, dirs: *const paths.GameDirs, id: []const u8) !version_mod.Version {
+    if (!manifest.isSafeVersionId(id)) return Error.NoVersion;
+    const json_path = try dirs.versionJson(id);
+    defer dirs.allocator.free(json_path);
+    const bytes = io_fs.cwd().readFileAlloc(arena, json_path, 16 * 1024 * 1024) catch |err| switch (err) {
+        error.FileNotFound => return Error.NoVersion,
+        else => return err,
+    };
+    return version_mod.parse(arena, bytes);
+}
+
+const Preparation = struct { plan: launch_plan_mod.LaunchPlan, files: Prepared };
+
+fn prepare(arena: std.mem.Allocator, allocator: std.mem.Allocator, dirs: *const paths.GameDirs, options: Options, check: Check, progress: *Progress) !Preparation {
+    progress.mutex.lock();
+    progress.publish(.{ .reading_version = .init(options.version_id) });
+    progress.stage = .reading;
+    progress.mutex.unlock();
+
+    const version = try readVersion(arena, dirs, options.version_id);
+    const plan = try launch_plan_mod.planLaunch(arena, dirs, version, options.version_id, options.game_dir orelse dirs.root, version_mod.Target.current());
+    return .{ .plan = plan, .files = try prepareFiles(arena, allocator, plan, dirs, options, check, progress) };
+}
+
+/// Checks and optionally repairs installed files without requiring an account or Java.
+/// Returned paths live in the caller's arena. Cancellation and missing files propagate.
+pub fn verify(arena: std.mem.Allocator, allocator: std.mem.Allocator, dirs: *const paths.GameDirs, options: Options, progress: *Progress) !Prepared {
+    const result = try prepare(arena, allocator, dirs, options, .verify, progress);
+    progress.mutex.lock();
+    defer progress.mutex.unlock();
+    progress.stage = .done;
+    return result.files;
 }
 
 /// Runs the full prepare-and-launch sequence on the calling thread.
@@ -538,42 +582,10 @@ pub fn run(
     options: Options,
     progress: *Progress,
 ) !Outcome {
-    progress.mutex.lock();
-    progress.publish(.{ .reading_version = .init(options.version_id) });
-    progress.stage = .reading;
-    progress.mutex.unlock();
-
-    // ---- read the version JSON -------------------------------------------
-    // dirs.* allocate with the GameDirs allocator, not the arena. Freeing
-    // them through arena both leaks and poisons the buffer: in safe builds
-    // Allocator.free fills the released block with undefined (0xAA).
-    const json_path = try dirs.versionJson(options.version_id);
-    defer dirs.allocator.free(json_path);
-
-    const json_bytes = io_fs.cwd().readFileAlloc(arena, json_path, 16 * 1024 * 1024) catch |err| switch (err) {
-        error.FileNotFound => return Error.NoVersion,
-        else => return err,
-    };
-
-    const version = try version_mod.parse(arena, json_bytes);
-    const target = version_mod.Target.current();
-
     const session = try auth.offlineSession(arena, options.username);
-
-    // ---- plan -------------------------------------------------------------
-    // The loader-neutral boundary: Mojang JSON semantics stop here. The plan
-    // carries classpath, natives, arguments, assets, and log config as plain
-    // data; everything below consumes only plan fields.
-    const plan = try launch_plan_mod.planLaunch(
-        arena,
-        dirs,
-        version,
-        options.version_id,
-        options.game_dir orelse dirs.root,
-        target,
-    );
-
-    const prepared = try prepareFiles(arena, allocator, plan, dirs, options.mirror, options.check_assets, options.auto_complete, options.concurrent_threads, progress);
+    const result = try prepare(arena, allocator, dirs, options, .launch, progress);
+    const plan = result.plan;
+    const prepared = result.files;
 
     // ---- build the command ------------------------------------------------
     progress.mutex.lock();
@@ -651,8 +663,12 @@ pub fn run(
 
     const java = if (options.java_path) |explicit|
         try java_mod.fromPath(allocator, explicit)
+    else if (options.launcher_dir) |root|
+        try java_mod.findWithManaged(allocator, plan.java_major, root)
     else
         try java_mod.find(allocator, plan.java_major);
+    errdefer java.deinit(allocator);
+    if (!java_mod.isCompatible(java.major, plan.java_major)) return Error.IncompatibleJava;
 
     var command = try launch.build(allocator, java.path, jvm.items, plan.main_class, game.items);
     errdefer command.deinit();
@@ -661,11 +677,14 @@ pub fn run(
     const rendered = try command.render(allocator);
     defer allocator.free(rendered);
 
-    progress.mutex.lock();
-    progress.command_line_buf.clearRetainingCapacity();
-    progress.command_line_buf.appendSlice(allocator, rendered) catch {};
-    progress.command_line_ready = true;
-    progress.mutex.unlock();
+    {
+        progress.mutex.lock();
+        defer progress.mutex.unlock();
+        progress.command_line_buf.clearRetainingCapacity();
+        try progress.command_line_buf.appendSlice(allocator, rendered);
+        progress.command_line_ready = true;
+    }
+    if (progress.isCancelled()) return Error.Cancelled;
 
     if (!options.dry_run) {
         const cwd = plan.game_dir;
@@ -718,6 +737,7 @@ pub fn run(
 }
 
 const AssetsResult = struct {
+    bytes: u64 = 0,
     total: usize = 0,
     missing: usize = 0,
     /// Legacy layouts only: files copied into `assets/virtual/<id>/` and
@@ -765,26 +785,21 @@ fn verifyAssets(
     transport_slot: *?scheduler_mod.HttpTransport,
     router: *mirror_mod.MirrorRouter,
     meta_cache: *http_meta_mod.Cache,
-    /// Fixed download pool size; `0` keeps the scheduler's adaptive default.
-    concurrent_threads: u32,
+    options: Options,
 ) !AssetsResult {
+    if (progress.isCancelled()) return Error.Cancelled;
     const index_path = try dirs.assetIndexJson(asset_plan.index_id);
     defer dirs.allocator.free(index_path);
 
     // ---- index presence + integrity ---------------------------------------
     if (asset_plan.index_sha1) |sha1_hex| {
-        const intact = blk: {
-            const local = io_fs.cwd().readFileAlloc(arena, index_path, 64 * 1024 * 1024) catch break :blk false;
-            var digest: [20]u8 = undefined;
-            std.crypto.hash.Sha1.hash(local, &digest, .{});
-            const hex = std.fmt.bytesToHex(digest, .lower);
-            break :blk std.ascii.eqlIgnoreCase(&hex, sha1_hex);
-        };
-        if (!intact) {
+        const digest = assets_mod.decodeHexSha1(sha1_hex) orelse return Error.NoAssetIndex;
+        if (!try fileMatches(index_path, asset_plan.index_size, digest, .verify)) {
+            if (!options.auto_complete) return Error.NoAssetIndex;
             const url = asset_plan.index_url orelse return error.NoAssetIndex;
             // Always-download path (not `ensureFile`, which would trust a
             // size match and keep the corrupt file).
-            download.downloadToFile(
+            try download.downloadToFile(
                 arena,
                 url,
                 index_path,
@@ -794,17 +809,18 @@ fn verifyAssets(
                 null,
                 cancelHelper,
                 progress,
-            ) catch return error.NoAssetIndex;
+            );
         }
     } else {
         // No published checksum: conditional-GET the index (ETag/304 via the
         // sidecar cache), trying the mirror candidates before the official
-        // URL. A missing index stays non-fatal at this stage.
+        // URL. Local checks never send a conditional request.
         const exists = if (io_fs.cwd().statFile(index_path)) |_| true else |err| switch (err) {
             error.FileNotFound => false,
             else => return err,
         };
-        if (!exists or meta_cache.find(asset_plan.index_url orelse "") != null) {
+        if (!exists and !options.auto_complete) return Error.NoAssetIndex;
+        if (options.auto_complete and (!exists or meta_cache.find(asset_plan.index_url orelse "") != null)) {
             const url = asset_plan.index_url orelse return error.NoAssetIndex;
             var candidate_buf: [mirror_mod.max_candidates * 256]u8 = undefined;
             var candidates: [mirror_mod.max_candidates][]const u8 = undefined;
@@ -844,7 +860,7 @@ fn verifyAssets(
     const index = try assets_mod.parse(arena, json_bytes);
 
     // A fresh install has no objects directory yet.
-    io_fs.cwd().makePath(dirs.assets_objects) catch {};
+    if (options.auto_complete) try io_fs.cwd().makePath(dirs.assets_objects);
 
     // One sweep per referenced bucket instead of one statFile per object.
     const missing = try assets_mod.collectMissing(arena, index, dirs.assets_objects);
@@ -862,6 +878,7 @@ fn verifyAssets(
         for (missing) |m| progress.total +|= m.size;
         progress.mutex.unlock();
 
+        if (!options.auto_complete) return Error.MissingAssets;
         var ctx = ProgressCtx{ .progress = progress };
 
         var tasks = std.ArrayListUnmanaged(scheduler_mod.DownloadTask).empty;
@@ -873,44 +890,43 @@ fn verifyAssets(
                 .dest_path = try std.fs.path.join(arena, &.{ dirs.assets_objects, rel }),
                 .expected_sha1 = entry.hash,
                 .expected_size = entry.size,
-                .required = false,
+                .required = true,
                 .tag = "asset",
             });
         }
 
-        // A single unreachable object must not abort the launch: the game runs
-        // with placeholders, exactly as Prism does for optional resources.
         const batch = scheduler_mod.run(
             allocator,
             tasks.items,
             try ensureTransport(allocator, transport_slot),
             .{
-                .worker_count = workerCount(concurrent_threads),
+                .worker_count = workerCount(options.concurrent_threads),
                 .on_progress = progressHelper,
                 .progress_userdata = &ctx,
                 .is_cancelled = cancelHelper,
                 .cancel_userdata = progress,
+                .router = router,
             },
         ) catch |err| switch (err) {
             scheduler_mod.Error.Cancelled => return Error.Cancelled,
             else => return err,
         };
 
+        result.bytes = batch.succeeded_bytes;
         if (batch.failed > 0) {
             progress.mutex.lock();
             progress.publish(.{ .assets_failed = .{ .failed = batch.failed, .total = missing.len } });
             progress.mutex.unlock();
+            return Error.MissingAssets;
         }
     }
 
-    // Legacy layouts read the content-addressed store through a mirror tree;
-    // rebuild it after the objects are present. A failure here degrades the
-    // same way the object downloads do (placeholders in game, not a crash).
+    if (progress.isCancelled()) return Error.Cancelled;
     if (index.is_virtual or index.map_to_resources) {
-        // Re-parse with path keys retained: legacy indexes are small (a few
-        // hundred entries), so the duplicated path strings are cheap.
-        const pathed = assets_mod.parseWithPathedObjects(arena, json_bytes) catch return result;
-
+        var pathed = try assets_mod.parseWithPathedObjects(arena, json_bytes);
+        // pre-1.6 only sets map_to_resources, but LaunchWrapper also receives
+        // --assetsDir ${game_assets}. Preserve both independent trees.
+        pathed.index.is_virtual = true;
         const virtual_dir = try std.fs.path.join(arena, &.{ dirs.assets, "virtual", asset_plan.index_id });
         const resources_dir = try std.fs.path.join(arena, &.{ game_dir, "resources" });
 
@@ -918,18 +934,7 @@ fn verifyAssets(
         progress.publish(.{ .verifying_assets = .init(asset_plan.index_id) });
         progress.mutex.unlock();
 
-        const reconstructed = assets_mod.reconstructLegacy(
-            arena,
-            pathed,
-            dirs.assets_objects,
-            virtual_dir,
-            resources_dir,
-        ) catch |err| blk: {
-            progress.mutex.lock();
-            progress.publish(.{ .verify_skipped = .init(@errorName(err)) });
-            progress.mutex.unlock();
-            break :blk assets_mod.ReconstructResult{};
-        };
+        const reconstructed = try assets_mod.reconstructLegacy(arena, pathed, dirs.assets_objects, virtual_dir, resources_dir);
         result.reconstructed_virtual = reconstructed.virtual;
         result.reconstructed_resources = reconstructed.resources;
         // The game of this era reads `${game_assets}`: point it at the mirror
@@ -938,4 +943,79 @@ fn verifyAssets(
     }
 
     return result;
+}
+
+test "local repair prepares a pre-1.6 instance without Java and preserves logical aliases" {
+    const gpa = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const dir = io_fs.Dir.fromRaw(temporary.dir);
+    const root = try dir.realpathAlloc(arena, ".");
+    var dirs = try paths.GameDirs.init(gpa, root);
+    defer dirs.deinit();
+    const body =
+        \\{"id":"1.0","type":"release","mainClass":"net.minecraft.launchwrapper.Launch",
+        \\ "minecraftArguments":"--assetsDir ${game_assets}","assets":"pre-1.6",
+        \\ "downloads":{"client":{"url":"https://example.invalid/client","size":3,"sha1":"a9993e364706816aba3e25717850c26c9cd0d89d"}}}
+    ;
+    const installed = try manifest.installVersionFromBody(arena, &dirs, body, null);
+    try dir.writeFile(.{ .sub_path = "versions/1.0/1.0.jar", .data = "abc" });
+    try dir.makePath("assets/indexes");
+    try dir.writeFile(.{ .sub_path = "assets/indexes/pre-1.6.json", .data =
+        \\{"map_to_resources":true,"objects":{
+        \\ "sound/a.ogg":{"hash":"a9993e364706816aba3e25717850c26c9cd0d89d","size":3},
+        \\ "sound/b.ogg":{"hash":"a9993e364706816aba3e25717850c26c9cd0d89d","size":3}}}
+    });
+    try dir.makePath("assets/objects/a9");
+    try dir.writeFile(.{ .sub_path = "assets/objects/a9/a9993e364706816aba3e25717850c26c9cd0d89d", .data = "abc" });
+    var progress: Progress = .{};
+    defer progress.deinit(gpa);
+    const files = try verify(arena, gpa, &dirs, .{
+        .version_id = installed.id,
+        .game_dir = try std.Io.Dir.path.join(arena, &.{ root, "isolated" }),
+        .java_path = "does-not-exist",
+        .auto_complete = false,
+    }, &progress);
+    try std.testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ dirs.assets, "virtual", "pre-1.6" }), files.game_assets_override);
+    try std.testing.expectEqual(2, files.reconstructed_resources);
+    try std.testing.expectEqual(2, files.reconstructed_virtual);
+    try std.testing.expectEqualStrings("abc", try dir.readFileAlloc(arena, "isolated/resources/sound/b.ogg", 4));
+    try std.testing.expectError(error.FileNotFound, dir.statFile("resources/sound/a.ogg"));
+    try std.testing.expect(!progress.command_line_ready);
+}
+
+test "offline checks reject missing resources and corrupt jars, while skipping assets preserves the virtual path" {
+    const gpa = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const dir = io_fs.Dir.fromRaw(temporary.dir);
+    var dirs = try paths.GameDirs.init(gpa, try dir.realpathAlloc(arena, "."));
+    defer dirs.deinit();
+    const body =
+        \\{"id":"1.6.4","type":"release","mainClass":"Main","assets":"legacy",
+        \\ "downloads":{"client":{"url":"https://example.invalid/client","size":3,"sha1":"a9993e364706816aba3e25717850c26c9cd0d89d"}}}
+    ;
+    _ = try manifest.installVersionFromBody(arena, &dirs, body, null);
+    const options = Options{ .version_id = "1.6.4", .auto_complete = false };
+    var progress: Progress = .{};
+    defer progress.deinit(gpa);
+    try dir.writeFile(.{ .sub_path = "versions/1.6.4/1.6.4.jar", .data = "bad" });
+    try std.testing.expectError(Error.NoClientJar, verify(arena, gpa, &dirs, options, &progress));
+    try dir.writeFile(.{ .sub_path = "versions/1.6.4/1.6.4.jar", .data = "abc" });
+    try std.testing.expectError(Error.NoAssetIndex, verify(arena, gpa, &dirs, options, &progress));
+    try dir.makePath("assets/indexes");
+    try dir.writeFile(.{ .sub_path = "assets/indexes/legacy.json", .data =
+        \\{"virtual":true,"objects":{"a":{"hash":"a9993e364706816aba3e25717850c26c9cd0d89d","size":3}}}
+    });
+    try std.testing.expectError(Error.MissingAssets, verify(arena, gpa, &dirs, options, &progress));
+    const files = try verify(arena, gpa, &dirs, .{ .version_id = "1.6.4", .auto_complete = false, .check_assets = false }, &progress);
+    try std.testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ dirs.assets, "virtual", "legacy" }), files.game_assets_override);
+    progress.requestCancel();
+    try std.testing.expectError(Error.Cancelled, verify(arena, gpa, &dirs, options, &progress));
 }

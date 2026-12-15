@@ -27,26 +27,16 @@ pub const Theme = struct {
         return self;
     }
 
-    /// Re-read the system theme and accent. Cheap (two registry reads), so the
-    /// UI can call it on WM_SETTINGCHANGE.
+    /// Re-read the system theme and accent. Call it on
+    /// WM_SETTINGCHANGE.
     pub fn refresh(self: *Theme) void {
-        const system_dark = system.isDarkMode();
-        self.mode = switch (self.request) {
-            .system => if (system_dark) .dark else .light,
-            .light => .light,
-            .dark => .dark,
-        };
-        if (system.accentRamp()) |ramp| {
-            var shades: [7]tokens.Rgba = undefined;
-            for (ramp, 0..) |rgb, i| shades[i] = tokens.Rgba.fromHex(rgb);
-            self.accent_shades = tokens.Accent.fromShades(shades);
-        } else if (system.accentRgb()) |rgb| {
-            self.accent_shades = tokens.Accent.fromBase(tokens.Rgba.fromHex(rgb));
-        } else {
-            self.accent_shades = tokens.Accent.fromBase(tokens.default_accent);
-        }
-        self.accent = self.accent_shades.base;
-        self.palette = tokens.palette(self.mode, self.accent_shades);
+        const system_mode: Mode = if (self.request == .system and system.isDarkMode()) .dark else .light;
+        const shades = if (system.accentRamp()) |ramp| blk: {
+            var rgba: [7]tokens.Rgba = undefined;
+            for (ramp, 0..) |rgb, i| rgba[i] = tokens.Rgba.fromHex(rgb);
+            break :blk tokens.Accent.fromShades(rgba);
+        } else tokens.Accent.fromBase(if (system.accentRgb()) |rgb| tokens.Rgba.fromHex(rgb) else tokens.default_accent);
+        self.* = resolve(self.request, system_mode, shades);
     }
 
     pub fn setRequest(self: *Theme, request: Request) void {
@@ -84,6 +74,16 @@ pub const Theme = struct {
         };
     }
 };
+
+/// Resolves a theme from a supplied system appearance, without reading Windows settings.
+pub fn resolve(request: Request, system_mode: Mode, shades: tokens.Accent) Theme {
+    const mode: Mode = switch (request) {
+        .system => system_mode,
+        .light => .light,
+        .dark => .dark,
+    };
+    return .{ .request = request, .mode = mode, .accent = shades.base, .accent_shades = shades, .palette = tokens.palette(mode, shades) };
+}
 
 /// Token colour -> renderer colour. Tokens are 8-bit sRGB with alpha; the renderer
 /// wants premultiplied-friendly floats where alpha is separate.
@@ -125,4 +125,14 @@ test "backdrop gradient is subtle in both modes" {
     theme.setRequest(.light);
     const light_top = theme.backdropTop();
     try std.testing.expect(light_top.r > 0.8);
+}
+
+test "supplied accent resolves against the requested theme without using Windows settings" {
+    const shades = tokens.Accent.fromBase(tokens.Rgba.fromHex(0xA53AA0));
+    const dark = resolve(.system, .dark, shades);
+    const light = resolve(.light, .dark, shades);
+    try std.testing.expectEqual(Mode.light, light.mode);
+    try std.testing.expectEqual(shades.base, light.accent);
+    try std.testing.expectEqual(shades.light2, dark.palette.accent_fill);
+    try std.testing.expectEqual(shades.dark1, light.palette.accent_fill);
 }

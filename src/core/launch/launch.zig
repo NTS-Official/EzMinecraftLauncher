@@ -24,7 +24,7 @@ pub const Command = struct {
         errdefer out.deinit(allocator);
         for (self.argv.items, 0..) |item, i| {
             if (i != 0) try out.append(allocator, ' ');
-            const needs_quotes = std.mem.indexOfAny(u8, item, " \t") != null;
+            const needs_quotes = item.len == 0 or std.mem.indexOfAny(u8, item, " \t") != null;
             if (needs_quotes) try out.append(allocator, '"');
             try out.appendSlice(allocator, item);
             if (needs_quotes) try out.append(allocator, '"');
@@ -157,6 +157,15 @@ test "render quotes arguments containing spaces" {
         "java \"-Djava.library.path=C:\\my dir\\natives\" Main",
         text,
     );
+}
+
+test "printed commands preserve empty client and XUID arguments" {
+    const a = std.testing.allocator;
+    var command = try build(a, "java", &.{}, "Main", &.{ "--clientId", "", "--xuid", "" });
+    defer command.deinit();
+    const rendered = try command.render(a);
+    defer a.free(rendered);
+    try std.testing.expectEqualStrings("java Main --clientId \"\" --xuid \"\"", rendered);
 }
 
 test "args.Variables feeds the classpath separator" {

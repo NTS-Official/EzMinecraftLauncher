@@ -24,6 +24,8 @@
 | 实例 | `<启动器数据目录>\instances\<id>\` |
 | 诊断包 | `<启动器数据目录>\diagnostics.txt` |
 
+共享游戏根目录存放 `versions`、`libraries`、`assets` 和日志配置。`--root` 只切换游戏根目录；Java 和实例仍归启动器数据目录管理。旧版镜像在 `assets\virtual\<索引>`，早期版本还会在实际游戏工作目录里建立 `resources`。实例启动时写入实例自己的 `minecraft` 目录。
+
 ## config.zig
 
 launcher.toml 的读写：原子写入、未知键容忍、数值钳制。
@@ -62,7 +64,7 @@ try mcl.config.save(allocator, cfg, config_path);
 | jvm | `use_discrete_settings` | 布尔 | `true` | 仅存不生效（目录级 JVM 设置未实现） |
 | jvm | `mem` | 整数 | 2048 | MiB，钳制到 512–65535 |
 | jvm | `paths` | 字符串列表 | `[]` | 预找到的 JRE exe 路径；扫描/手动扫描合并后写回，下次启动优先探测 |
-| jvm | `selected` | 字符串 | `""` | 空 = 自动选择 |
+| jvm | `selected` | 字符串 | `""` | 非空优先使用此路径，清空后按 `auto` 设置选择 |
 | jvm | `custom_args` | 字符串 | `""` | 空格分隔，引号内保留原样 |
 | launch | `check_resources` | 布尔 | `true` | 全局资源校验开关；实例自己的 `instance.json` `check_assets` 优先 |
 | launch | `auto_completion` | 布尔 | `true` | 关闭后启动只检查缺失文件，不再下载补齐 |
@@ -87,7 +89,7 @@ try mcl.config.save(allocator, cfg, config_path);
   `check_assets`）一律忽略，缺失的组回落默认值；`properties.schema_version`
   读入后统一标记为当前版本，下次保存写出。
 - `configPath(allocator, dir)`：`<dir>\launcher.toml` 拼接。
-- `settings.log` 关闭时 `Logger` 不再写 `launcher.log`（UI 日志页的实时
+- `settings.log` 关闭时 `Logger` 不再写 `launcher.log`（调试页的实时日志
   监听不受影响）；`settings.log_level` 映射为 `Logger.min_level`。
 - 写出由本模块直出（外部 `toml` 序列化器会丢失字符串列表的后续元素）。
 
@@ -101,16 +103,16 @@ try mcl.config.save(allocator, cfg, config_path);
 ```
 
 ```zig
-var store = mcl.instances.Store.init(allocator, launcher_dir);
+var store = try mcl.instances.Store.init(allocator, launcher_dir);
 defer store.deinit();
-const list = try store.list();
-defer store.freeList(list);
+const list = try store.list(allocator);
+defer mcl.instances.Store.freeList(allocator, list);
 ```
 
 - `Instance` 字段：`id`（目录名，即稳定标识）、`name`、`version_id`、`jvm_args`、
-  `java_path`（空 = 自动）、`memory_mb`（0 = 沿用全局）、`check_assets`、`created_ms`。
-- `Store.list()` 返回按创建时间排序的实例列表；`freeList` 释放。
-- `create(name, version_id) !Instance`：id 由 `slugify(name)` + 日期生成，冲突时追加序号。
-- `load(id)` / `save(instance)` / `remove(id)` / `duplicate(id, new_name)`。
-- `jsonPath(allocator, id)`：`instance.json` 路径；`minecraftDir(store_root, id)`：
+  `java_path`（空 = 沿用全局）、`memory_mb`（0 = 沿用全局）、`check_assets`、`created_ms`。
+- `store.list(allocator)` 返回按创建时间排序的实例列表；`freeList` 释放。
+- `store.create(allocator, name, version_id) !Instance`：id 由 `slugify(name)` + 日期生成，冲突时追加序号。
+- `store.load(allocator, id)` / `store.save(allocator, &instance)` / `store.remove(allocator, id)` / `store.duplicate(allocator, id, new_name)`。
+- `store.jsonPath(allocator, id)`：`instance.json` 路径；`instance.minecraftDir(allocator, store.root)`：
   实例游戏目录。

@@ -13,6 +13,7 @@ Win32 平台层——唯一允许接触 Win32/D3D11/DirectWrite 的地方，全�
 | font_set.zig / dwrite.zig / atlas.zig | 字体集合、排版和字形图集 | [renderer.md](renderer.md) |
 | sound.zig | Windows 控件音效读取与异步播放 | [sound.md](sound.md) |
 | system.zig | 亮暗、强调色、Mica、圆角、语言、打开目录 | [system.md](system.md) |
+| bedrock.zig | 查询当前用户的基岩版包、读取版本并激活注册的游戏 | [基岩版](../history/bedrock.md) |
 | mft.zig | 内存有界的只读 NTFS MFT 搜索 | [mft.md](mft.md) |
 
 `resource.rc` 以 RT_MANIFEST（类型 24）嵌入 `app.manifest`

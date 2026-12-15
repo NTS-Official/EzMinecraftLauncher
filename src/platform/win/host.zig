@@ -154,7 +154,15 @@ pub fn waitForInput(timeout_ms: u32) !void {
 // ---------------------------------------------------------------- composition
 
 const Driver = enum { hardware, warp };
-const drivers: []const Driver = if (@import("d3d11_device").force_warp) &.{.warp} else &.{ .hardware, .warp };
+const DeviceRequest = struct { driver: Driver, extra_flags: u32 = 0 };
+const warp = DeviceRequest{ .driver = .warp };
+const device_requests: []const DeviceRequest = if (@import("d3d11_device").force_warp) &.{warp} else &.{
+    // Our small UI batches don't need a pool of driver workers. Keep WARP's
+    // rasterizer parallel, and retry normal hardware if the hint fails.
+    .{ .driver = .hardware, .extra_flags = c.D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS },
+    .{ .driver = .hardware },
+    warp,
+};
 
 pub const Composition = struct {
     driver: Driver,
@@ -178,15 +186,15 @@ pub const Composition = struct {
             c.D3D_FEATURE_LEVEL_10_1,
             c.D3D_FEATURE_LEVEL_10_0,
         };
-        const selected = for (drivers) |driver| {
+        const selected = for (device_requests) |request| {
             const hr = c.D3D11CreateDevice(
                 null,
-                switch (driver) {
+                switch (request.driver) {
                     .hardware => c.D3D_DRIVER_TYPE_HARDWARE,
                     .warp => c.D3D_DRIVER_TYPE_WARP,
                 },
                 null,
-                @intCast(c.D3D11_CREATE_DEVICE_BGRA_SUPPORT),
+                @as(u32, c.D3D11_CREATE_DEVICE_BGRA_SUPPORT) | request.extra_flags,
                 &levels,
                 levels.len,
                 @intCast(c.D3D11_SDK_VERSION),
@@ -194,7 +202,7 @@ pub const Composition = struct {
                 null,
                 &d3d_context,
             );
-            if (hr >= 0 and d3d_device != null and d3d_context != null) break driver;
+            if (hr >= 0 and d3d_device != null and d3d_context != null) break request.driver;
             if (d3d_context) |context| _ = context.lpVtbl[0].Release.?(context);
             if (d3d_device) |device| _ = device.lpVtbl[0].Release.?(device);
             d3d_context = null;

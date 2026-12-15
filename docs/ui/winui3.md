@@ -1,14 +1,25 @@
 # 启动器的 Windows 页面
 
-启动器的 `winui` 模块负责组装页面和执行命令，[fluent 控件库](fluent.md) 负责绘制和交互规则。页面代码用 `@import("fluent")` 取得控件，不从控件目录导入单个文件。
+```zig
+const ui = @import("winui");
+try ui.shell.run(allocator, .{});
+```
 
-| 文件 | 用途 |
+[操作说明](shell.md) · [Fluent 公共模块](fluent.md) · [Windows 绘制](../win/renderer.md)
+
+`winui` 通过 `@import("fluent")` 使用控件，通过 `@import("emcl")` 调用现有核心接口。`build.zig` 从包清单向“关于”页提供 `identity.version`。非 Windows 平台见 [linux/root](../linux/root.md)。
+
+| `src/ui/winui3/` | 用途 |
 | --- | --- |
-| [shell.zig](shell.md) | 导航项与页面对应关系、历史、输入分发、页面绘制与业务操作 |
-| [layout.zig](../../src/ui/winui3/layout.zig) | 设置卡片分栏、版本与实例的列表和详情布局 |
-| [logfmt.zig](logfmt.md) | 日志时间戳解析 |
-| [l10n.zig](l10n.md) | 界面和命令行中英文文案 |
+| `root.zig`、`shell.zig`、`model.zig` | 模块入口、窗口消息与命令、每个窗口的选择、输入、焦点、滚动及动画状态 |
+| `layout.zig`、`components.zig` | 880 DIP 单列、启动坞、可见行；设置卡、展开区、页内标签、提示条及命中区域 |
+| `pages.zig`、`stage.zig` | 页头与内容布局，启动、管理、设置和关于；启动阶段、节点与进度绘制 |
+| `library.zig`、`catalog.zig` | 下载和离线账户列表；后台获取远程版本目录，刷新失败时保留上次成功的列表 |
+| `debug_page.zig`、[logfmt.zig](logfmt.md) | 实例 JVM、日志面板、转储入口、Java 扫描、启动默认值和时间戳解析 |
+| `overlays.zig`、`dialogs.zig` | 下拉框、右键菜单、通用确认与编辑弹窗、单项复制弹窗及其焦点范围 |
+| `bindings.zig`、`profiles.zig`、`clipboard.zig` | 核心调用、后台任务状态、实例字段、账户写入、系统 Unicode 剪贴板 |
+| [l10n.zig](l10n.md)、`surface_test.zig` | 中英文文案，WARP 布局、命中和像素测试 |
 
-调整页面结构时改 `layout.zig` 与相应页面的绘制函数；替换整个外壳可从[独立示例](../../src/ui/examples/fluent.zig)开始，沿用 `fluent` 的导航、边界、输入和动效。标题栏图标由应用传入。
+`paintContent` 逐帧复用命中列表，按绘制顺序登记控件；切页时旧页不收输入，模态弹窗接管键盘和指针。版本长列表只为可见行绘制内容。首次打开调试页分配日志环形缓冲；自动模式在有目标版本时加载 Java 候选，切换实例复用结果；空库或手选路径可等到打开选择器时再枚举。
 
-日志环形缓冲、实例列表和 Java 运行时枚举按需加载。非 Windows 平台见 [linux/root](../linux/root.md)。
+窗口静止且没有后台任务或定时事件时用 `GetMessageW` 休眠。动画依靠 `Present(1, 0)` 同步，进度变化、光标闪烁和提示到期单独触发刷新。用 `zig build test` 运行页面、控件、渲染和核心测试；`zig build test-ui` 只运行独立控件和示例测试。

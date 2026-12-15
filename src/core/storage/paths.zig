@@ -19,7 +19,13 @@ pub const GameDirs = struct {
     log_configs: []const u8,
 
     pub fn init(allocator: std.mem.Allocator, root: []const u8) !GameDirs {
-        const root_copy = try allocator.dupe(u8, root);
+        // Java changes its working directory to the game folder. Relative
+        // classpath entries would otherwise resolve against that folder twice.
+        const root_copy = if (std.Io.Dir.path.isAbsolute(root)) try allocator.dupe(u8, root) else blk: {
+            const cwd = try std.process.currentPathAlloc(core_io.get(), allocator);
+            defer allocator.free(cwd);
+            break :blk try std.Io.Dir.path.resolveAlloc(allocator, &.{ cwd, root });
+        };
         errdefer allocator.free(root_copy);
 
         const versions = try std.fs.path.join(allocator, &.{ root_copy, "versions" });
@@ -147,7 +153,8 @@ pub const GameDirs = struct {
             const probe = dir.openFile(json_name, .{}) catch continue;
             probe.close();
 
-            try ids.append(allocator, try allocator.dupe(u8, entry.name));
+            try ids.ensureUnusedCapacity(allocator, 1);
+            ids.appendAssumeCapacity(try allocator.dupe(u8, entry.name));
         }
 
         // Newest first, so the dropdown opens on the most recent release.
@@ -332,4 +339,14 @@ test "listVersions yields an empty list when versions is absent" {
     var ids = try dirs.listVersions(a, null);
     defer ids.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), ids.items.len);
+}
+
+test "relative game roots produce absolute paths for Java even before installation" {
+    const allocator = std.testing.allocator;
+    var dirs = try GameDirs.init(allocator, "game with spaces");
+    defer dirs.deinit();
+    const jar = try dirs.versionJar("1.6.4");
+    defer allocator.free(jar);
+    try std.testing.expect(std.Io.Dir.path.isAbsolute(jar));
+    try std.testing.expect(std.mem.startsWith(u8, jar, dirs.root));
 }

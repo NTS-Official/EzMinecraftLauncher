@@ -119,7 +119,10 @@ pub fn paint(r: *draw.Renderer, th: *const theme.Theme, state: *State, view: Vie
     const result = layout(view);
     const u = @max(0, view.scale);
     const p = &th.palette;
-    draw.fillRect(r, .{ .x = 0, .y = 0, .w = @max(0, view.width), .h = 1 }, theme.color(p.divider).withAlpha(if (view.active) 1 else 0.4));
+    if (!view.maximized) {
+        const edge = theme.color(p.divider);
+        draw.fillRect(r, .{ .x = 0, .y = 0, .w = @max(0, view.width), .h = 1 }, if (view.active) edge else edge.withAlpha(edge.a * 0.4));
+    }
     for (result.targets[0..result.count]) |target| {
         const hovered = view.hot == target.button;
         const down = view.pressed == target.button;

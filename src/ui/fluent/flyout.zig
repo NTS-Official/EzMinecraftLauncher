@@ -52,10 +52,10 @@ pub fn arrange(view: View) ?Layout {
     const h = @as(f32, @floatFromInt(visible)) * row_h + padding;
     const w = @min(bounds.w, @max(anchor.w, 128 * u));
     const y = if (down) anchor.bottom() + 4 * u else anchor.y - 4 * u - h;
-    const slide = anim.popup.offset * u * (1 - view.progress);
+    const slide = anim.popup.offset * u * (1 - std.math.clamp(view.progress, 0, 1));
     return .{ .first = first, .end = first + visible, .scale = u, .rect = .{
         .x = std.math.clamp(anchor.x, bounds.x, bounds.right() - w),
-        .y = std.math.clamp(y, bounds.y, bounds.bottom() - h) + (if (down) slide else -slide),
+        .y = std.math.clamp(y + (if (down) slide else -slide), bounds.y, bounds.bottom() - h),
         .w = w,
         .h = h,
     } };
@@ -97,13 +97,13 @@ fn paintPopup(r: *draw.Renderer, th: *const theme.Theme, rect: Rect, u: f32, rad
     const p = &th.palette;
     var shadow = rect;
     shadow.y += 3 * u;
+    const shadow_color = theme.color(p.shadow);
     for (1..7) |i| {
         const spread = @as(f32, @floatFromInt(i)) * u;
-        draw.fillRound(r, shadow.inset(-spread), radius + spread, draw.Color.hex(0).withAlpha(0.035));
+        draw.fillRound(r, shadow.inset(-spread), radius + spread, shadow_color.withAlpha(shadow_color.a / 6));
     }
-    draw.fillRound(r, rect, radius, theme.color(p.window_background).withAlpha(1));
-    draw.fillRound(r, rect, radius, theme.color(p.layer_fill));
-    draw.strokeRound(r, rect, radius, theme.color(p.flyout_stroke), @max(1, @round(u)));
+    draw.fillRound(r, rect, radius, theme.color(p.flyout_background));
+    draw.strokeRound(r, rect, radius, theme.color(p.flyout_stroke), 1);
 }
 
 /// Index is absolute, within layout.first..layout.end. Returns the row's input bounds.
@@ -113,8 +113,12 @@ pub fn paintOption(r: *draw.Renderer, th: *const theme.Theme, layout: Layout, in
     const h = tokens.sizes.control_height * u;
     const y = layout.rect.y + 8 * u + @as(f32, @floatFromInt(index - layout.first)) * h;
     const row = Rect{ .x = layout.rect.x + 4 * u, .y = y, .w = layout.rect.w - 8 * u, .h = h };
-    if (option.hovered or option.selected) draw.fillRound(r, row, 4 * u, theme.color(p.subtle_hover));
-    if (option.selected) draw.fillRound(r, .{ .x = row.x + 4 * u, .y = y + (h - 16 * u) / 2, .w = 3 * u, .h = 16 * u }, 1.5 * u, theme.color(p.accent_fill));
+    const radius = tokens.radii.control * u;
+    if (option.hovered or option.selected) draw.fillRound(r, row, radius, theme.color(if (option.hovered) p.subtle_hover else p.subtle_selected));
+    if (option.selected) {
+        const bar = Rect{ .x = row.x + 4 * u, .y = y + (h - anim.indicator.height * u) / 2, .w = anim.indicator.width * u, .h = anim.indicator.height * u };
+        draw.fillRound(r, bar, bar.w / 2, theme.color(p.accent_fill));
+    }
     const foreground = theme.color(p.text_primary);
     var x = row.x + 16 * u;
     if (option.icon.len != 0) {
@@ -122,7 +126,7 @@ pub fn paintOption(r: *draw.Renderer, th: *const theme.Theme, layout: Layout, in
         x += 28 * u;
     }
     widgets.label(r, th, .{ .x = x, .y = y, .w = @max(0, row.right() - x - 4 * u), .h = h }, option.label, tokens.typography.body, foreground, u, .left);
-    if (option.focused) widgets.focusRing(r, th, row, 4 * u);
+    if (option.focused) widgets.focusRing(r, th, row, radius);
     return row;
 }
 
@@ -139,4 +143,10 @@ test "a tooltip at a bottom or right edge stays in the client area" {
     try std.testing.expect(rect.right() <= 396 and rect.bottom() < tip.anchor.y);
     try std.testing.expectEqual(@as(f32, 64), rect.w);
     try std.testing.expectEqual(@as(f32, 32), rect.h);
+}
+
+test "a sliding menu stays inside the available bounds" {
+    const bounds: Rect = .{ .x = 0, .y = 48, .w = 400, .h = 350 };
+    const menu = arrange(.{ .bounds = bounds, .anchor = .{ .x = 350, .y = 330, .w = 40, .h = 40 }, .scale = 1, .count = 40, .progress = 0 }).?;
+    try std.testing.expect(menu.rect.y >= bounds.y + 8);
 }

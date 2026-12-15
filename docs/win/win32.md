@@ -3,7 +3,7 @@
 Win32 声明的唯一入口。
 
 - `win32.h`：构建期由 `build.zig` 的 `b.addTranslateC` 翻译成 `win32_c` 模块，
-  内容：`windows.h`、`dwrite_3`、`d3d11`、`dxgi1_2`。
+  内容：`windows.h`、`mmsystem.h`、`dwrite_3.h`、`d3d11.h`、`dxgi1_2.h`、`appmodel.h` 和 `shobjidl.h`。
 - `win32.zig`：`pub const c = @import("win32_c")`。全项目共用这一份翻译结果，
   任何需要 Win32 符号的地方 `@import` 本文件取 `c`，不各自 translate-c。
 

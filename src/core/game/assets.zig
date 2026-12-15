@@ -1,23 +1,9 @@
-//! Asset index parsing and completeness checking.
-//!
-//! Mirrors Prism's `AssetsUtils::loadAssetsIndexJson()` /
-//! `AssetsUtils::getAssetsDir()` on the modern path: an index is a map of
-//! logical path -> {hash, size}, and every object lives at
-//! `assets/objects/<hash[0..2]>/<hash>`.
-//!
-//! Designed for the 5000-object modern hot path:
-//!   - parsing is a streaming `std.json.Scanner` walk; the logical path keys
-//!     are consumed and discarded without ever being copied or stored, so an
-//!     index costs 24 bytes per object and nothing else.
-//!   - completeness checking is one directory sweep per `00`..`ff` bucket
-//!     (a single `FindFirstFileExW` call each on Windows) instead of one
-//!     `statFile` per object.
-//!
-//! The `virtual` / `map_to_resources` keys are parsed (so we can report them)
-//! but reconstruction is out of scope: no 26.x index sets either flag.
+//! Streaming asset indexes retain one compact entry per logical name. Downloads
+//! are distinct by SHA-1, but legacy mirrors must materialize every alias.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const core_io = @import("../base/io.zig");
 const io_fs = @import("../base/io_fs.zig");
 const win_fs = @import("../base/win_fs.zig");
 
@@ -25,6 +11,11 @@ pub const Error = error{
     NotAnObject,
     MissingField,
     WrongType,
+    OutOfMemory,
+    ConflictingAssetSize,
+    AssetSizeMismatch,
+    InvalidAssetPath,
+    InvalidPathedIndex,
 };
 
 /// One content-addressed asset: 24 bytes, no strings attached.
@@ -65,10 +56,11 @@ comptime {
 
 pub const Index = struct {
     objects: []const AssetEntry = &.{},
-    /// Legacy indexes only; informational for the demo.
+    /// Independent layout flags; neither is implied by the other.
     is_virtual: bool = false,
     map_to_resources: bool = false,
 
+    /// Logical bytes, including aliases. Sum collectMissing for download progress.
     pub fn totalBytes(self: Index) u64 {
         var sum: u64 = 0;
         for (self.objects) |object| sum +|= object.size;
@@ -101,154 +93,83 @@ fn hexNibble(c: u8) ?u8 {
 // Streaming parse
 // ---------------------------------------------------------------------------
 
-fn readBool(scanner: *std.json.Scanner) Error!bool {
-    switch (scanner.peekNextTokenType() catch return Error.WrongType) {
-        .true => {
-            _ = scanner.next() catch return Error.WrongType;
-            return true;
-        },
-        .false => {
-            _ = scanner.next() catch return Error.WrongType;
-            return false;
-        },
-        // Lenient, like the old DOM path: a non-bool counts as false, but the
-        // stray value still has to be consumed.
+const ParseError = std.json.Scanner.NextError || std.json.Scanner.AllocError || Error;
+
+fn indexError(err: ParseError) Error {
+    return switch (err) {
+        error.SyntaxError, error.UnexpectedEndOfInput, error.BufferUnderrun, error.ValueTooLong => Error.WrongType,
+        else => |e| e,
+    };
+}
+
+fn readBool(scanner: *std.json.Scanner) ParseError!bool {
+    switch (try scanner.peekNextTokenType()) {
+        .true, .false => return try scanner.next() == .true,
         else => {
-            scanner.skipValue() catch return Error.WrongType;
+            try scanner.skipValue();
             return false;
         },
     }
 }
 
-/// Reads an object key. Returns `null` at `.object_end` (end of the object),
-/// the key text otherwise. Unescaped strings are slices into the input buffer;
-/// escaped strings are arena-owned (freed by the caller if it cares).
-fn readKey(arena: std.mem.Allocator, scanner: *std.json.Scanner) Error![]const u8 {
-    const token = scanner.nextAllocMax(arena, .alloc_if_needed, 65536) catch return Error.WrongType;
-    return switch (token) {
-        .string, .partial_string => |s| s,
-        .allocated_string => |s| s,
+/// Keys borrow the input unless the scanner had to unescape them.
+fn readKey(arena: std.mem.Allocator, scanner: *std.json.Scanner) ParseError!?[]const u8 {
+    return switch (try scanner.nextAllocMax(arena, .alloc_if_needed, 65536)) {
+        .object_end => null,
+        .string, .allocated_string => |s| s,
         else => Error.WrongType,
     };
 }
 
-/// Parses the `"objects"` map: `"<logical path>": { "hash": "...", "size": n }`.
-/// Logical path keys are consumed and discarded — the modern hot path never
-/// needs them, and skipping the copy is what keeps an index at 24 bytes per
-/// object instead of kilobytes of path strings.
-///
-/// When `paths` is non-null (the legacy virtual-reconstruction path) the key of
-/// every *accepted* entry is duplicated into it, keeping the parallel arrays
-/// `paths.len == objects.len`.
+/// Keep duplicate hashes here: old clients still need every logical path.
 fn parseObjects(
     arena: std.mem.Allocator,
     scanner: *std.json.Scanner,
-    objects: *std.ArrayListUnmanaged(AssetEntry),
-    paths: ?*std.ArrayListUnmanaged([]const u8),
-) Error!void {
-    switch (scanner.next() catch return Error.NotAnObject) {
-        .object_begin => {},
-        else => return Error.NotAnObject,
-    }
-
-    while (true) {
-        // The key is the object's logical path; usually we never store it.
-        const token = scanner.nextAllocMax(arena, .alloc_if_needed, 65536) catch return Error.WrongType;
-        const key: []const u8 = switch (token) {
-            .object_end => return,
-            .string, .partial_string => |s| s,
-            .allocated_string => |s| s,
-            else => return Error.WrongType,
-        };
-        switch (scanner.peekNextTokenType() catch return Error.WrongType) {
-            .object_begin => {
-                _ = scanner.next() catch return Error.WrongType; // consume object_begin
-                const accepted = try parseEntry(arena, scanner, objects);
-                if (paths) |store| {
-                    if (accepted) {
-                        const copy = arena.dupe(u8, key) catch return Error.WrongType;
-                        store.append(arena, copy) catch return Error.WrongType;
-                    }
-                }
-            },
-            // A malformed entry (scalar, array, null) is skipped, not fatal.
-            else => {
-                scanner.skipValue() catch return Error.WrongType;
-            },
+    objects: *std.ArrayList(AssetEntry),
+    paths: ?*std.ArrayList([]const u8),
+) ParseError!void {
+    if (try scanner.next() != .object_begin) return Error.NotAnObject;
+    while (try readKey(arena, scanner)) |key| {
+        if (try scanner.peekNextTokenType() != .object_begin) {
+            try scanner.skipValue();
+            continue;
         }
+        _ = try scanner.next();
+        const entry = try parseEntry(arena, scanner) orelse continue;
+        try objects.append(arena, entry);
+        if (paths) |store| try store.append(arena, try arena.dupe(u8, key));
     }
 }
 
-/// Consumes one object entry's fields (the opening brace is already consumed)
-/// up to and including its `.object_end`. Entries whose hash or size is
-/// invalid are dropped: a bad index line must not take the whole game's assets
-/// down with it.
-fn parseEntry(
-    arena: std.mem.Allocator,
-    scanner: *std.json.Scanner,
-    objects: *std.ArrayListUnmanaged(AssetEntry),
-) Error!bool {
-    var entry = AssetEntry{ .hash = undefined, .size = 0 };
-    var hash_known = false;
-    var size_known = false;
-
-    while (true) {
-        const next_type = scanner.peekNextTokenType() catch return Error.WrongType;
-        if (next_type == .object_end) {
-            _ = scanner.next() catch return Error.WrongType;
-            break;
-        }
-        const key = try readKey(arena, scanner);
-        // peek the value; nothing has been consumed yet, so `skipValue` works
-        // uniformly for every non-handled branch below.
-        const value_type = scanner.peekNextTokenType() catch return Error.WrongType;
-        if (std.mem.eql(u8, key, "hash") and value_type == .string) {
-            const token = scanner.nextAllocMax(arena, .alloc_if_needed, 4096) catch return Error.WrongType;
-            const text = switch (token) {
-                .string, .partial_string => |s| s,
-                .allocated_string => |s| s,
-                else => unreachable, // peek said .string
+/// Consume the whole entry even if one of its fields is malformed, so the
+/// next accepted entry stays aligned with its path.
+fn parseEntry(arena: std.mem.Allocator, scanner: *std.json.Scanner) ParseError!?AssetEntry {
+    var hash: ?[20]u8 = null;
+    var size: ?u32 = null;
+    while (try readKey(arena, scanner)) |key| {
+        const kind = try scanner.peekNextTokenType();
+        if (kind == .string and std.mem.eql(u8, key, "hash")) {
+            hash = switch (try scanner.nextAllocMax(arena, .alloc_if_needed, 4096)) {
+                .string, .allocated_string => |s| decodeHexSha1(s),
+                else => return Error.WrongType,
             };
-            if (decodeHexSha1(text)) |hash| {
-                entry.hash = hash;
-                hash_known = true;
-            } else {
-                hash_known = false;
-            }
-        } else if (std.mem.eql(u8, key, "size") and value_type == .number) {
-            const token = scanner.nextAllocMax(arena, .alloc_if_needed, 64) catch return Error.WrongType;
-            const text = switch (token) {
-                .number, .partial_number => |s| s,
-                .allocated_number => |s| s,
-                else => unreachable, // peek said .number
+        } else if (kind == .number and std.mem.eql(u8, key, "size")) {
+            size = switch (try scanner.nextAllocMax(arena, .alloc_if_needed, 64)) {
+                .number, .allocated_number => |s| std.fmt.parseInt(u32, s, 10) catch null,
+                else => return Error.WrongType,
             };
-            if (std.fmt.parseInt(u64, text, 10)) |value| {
-                if (value <= std.math.maxInt(u32)) {
-                    entry.size = @intCast(value);
-                    size_known = true;
-                } else {
-                    size_known = false;
-                }
-            } else |_| {
-                size_known = false;
-            }
         } else {
-            scanner.skipValue() catch return Error.WrongType;
+            try scanner.skipValue();
         }
     }
-
-    if (hash_known and size_known) {
-        objects.append(arena, entry) catch return Error.WrongType;
-        return true;
-    }
-    return false;
+    return .{ .hash = hash orelse return null, .size = size orelse return null };
 }
 
 /// Parses an asset index. All returned memory lives in `arena`; nothing from
 /// the JSON DOM survives — logical path keys are discarded, and each object
 /// shrinks to a 24-byte `AssetEntry`.
 pub fn parse(arena: std.mem.Allocator, json_bytes: []const u8) !Index {
-    const result = try parseInternal(arena, json_bytes, false);
+    const result = parseInternal(arena, json_bytes, .discard) catch |err| return indexError(err);
     return result.index;
 }
 
@@ -259,62 +180,52 @@ pub const PathedIndex = struct {
     paths: []const []const u8,
 };
 
-/// Like `parse`, but keeps each accepted entry's logical path key. Only for
-/// pre-1.8 indexes, which are a few hundred entries — modern indexes keep
-/// using `parse` so nothing path-sized is ever stored.
+/// Like `parse`, but copies the logical paths into the arena for legacy mirrors.
 pub fn parseWithPathedObjects(arena: std.mem.Allocator, json_bytes: []const u8) !PathedIndex {
-    return parseInternal(arena, json_bytes, true);
+    return parseInternal(arena, json_bytes, .retain) catch |err| return indexError(err);
 }
 
-fn parseInternal(arena: std.mem.Allocator, json_bytes: []const u8, keep_paths: bool) !PathedIndex {
+fn parseInternal(arena: std.mem.Allocator, json_bytes: []const u8, path_mode: enum { discard, retain }) ParseError!PathedIndex {
     var scanner = std.json.Scanner.initCompleteInput(arena, json_bytes);
     defer scanner.deinit();
 
-    switch (scanner.next() catch return Error.NotAnObject) {
-        .object_begin => {},
-        else => return Error.NotAnObject,
-    }
+    if (try scanner.next() != .object_begin) return Error.NotAnObject;
 
     var is_virtual = false;
     var map_to_resources = false;
     var have_objects = false;
-    var objects = std.ArrayListUnmanaged(AssetEntry).empty;
+    // Official indexes average about 100 bytes per entry. Avoid leaving a
+    // chain of progressively larger arrays in the caller's arena.
+    const estimate = @min(json_bytes.len / 96, 16 * 1024);
+    var objects = try std.ArrayList(AssetEntry).initCapacity(arena, estimate);
     errdefer objects.deinit(arena);
-    var paths = std.ArrayListUnmanaged([]const u8).empty;
+    var paths: std.ArrayList([]const u8) = .empty;
     errdefer paths.deinit(arena);
+    if (path_mode == .retain) try paths.ensureTotalCapacityPrecise(arena, estimate);
 
-    // Root-level keys, in any order; unknown keys are skipped safely.
-    while (true) {
-        const token = scanner.nextAllocMax(arena, .alloc_if_needed, 4096) catch return Error.WrongType;
-        const key: []const u8 = switch (token) {
-            .object_end => break,
-            .string, .partial_string => |s| s,
-            .allocated_string => |s| s,
-            else => return Error.WrongType,
-        };
-
+    while (try readKey(arena, &scanner)) |key| {
         if (std.mem.eql(u8, key, "objects")) {
+            if (have_objects) return Error.WrongType;
             have_objects = true;
-            try parseObjects(arena, &scanner, &objects, if (keep_paths) &paths else null);
+            try parseObjects(arena, &scanner, &objects, if (path_mode == .retain) &paths else null);
         } else if (std.mem.eql(u8, key, "virtual")) {
             is_virtual = try readBool(&scanner);
         } else if (std.mem.eql(u8, key, "map_to_resources")) {
             map_to_resources = try readBool(&scanner);
         } else {
-            scanner.skipValue() catch return Error.WrongType;
+            try scanner.skipValue();
         }
     }
 
-    switch (scanner.next() catch return Error.WrongType) {
-        .end_of_document => {},
-        else => return Error.WrongType,
-    }
+    if (try scanner.next() != .end_of_document) return Error.WrongType;
 
     if (!have_objects) return Error.MissingField;
 
+    const entries = try objects.toOwnedSlice(arena);
+    errdefer arena.free(entries);
     return .{
         .index = .{
-            .objects = try objects.toOwnedSlice(arena),
+            .objects = entries,
             .is_virtual = is_virtual,
             .map_to_resources = map_to_resources,
         },
@@ -331,96 +242,125 @@ pub const ReconstructResult = struct {
     virtual: usize = 0,
     /// Files copied into `resources_dir` (`map_to_resources` only).
     resources: usize = 0,
-    /// Files already present with the matching size — no copy needed.
+    /// Matching files across both enabled trees, counted per destination.
     up_to_date: usize = 0,
 };
 
-/// Rebuilds the pre-1.8 layout the game expects on disk, mirroring Prism's
-/// `AssetsUtils::reconstructAssets()`:
-///   - when the index is `virtual` or `map_to_resources`, every object is
-///     copied from `objects/<xx>/<hash>` to `<virtual_dir>/<logical path>`;
-///   - additionally, a `map_to_resources` index links the same content into
-///     `<resources_dir>/<logical path>` (the game's old `resources/` folder).
-///
-/// The modern assets dir is untouched. An existing destination file with the
-/// right size is left alone, so re-running after an interrupted copy is cheap.
-/// Files are overwritten when sizes differ (index wins).
+/// Mirror each safe logical name into the enabled trees. A null resources
+/// directory opts out of that tree. Matching sizes are trusted; a missing or
+/// truncated source fails the copy without replacing the previous destination.
 pub fn reconstructLegacy(
-    arena: std.mem.Allocator,
+    _: std.mem.Allocator,
     pathed: PathedIndex,
     objects_root: []const u8,
     virtual_dir: []const u8,
     resources_dir: ?[]const u8,
 ) !ReconstructResult {
-    std.debug.assert(pathed.paths.len == pathed.index.objects.len);
-
-    const want_virtual = pathed.index.is_virtual or pathed.index.map_to_resources;
-    const want_resources = pathed.index.map_to_resources and resources_dir != null;
-
-    var result = ReconstructResult{};
-    var object_buf: [43]u8 = undefined;
-
-    for (pathed.index.objects, pathed.paths) |entry, logical_path| {
-        // Logical paths come from the index and are used to build file paths;
-        // refuse anything that could escape the destination directory.
-        if (!isSafeLogicalPath(logical_path)) continue;
-
-        const src = std.fmt.allocPrint(arena, "{s}/{s}", .{ objects_root, entry.relPath(&object_buf) }) catch return error.OutOfMemory;
-        defer arena.free(src);
-
-        if (want_virtual) {
-            if (try copyIfSizeDiffers(arena, src, virtual_dir, logical_path, entry.size)) {
-                result.virtual += 1;
-            } else {
-                result.up_to_date += 1;
-            }
-        }
-        if (want_resources) {
-            if (try copyIfSizeDiffers(arena, src, resources_dir.?, logical_path, entry.size)) {
-                result.resources += 1;
+    if (pathed.paths.len != pathed.index.objects.len) return Error.InvalidPathedIndex;
+    if (pathed.paths.len == 0) return .{};
+    var result: ReconstructResult = .{};
+    const targets = [_]struct { path: ?[]const u8, copies: *usize }{
+        .{ .path = if (pathed.index.is_virtual) virtual_dir else null, .copies = &result.virtual },
+        .{ .path = if (pathed.index.map_to_resources) resources_dir else null, .copies = &result.resources },
+    };
+    const io = core_io.get();
+    for (targets) |target| {
+        const path = target.path orelse continue;
+        const objects = try openAssetDir(io, .cwd(), objects_root, .objects);
+        defer objects.close(io);
+        const mirror = try openAssetDir(io, .cwd(), path, .mirror);
+        defer mirror.close(io);
+        for (pathed.index.objects, pathed.paths) |entry, name| {
+            if (!isSafeLogicalPath(name)) continue;
+            switch (try copyLegacyAsset(io, objects, mirror, name, entry)) {
+                .copied => target.copies.* += 1,
+                .current => result.up_to_date += 1,
             }
         }
     }
     return result;
 }
 
-/// A logical path may contain subdirectories (`minecraft/sounds/...`) but must
-/// not be absolute, drive-lettered, or contain `..` components.
+/// The index uses '/' on every host. Reject aliases that Windows normalizes
+/// to a different name, a parent directory, an alternate stream or a device.
 fn isSafeLogicalPath(path: []const u8) bool {
-    if (path.len == 0) return false;
-    if (path[0] == '/' or path[0] == '\\') return false;
-    // `C:` style prefixes are the only place a colon can appear in a path.
-    if (std.mem.indexOfScalar(u8, path, ':') != null) return false;
-    var it = std.mem.tokenizeAny(u8, path, "/\\");
-    while (it.next()) |component| {
-        if (std.mem.eql(u8, component, "..")) return false;
+    for (path) |c| switch (c) {
+        0...31, '\\', ':', '<', '>', '"', '|', '?', '*' => return false,
+        else => {},
+    };
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or part[part.len - 1] == '.' or part[part.len - 1] == ' ') return false;
+        const stem = std.mem.trimEnd(u8, part[0 .. std.mem.findScalar(u8, part, '.') orelse part.len], " ");
+        for ([_][]const u8{ "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" }) |device| {
+            if (std.ascii.eqlIgnoreCase(stem, device)) return false;
+        }
+        if (stem.len < 4) continue;
+        if (!std.ascii.eqlIgnoreCase(stem[0..3], "COM") and !std.ascii.eqlIgnoreCase(stem[0..3], "LPT")) continue;
+        if (stem.len == 4 and std.ascii.isDigit(stem[3])) return false;
+        for ([_][]const u8{ "¹", "²", "³" }) |digit| {
+            if (std.mem.eql(u8, stem[3..], digit)) return false;
+        }
     }
     return true;
 }
 
-/// Copies `src` to `<dest_dir>/<file_name>`, creating directories as needed.
-/// Returns `true` when a copy happened, `false` when the destination already
-/// exists with the expected size.
-fn copyIfSizeDiffers(
-    arena: std.mem.Allocator,
-    src: []const u8,
-    dest_dir: []const u8,
-    file_name: []const u8,
-    expected_size: u32,
-) !bool {
-    const dest = std.fmt.allocPrint(arena, "{s}/{s}", .{ dest_dir, file_name }) catch return error.OutOfMemory;
-    defer arena.free(dest);
+fn openAssetDir(io: std.Io, parent: std.Io.Dir, name: []const u8, tree: enum { objects, mirror }) !std.Io.Dir {
+    const options: std.Io.Dir.OpenOptions = .{ .follow_symlinks = false };
+    const dir = switch (tree) {
+        .objects => try parent.openDir(io, name, options),
+        .mirror => try parent.createDirPathOpen(io, name, .{ .open_options = options }),
+    };
+    errdefer dir.close(io);
+    // Windows can return the junction itself when following is disabled.
+    if (builtin.target.os.tag == .windows and (try dir.stat(io)).kind != .directory) return Error.InvalidAssetPath;
+    return dir;
+}
 
-    if (io_fs.cwd().statFile(dest)) |stat| {
-        if (stat.size == expected_size) return false;
-    } else |_| {}
-
-    // Create the destination's directory (covers `minecraft/sounds/...`).
-    if (std.fs.path.dirname(dest)) |parent| {
-        io_fs.cwd().makePath(parent) catch {};
+fn copyLegacyAsset(io: std.Io, objects: std.Io.Dir, mirror: std.Io.Dir, name: []const u8, entry: AssetEntry) !enum { copied, current } {
+    // Resolve untrusted components one handle at a time so an intermediate
+    // symlink cannot redirect a write outside the selected mirror.
+    var parent: ?std.Io.Dir = null;
+    defer if (parent) |dir| dir.close(io);
+    var leaf = name;
+    while (std.mem.cutScalar(u8, leaf, '/')) |split| {
+        const next = try openAssetDir(io, parent orelse mirror, split[0], .mirror);
+        if (parent) |dir| dir.close(io);
+        parent = next;
+        leaf = split[1];
     }
-    try io_fs.cwd().copyFile(src, io_fs.cwd(), dest, .{});
-    return true;
+    const dest = parent orelse mirror;
+    if (dest.statFile(io, leaf, .{ .follow_symlinks = false })) |stat| {
+        if (stat.kind != .file) return Error.InvalidAssetPath;
+        if (stat.size == entry.size) return .current;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    var buf: [40]u8 = undefined;
+    const hash = entry.hexHash(&buf);
+    const bucket = try openAssetDir(io, objects, hash[0..2], .objects);
+    defer bucket.close(io);
+    const source = try bucket.openFile(io, hash, .{ .follow_symlinks = false });
+    defer source.close(io);
+    const stat = try source.stat(io);
+    if (stat.kind != .file) return Error.InvalidAssetPath;
+    if (stat.size != entry.size) return Error.AssetSizeMismatch;
+
+    var temp = try dest.createFileAtomic(io, leaf, .{ .replace = true });
+    defer temp.deinit(io);
+    var reader: std.Io.File.Reader = .initSize(source, io, &.{}, stat.size);
+    var buffer: [16 * 1024]u8 = undefined;
+    var writer = temp.file.writer(io, &buffer);
+    const copied = writer.interface.sendFileAll(&reader, .limited(entry.size)) catch |err| switch (err) {
+        error.ReadFailed => return reader.err orelse error.ReadFailed,
+        error.WriteFailed => return writer.err orelse error.WriteFailed,
+    };
+    if (copied != entry.size) return Error.AssetSizeMismatch;
+    try writer.flush();
+    try temp.replace(io);
+    return .copied;
 }
 
 // ---------------------------------------------------------------------------
@@ -429,102 +369,78 @@ fn copyIfSizeDiffers(
 
 pub const Missing = AssetEntry;
 
-/// Scans the index and returns every object whose file is absent or whose size
-/// disagrees with the index (a truncated download is as bad as a missing one).
-///
-/// Instead of one `statFile` per object, the scan walks at most 256 bucket
-/// directories (`00`..`ff`, only those the index references) — a single
-/// `FindFirstFileExW` sweep per bucket on Windows — and filters the index
-/// against the on-disk map with O(1) lookups. The temporary `(hash -> size)`
-/// map lives in a scratch arena that is released before returning; the caller
-/// owns only the returned slice, allocated from `allocator`.
+/// Caller owns one entry per absent or wrong-sized SHA-1, in first-seen
+/// order. Reject conflicting sizes before starting any downloads. Each
+/// referenced bucket is scanned once, with scratch space reused between scans.
 pub fn collectMissing(
     allocator: std.mem.Allocator,
     index: Index,
     objects_root: []const u8,
 ) ![]const AssetEntry {
-    var missing = std.ArrayListUnmanaged(AssetEntry).empty;
-    errdefer missing.deinit(allocator);
-
-    if (index.objects.len == 0) return missing.toOwnedSlice(allocator);
-
-    // Which buckets does the index actually reference?
+    const Expected = struct { size: u32, present: bool = false };
+    var expected: std.array_hash_map.Auto([20]u8, Expected) = .empty;
+    defer expected.deinit(allocator);
+    try expected.ensureTotalCapacity(allocator, index.objects.len);
     var referenced: [256]bool = @splat(false);
     for (index.objects) |entry| {
+        const slot = expected.getOrPutAssumeCapacity(entry.hash);
+        if (slot.found_existing) {
+            if (slot.value_ptr.size != entry.size) return Error.ConflictingAssetSize;
+            continue;
+        }
+        slot.value_ptr.* = .{ .size = entry.size };
         referenced[entry.hash[0]] = true;
     }
 
-    // Temporary (hash -> on-disk size) map. It lives in its own scratch arena
-    // so the whole thing is released the moment the scan finishes.
-    var scratch_state = std.heap.ArenaAllocator.init(allocator);
-    defer scratch_state.deinit();
-    const scratch = scratch_state.allocator();
-
-    var disk = win_fs.DiskMap.empty;
-    try disk.ensureTotalCapacity(scratch, @intCast(index.objects.len));
-    defer disk.deinit(scratch);
-
-    if (builtin.os.tag == .windows) {
-        var bucket_buf: [2048]u8 = undefined;
-        for (0..256) |bucket| {
-            if (!referenced[bucket]) continue;
-            const path = std.fmt.bufPrint(&bucket_buf, "{s}/{x:0>2}", .{ objects_root, bucket }) catch return error.NameTooLong;
-            // A missing bucket simply means every object inside it is missing.
-            win_fs.scanHexBucket(scratch, path, &disk) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                else => return err,
-            };
-        }
-    } else {
-        try scanHexBucketPortable(allocator, objects_root, &referenced, &disk);
-    }
-
-    for (index.objects) |entry| {
-        const present_size = disk.get(entry.hash) orelse {
-            try missing.append(allocator, entry);
-            continue;
-        };
-        if (present_size != entry.size) {
-            try missing.append(allocator, entry);
-        }
-    }
-
-    return missing.toOwnedSlice(allocator);
-}
-
-/// Non-Windows fallback: standard-library directory iteration with one
-/// `statFile` per candidate file. Slower than the `FindFirstFileExW` sweep but
-/// identical in semantics.
-fn scanHexBucketPortable(
-    allocator: std.mem.Allocator,
-    objects_root: []const u8,
-    referenced: *const [256]bool,
-    disk: *win_fs.DiskMap,
-) !void {
-    var root = io_fs.cwd().openDir(objects_root, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
-    defer root.close();
-
-    var bucket_buf: [8]u8 = undefined;
-    for (0..256) |bucket| {
-        if (!referenced[bucket]) continue;
-        const bucket_name = std.fmt.bufPrint(&bucket_buf, "{x:0>2}", .{bucket}) catch unreachable;
-
-        var bucket_dir = root.openDir(bucket_name, .{ .iterate = true }) catch |err| switch (err) {
+    var disk: win_fs.DiskMap = .empty;
+    defer disk.deinit(allocator);
+    var absent = expected.count();
+    var bucket_buf: [2048]u8 = undefined;
+    for (referenced, 0..) |used, bucket| {
+        if (!used) continue;
+        disk.clearRetainingCapacity();
+        const path = std.mem.print(&bucket_buf, "{s}/{x:0>2}", .{ objects_root, bucket }) catch return error.NameTooLong;
+        const scan = if (builtin.target.os.tag == .windows) win_fs.scanHexBucket else scanHexBucketPortable;
+        scan(allocator, path, &disk) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
-        defer bucket_dir.close();
-
-        var it = bucket_dir.iterate();
-        while (try it.next()) |entry| {
-            if (entry.kind != .file) continue;
-            const hash = win_fs.hexNameToHash(u8, entry.name) orelse continue;
-            const stat = bucket_dir.statFile(entry.name) catch continue;
-            try win_fs.recordEntry(allocator, disk, hash, stat.size);
+        var files = disk.iterator();
+        while (files.next()) |file| {
+            const hash = file.key_ptr.*;
+            if (hash[0] != bucket) continue;
+            const want = expected.getPtr(hash) orelse continue;
+            if (want.size != file.value_ptr.*) continue;
+            want.present = true;
+            absent -= 1;
         }
+    }
+
+    const missing = try allocator.alloc(AssetEntry, absent);
+    var n: usize = 0;
+    for (expected.keys(), expected.values()) |hash, want| {
+        if (want.present) continue;
+        missing[n] = .{ .hash = hash, .size = want.size };
+        n += 1;
+    }
+    return missing;
+}
+
+fn scanHexBucketPortable(allocator: std.mem.Allocator, path: []const u8, disk: *win_fs.DiskMap) !void {
+    const io = core_io.get();
+    const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const hash = win_fs.hexNameToHash(u8, entry.name) orelse continue;
+        // The actual object path is lowercase on case-sensitive filesystems.
+        if (!std.mem.eql(u8, entry.name, &std.fmt.bytesToHex(hash, .lower))) continue;
+        const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (stat.kind == .file) try win_fs.recordEntry(allocator, disk, hash, stat.size);
     }
 }
 
@@ -622,6 +538,8 @@ test "parse rejects a missing or malformed objects map" {
     try testing.expectError(Error.MissingField, parse(arena, "{}"));
     try testing.expectError(Error.NotAnObject, parse(arena, "{\"objects\": []}"));
     try testing.expectError(Error.NotAnObject, parse(arena, "[]"));
+    try testing.expectError(Error.WrongType, parse(arena, "{\"objects\":{},\"objects\":{}}"));
+    try testing.expectError(Error.WrongType, parse(arena, "{\"objects\":{}"));
 }
 
 test "parse skips malformed entries but keeps valid ones" {
@@ -719,8 +637,7 @@ test "collectMissing ignores tmp files and stray names, accepts full hits" {
     const dir = io_fs.Dir.fromRaw(tmp.dir);
 
     const hash_hex = "00112233445566778899aabbccddeeff00112233";
-    const json = try std.fmt.allocPrint(
-        a,
+    const json = try a.print(
         "{{ \"objects\": {{ \"a\": {{ \"hash\": \"{s}\", \"size\": 5 }} }} }}",
         .{hash_hex},
     );
@@ -795,18 +712,16 @@ test "reconstructLegacy rebuilds the virtual layout and skips up-to-date copies"
     const root = try dir.realpathAlloc(a, ".");
     defer a.free(root);
 
-    const result = try reconstructLegacy(
-        arena,
-        pathed,
-        root,
-        try std.fmt.allocPrint(arena, "{s}/virtual", .{root}),
-        try std.fmt.allocPrint(arena, "{s}/resources", .{root}),
-    );
+    const virtual = try arena.print("{s}/virtual", .{root});
+    const resources = try arena.print("{s}/resources", .{root});
+    const result = try reconstructLegacy(arena, pathed, root, virtual, resources);
 
     // new.ogg was copied; keep.ogg was already correct.
     try testing.expectEqual(@as(usize, 1), result.virtual);
     try testing.expectEqual(@as(usize, 1), result.up_to_date);
     try testing.expectEqual(@as(usize, 2), result.resources);
+    const again = try reconstructLegacy(arena, pathed, root, virtual, resources);
+    try testing.expectEqual(ReconstructResult{ .up_to_date = 4 }, again);
 
     const copied = try dir.readFileAlloc(a, "virtual/sounds/new.ogg", 16);
     defer a.free(copied);
@@ -825,7 +740,7 @@ test "reconstructLegacy refuses escaping logical paths" {
 
     const json =
         \\{ "virtual": true, "objects": {
-        \\    "../escape":  { "hash": "00112233445566778899aabbccddeeff00112233", "size": 5 },
+        \\    "\u002e\u002e/escape":  { "hash": "00112233445566778899aabbccddeeff00112233", "size": 5 },
         \\    "C:/abs":     { "hash": "11223344556677889900aabbccddeeff00112233", "size": 3 },
         \\    "/rooted":    { "hash": "22334455667788990011aabbccddeeff00112233", "size": 3 }
         \\  } }
@@ -838,7 +753,10 @@ test "reconstructLegacy refuses escaping logical paths" {
     const root = try dir.realpathAlloc(a, ".");
     defer a.free(root);
 
-    const result = try reconstructLegacy(arena, pathed, root, "virtual", "resources");
+    try dir.makePath("00");
+    try dir.writeFile(.{ .sub_path = "00/00112233445566778899aabbccddeeff00112233", .data = "12345" });
+    const result = try reconstructLegacy(arena, pathed, root, try arena.print("{s}/virtual", .{root}), null);
+    try testing.expectError(error.FileNotFound, dir.statFile("escape"));
     try testing.expectEqual(@as(usize, 0), result.virtual);
 }
 
@@ -860,4 +778,122 @@ test "an empty index totals zero bytes and has nothing missing" {
     const missing = try collectMissing(a, index, root);
     defer a.free(missing);
     try testing.expectEqual(@as(usize, 0), missing.len);
+}
+
+test "pre-1.6 maps every alias only to resources and repairs truncated files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = io_fs.Dir.fromRaw(tmp.dir);
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const root = try dir.realpathAlloc(arena, ".");
+    const virtual = try arena.print("{s}/virtual", .{root});
+    const resources = try arena.print("{s}/resources", .{root});
+    const pathed = try parseWithPathedObjects(arena,
+        \\{"objects":{
+        \\  "newsound/wood click.ogg":{"hash":"00112233445566778899aabbccddeeff00112233","size":3},
+        \\  "sound3/wood click.ogg":{"hash":"00112233445566778899AABBCCDDEEFF00112233","size":3}
+        \\},"map_to_resources":true}
+    );
+    try dir.makePath("00");
+    try dir.writeFile(.{ .sub_path = "00/00112233445566778899aabbccddeeff00112233", .data = "abc" });
+    try dir.makePath("resources/newsound");
+    try dir.writeFile(.{ .sub_path = "resources/newsound/wood click.ogg", .data = "a" });
+    const first = try reconstructLegacy(arena, pathed, root, virtual, resources);
+    try testing.expectEqual(0, first.virtual);
+    try testing.expectError(error.FileNotFound, dir.statFile("virtual"));
+    try testing.expectEqual(2, first.resources);
+    for (pathed.paths) |path| {
+        const file = try arena.print("resources/{s}", .{path});
+        try testing.expectEqualStrings("abc", try dir.readFileAlloc(arena, file, 16));
+    }
+    const again = try reconstructLegacy(arena, pathed, root, virtual, resources);
+    try testing.expectEqual(0, again.resources);
+    try testing.expectEqual(2, again.up_to_date);
+}
+
+test "virtual reconstruction never replaces a mirror with a truncated object" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = io_fs.Dir.fromRaw(tmp.dir);
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const root = try dir.realpathAlloc(arena, ".");
+    const virtual = try arena.print("{s}/virtual", .{root});
+    const resources = try arena.print("{s}/resources", .{root});
+    const pathed = try parseWithPathedObjects(arena,
+        \\{"virtual":true,"objects":{"a":{"hash":"00112233445566778899aabbccddeeff00112233","size":3}}}
+    );
+    const object = "00/00112233445566778899aabbccddeeff00112233";
+    try dir.makePath("00");
+    try dir.writeFile(.{ .sub_path = object, .data = "a" });
+    try dir.makePath("virtual");
+    try dir.writeFile(.{ .sub_path = "virtual/a", .data = "keep" });
+    try testing.expectError(error.AssetSizeMismatch, reconstructLegacy(arena, pathed, root, virtual, resources));
+    try testing.expectEqualStrings("keep", try dir.readFileAlloc(arena, "virtual/a", 16));
+    try dir.writeFile(.{ .sub_path = object, .data = "abc" });
+    const repaired = try reconstructLegacy(arena, pathed, root, virtual, resources);
+    try testing.expectEqual(1, repaired.virtual);
+    try testing.expectEqualStrings("abc", try dir.readFileAlloc(arena, "virtual/a", 16));
+    try testing.expectError(error.FileNotFound, dir.statFile("resources"));
+}
+
+test "logical names reject invalid path components and device names" {
+    for ([_][]const u8{ "", "a/", "./a", "a//b", "a/../b", "a\\b", "a/.. /b", "a/b.", "a:b", "x\x00y", "NUL.txt", "a/cOm1", "LPT2 .txt", "bad?" }) |name| {
+        try testing.expect(!isSafeLogicalPath(name));
+    }
+    try testing.expect(isSafeLogicalPath("newsound/random/wood click.ogg"));
+}
+
+test "collectMissing deduplicates absent and truncated hashes in first-seen order" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = io_fs.Dir.fromRaw(tmp.dir);
+    const root = try dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const one: AssetEntry = .{ .hash = @splat(0xee), .size = 3 };
+    const two: AssetEntry = .{ .hash = @splat(0xaa), .size = 0 };
+    try dir.makePath("ee");
+    try dir.writeFile(.{ .sub_path = "ee/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", .data = "a" });
+    // A matching file under another referenced hash prefix is still missing.
+    try dir.writeFile(.{ .sub_path = "ee/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .data = "" });
+    const missing = try collectMissing(a, .{ .objects = &.{ one, two, one, two } }, root);
+    defer a.free(missing);
+    try testing.expectEqualSlices(AssetEntry, &.{ one, two }, missing);
+    const conflict: AssetEntry = .{ .hash = one.hash, .size = 1 };
+    try testing.expectError(error.ConflictingAssetSize, collectMissing(a, .{ .objects = &.{ one, conflict } }, root));
+}
+
+test "modern layouts skip reconstruction without opening any directories" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const pathed = try parseWithPathedObjects(arena, sample_index);
+    try testing.expectEqual(ReconstructResult{}, try reconstructLegacy(arena, pathed, "", "", null));
+}
+
+test "large index keeps all entries but reports each missing hash once" {
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(arena, ".");
+    const count = 6000;
+    var json: std.Io.Writer.Allocating = .init(arena);
+    try json.writer.writeAll("{\"objects\":{");
+    for (0..count) |i| {
+        if (i != 0) try json.writer.writeByte(',');
+        try json.writer.print("\"minecraft/sounds/{d}.ogg\":{{\"hash\":\"{x:0>40}\",\"size\":{d}}}", .{ i, i / 2, i / 2 });
+    }
+    try json.writer.writeAll("}}");
+    const index = try parse(arena, json.written());
+    try testing.expectEqual(count, index.objects.len);
+    const missing = try collectMissing(testing.allocator, index, root);
+    defer testing.allocator.free(missing);
+    try testing.expectEqual(count / 2, missing.len);
+    for (missing, 0..) |entry, i| try testing.expectEqual(i, entry.size);
 }

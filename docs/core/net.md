@@ -66,20 +66,20 @@ try mcl.download.ensureFile(allocator, url, dest, sha1, size,
 
 ```zig
 const transport = try mcl.scheduler.defaultTransport(allocator);
-defer transport.deinit();
+defer transport.deinit(allocator);
 const result = try mcl.scheduler.run(allocator, tasks, transport, .{
     .worker_count = 12, .max_retries = 2, .router = &router,
     .on_progress = onProgress, .is_cancelled = isCancelled,
 });
-defer for (result.failures) |f| f.deinit(allocator);
+if (result.first_failure) |failure| return failure.err;
 ```
 
 - `run(allocator, tasks: []const DownloadTask, transport, options) !Result`：
   每个任务独立多源回退（镜像 → 官方）、断点续传、最多 2 次重试；
-  `Result.failures` 列出失败任务及错误。
-- `DownloadTask`：`url`、`dest_path`、`sha1?`、`size?`、可选镜像 `ResourceKind`。
+  `Result.first_failure` 带首个失败任务和原因，`failed_required` 记录必需项失败数。
+- `DownloadTask`：`url`、`dest_path`、`expected_sha1?`、`expected_size?`、`required`、`tag`。
 - `Options`：`worker_count`（默认 12，自动收敛到任务数）、`max_retries`、
-  `router`、进度/取消回调。
+  `router`、进度/取消回调。`on_published` 在文件校验并写入后报告累计成功数与字节数，运行时安装用它更新下载进度；多个线程回调可能乱序。
 - `HttpTransport`：传输接口（`fetch(req, sink) !ResponseHead`）；
   `defaultTransport(allocator)` 在 Windows 上返回 WinHTTP 并发后端
   （见 `win_http.zig`），Worker 缓冲固定 64 KiB。

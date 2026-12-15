@@ -6,6 +6,13 @@ pub const shell = @import("shell.zig");
 
 test {
     _ = @import("layout.zig");
+    _ = @import("profiles.zig");
+    _ = @import("clipboard.zig");
+    _ = @import("catalog.zig");
+    _ = @import("stage.zig");
+    _ = @import("dialogs.zig");
+    _ = @import("surface_test.zig");
+    _ = shell;
     std.testing.refAllDecls(logfmt);
     std.testing.refAllDecls(l10n);
 }

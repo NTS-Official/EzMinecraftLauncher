@@ -1,4 +1,4 @@
-//! NavigationView. Items are in reading order; the optional trailing action is last.
+//! NavigationView. Items are in reading order, with any footer actions at the end.
 //! Each frame writes visible hit rectangles back into the caller's item slice.
 const std = @import("std");
 const draw = @import("win32").renderer;
@@ -9,6 +9,7 @@ const tokens = @import("tokens.zig");
 const theme = @import("theme.zig");
 const widgets = @import("widgets.zig");
 const Rect = draw.Rect;
+const separator_gap: f32 = 8;
 
 pub const Style = enum { left, top };
 pub const Mode = enum { expanded, compact, minimal, top };
@@ -24,6 +25,8 @@ pub const Item = struct {
     spin: f32 = 0,
     label_width: f32 = 0,
     rect: ?Rect = null,
+    /// Adds a divider and space directly above this row in the left pane.
+    separator_before: bool = false,
 };
 pub const State = struct {
     mode: ?Mode = null,
@@ -131,25 +134,28 @@ pub fn arrange(state: *State, view: View, items: []Item) Layout {
     };
     for (items) |*item| item.rect = null;
     if (pane.w <= 0 or pane.h <= 0 or items.len == 0) return layout;
-    const has_footer = items[items.len - 1].role == .footer;
-    const primary = items[0 .. items.len - @as(usize, @intFromBool(has_footer))];
+    var primary_count = items.len;
+    while (primary_count > 0 and items[primary_count - 1].role == .footer) primary_count -= 1;
+    const primary = items[0..primary_count];
+    const has_footer = primary_count < items.len;
     const pitch = (tokens.sizes.nav_item_height + 4) * u;
     const inset = 4 * u;
     const gap = inset * 2;
-    const footer: ?Rect = if (!has_footer) null else if (top) .{
-        .x = pane.right() - 48 * u,
-        .y = pane.y + inset,
-        .w = 40 * u,
-        .h = 40 * u,
-    } else .{
-        .x = pane.x + inset,
-        .y = pane.bottom() - pitch - 3 * u,
-        .w = @max(0, pane.w - gap),
-        .h = pitch - inset,
-    };
-    if (footer) |rect| items[items.len - 1].rect = draw.intersection(pane, rect);
+    var footer_cursor = if (top) pane.right() else pane.bottom() - 3 * u;
+    var i_footer = items.len;
+    while (i_footer > primary_count) {
+        i_footer -= 1;
+        const item = &items[i_footer];
+        footer_cursor -= if (top) 48 * u else pitch;
+        const rect: Rect = if (top)
+            .{ .x = footer_cursor, .y = pane.y + inset, .w = 40 * u, .h = 40 * u }
+        else
+            .{ .x = pane.x + inset, .y = footer_cursor, .w = @max(0, pane.w - gap), .h = pitch - inset };
+        item.rect = draw.intersection(pane, rect);
+        if (!top and item.separator_before) footer_cursor -= separator_gap * u;
+    }
     const start = if (top) pane.x + gap else pane.y + 5 * u;
-    const finish = if (top) (if (footer) |f| f.x else pane.right()) - inset else if (footer) |f| f.y - inset else pane.bottom() - inset;
+    const finish = (if (has_footer) footer_cursor else if (top) pane.right() else pane.bottom()) - inset;
     const available = @max(0, finish - start);
     var total: f32 = 0;
     for (primary) |item| total += advance(item, mode, u);
@@ -162,7 +168,7 @@ pub fn arrange(state: *State, view: View, items: []Item) Layout {
     for (primary, 0..) |*item, i| {
         const extent = if (i == selected) reserved else advance(item.*, mode, u);
         if (i == selected) reserved = 0;
-        if ((i != selected and layout.overflow_count != 0) or extent < (if (top) 48 * u else pitch) or cursor + extent + reserved > start + capacity + 0.001) {
+        if ((i != selected and layout.overflow_count != 0) or extent < (if (top) 48 * u else pitch + (if (item.separator_before) separator_gap * u else 0)) or cursor + extent + reserved > start + capacity + 0.001) {
             layout.overflow_count += 1;
             continue;
         }
@@ -173,13 +179,13 @@ pub fn arrange(state: *State, view: View, items: []Item) Layout {
             .h = @max(0, pane.h - inset),
         } else .{
             .x = pane.x + inset,
-            .y = cursor,
+            .y = cursor + (if (item.separator_before) separator_gap * u else 0),
             .w = @max(0, pane.w - gap),
             .h = pitch - inset,
         };
         cursor += extent;
     }
-    if (layout.overflow_count > 0) {
+    if (layout.overflow_count > 0 and finish > cursor) {
         layout.more = if (top) .{
             .x = cursor,
             .y = pane.y + inset,
@@ -191,14 +197,14 @@ pub fn arrange(state: *State, view: View, items: []Item) Layout {
             .w = @max(0, pane.w - gap),
             .h = @max(0, @min(pitch - inset, finish - cursor)),
         };
-    } else if (!top and layout.show_labels and has_footer and finish - cursor >= 28 * u) {
+    } else if (layout.overflow_count == 0 and !top and layout.show_labels and has_footer and finish - cursor >= 28 * u) {
         layout.footer_note = .{ .x = pane.x + 16 * u, .y = finish - 24 * u, .w = @max(0, pane.w - 24 * u), .h = 20 * u };
     }
     return layout;
 }
 
 fn advance(item: Item, mode: Mode, scale: f32) f32 {
-    if (mode != .top) return (tokens.sizes.nav_item_height + 4) * scale;
+    if (mode != .top) return (tokens.sizes.nav_item_height + 4 + (if (item.separator_before) separator_gap else 0)) * scale;
     const padding: f32 = if (item.icon.len == 0) 32 else 56;
     return @max(48 * scale, item.label_width + padding * scale);
 }
@@ -265,6 +271,10 @@ pub fn paint(r: *draw.Renderer, th: *const theme.Theme, state: *const State, vis
     if (layout.footer_note) |rect| widgets.label(r, th, rect, visuals.footer_note, tokens.typography.caption, theme.color(th.palette.text_tertiary), u, .left);
     for (visuals.items, 0..) |item, i| {
         const rect = item.rect orelse continue;
+        if (!top and item.separator_before) {
+            const y = @round(rect.y - (separator_gap + 4) * u / 2);
+            draw.fillRect(r, .{ .x = rect.x + 4 * u, .y = y, .w = @max(0, rect.w - 8 * u), .h = 1 }, theme.color(th.palette.divider));
+        }
         const is_footer = item.role == .footer;
         const label = if (layout.show_labels and !(top and is_footer)) item.label else "";
         widgets.navItem(r, th, rect, item.icon, label, .{
@@ -297,7 +307,7 @@ test "Auto thresholds in DIPs keep the compact overlay off the content layout" {
     var items = [_]Item{.{ .label = "Files" }};
     var v = View{ .bounds = .{ .x = 0, .y = 72, .w = 1512, .h = 800 }, .scale = 1.5, .style = .left, .selected = 0, .now_ms = 0 };
     const wide = arrange(&state, v, &items);
-    try expect(wide.mode == .expanded and wide.surface.bounds.x == 480);
+    try expect(wide.mode == .expanded and wide.surface.bounds.x == 300);
     v.bounds.w = 641 * 1.5;
     const compact = arrange(&state, v, &items);
     try expect(compact.mode == .compact and compact.surface.bounds.x == 72);
@@ -306,7 +316,7 @@ test "Auto thresholds in DIPs keep the compact overlay off the content layout" {
     v.now_ms = 200;
     const open = arrange(&state, v, &items);
     try expect(hint(open, &items, .{ .item = 0 }) == null);
-    try expect(open.overlay and open.pane.w == 480 and open.surface.bounds.x == 72);
+    try expect(open.overlay and open.pane.w == 300 and open.surface.bounds.x == 72);
     v.bounds.w -= 1;
     const narrow = arrange(&state, v, &items);
     try expect(narrow.mode == .minimal and narrow.pane.w == 0 and items[0].rect == null);
@@ -367,4 +377,46 @@ test "a long selected label yields to overflow and the pinned footer, not the ot
     try std.testing.expectEqual(@as(usize, 2), overflowIndex(&items, 1).?);
     try std.testing.expect(items[1].rect.?.right() < layout.more.?.x);
     try std.testing.expect(layout.more.?.right() <= items[3].rect.?.x);
+}
+
+test "a trailing footer group is bottom anchored in reading order" {
+    var state: State = .{};
+    var items = [_]Item{
+        .{ .label = "Home" },
+        .{ .label = "About", .role = .footer },
+        .{ .label = "Settings", .role = .footer },
+    };
+    var view: View = .{ .bounds = .{ .x = 10, .y = 72, .w = 1512, .h = 600 }, .scale = 1.5, .style = .left, .selected = 1, .now_ms = 0 };
+    const layout = arrange(&state, view, &items);
+    try std.testing.expectEqual(@as(f32, 300), layout.pane.w);
+    const about = items[1].rect.?;
+    const settings = items[2].rect.?;
+    try std.testing.expectEqual(@as(f32, 54), about.h);
+    try std.testing.expectEqual(@as(f32, 60), settings.y - about.y);
+    try std.testing.expect(layout.footer_note.?.bottom() <= about.y);
+    const bar = indicator(layout, &items, 1).?;
+    try std.testing.expectEqual(@as(f32, 4.5), bar.w);
+    try std.testing.expectEqual(@as(f32, 24), bar.h);
+    view.bounds.h -= 100;
+    _ = arrange(&state, view, &items);
+    try std.testing.expectEqual(about.y - 100, items[1].rect.?.y);
+}
+
+test "a left separator reserves space without changing row height or top layout" {
+    var state: State = .{};
+    var items = [_]Item{
+        .{ .label = "Home" },
+        .{ .label = "Debug", .separator_before = true },
+        .{ .label = "About", .role = .footer },
+        .{ .label = "Settings", .role = .footer },
+    };
+    var view: View = .{ .bounds = .{ .x = 0, .y = 48, .w = 1200, .h = 500 }, .scale = 1, .style = .left, .now_ms = 0 };
+    _ = arrange(&state, view, &items);
+    try std.testing.expectEqual(@as(f32, 36), items[1].rect.?.h);
+    try std.testing.expectEqual(@as(f32, 12), items[1].rect.?.y - items[0].rect.?.bottom());
+    view.style = .top;
+    const top = arrange(&state, view, &items);
+    try std.testing.expectEqual(@as(f32, 8), items[1].rect.?.x - items[0].rect.?.right());
+    try std.testing.expectEqual(top.pane.right() - 48, items[3].rect.?.x);
+    try std.testing.expect(items[2].rect.?.right() < items[3].rect.?.x);
 }

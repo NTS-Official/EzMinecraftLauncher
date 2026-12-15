@@ -422,3 +422,122 @@ test "WARP top-left inset stroke follows both straight edges and the arc without
         .{ .label = "no bottom edge", .x = 24, .y = 37, .rgba = @splat(0) },
     });
 }
+
+test "WARP nested alpha scales each primitive before blending and restores its parent" {
+    const surface = try initWarpSurface();
+    defer deinitSurface(surface);
+    var r = try draw.initOffscreen(surface.device, surface.context, surface.image, canvas);
+    defer draw.deinit(&r);
+    const red = draw.Color.hex(0xff0000);
+    const blue = draw.Color.hex(0x0000ff);
+    const white = draw.Color.hex(0xffffff);
+    const rect: draw.Rect = .{ .x = 8, .y = 8, .w = 28, .h = 20 };
+    const pixels: [64 * 64]Pixel = @splat(.{ 0, 128, 255, 128 });
+    try draw.begin(&r, white.withAlpha(0));
+
+    draw.pushAlpha(&r, 0.5);
+    draw.fillRect(&r, rect, red.withAlpha(0.5));
+    draw.pushAlpha(&r, 0.5);
+    draw.fillRound(&r, .{ .x = 24, .y = 8, .w = 26, .h = 20 }, 4, blue);
+    draw.drawLogo(&r, .{ .x = 56, .y = 8, .w = 20, .h = 20 }, 2, std.mem.asBytes(&pixels));
+    draw.popAlpha(&r);
+    draw.line(&r, .{ .x = 8, .y = 33 }, .{ .x = 36, .y = 33 }, white, 2);
+    draw.pushOpacity(&r, 0.5);
+    draw.fillRect(&r, .{ .x = 40, .y = 36, .w = 20, .h = 12 }, red);
+    draw.popOpacity(&r);
+    draw.popAlpha(&r);
+    draw.fillRect(&r, .{ .x = 8, .y = 40, .w = 20, .h = 12 }, white);
+    try draw.end(&r);
+
+    const frame = try readPixels(surface);
+    try expectPixels(&frame, &.{
+        .{ .label = "color alpha times scope", .x = 12, .y = 16, .rgba = .{ 64, 0, 0, 64 } },
+        .{ .label = "two separately blended draws", .x = 28, .y = 16, .rgba = .{ 48, 0, 64, 112 } },
+        .{ .label = "nested scope", .x = 44, .y = 16, .rgba = .{ 0, 0, 64, 64 } },
+        .{ .label = "premultiplied logo", .x = 64, .y = 16, .rgba = .{ 32, 16, 0, 32 } },
+        .{ .label = "parent alpha restored", .x = 20, .y = 32, .rgba = @splat(128) },
+        .{ .label = "layer composites without multiplying scope again", .x = 48, .y = 40, .rgba = .{ 64, 0, 0, 64 } },
+        .{ .label = "default alpha restored", .x = 12, .y = 44, .rgba = @splat(255) },
+    });
+}
+
+test "WARP alpha multiplies DirectWrite text and icon coverage" {
+    const surface = try initWarpSurface();
+    defer deinitSurface(surface);
+    var r = try draw.initOffscreen(surface.device, surface.context, surface.image, canvas);
+    defer draw.deinit(&r);
+    const white = draw.Color.hex(0xffffff);
+    const label: draw.Rect = .{ .x = 0, .y = 0, .w = 46, .h = height };
+    const icon: draw.Rect = .{ .x = 46, .y = 0, .w = width - 46, .h = height };
+    const tint = white.withAlpha(0.8);
+    const text_opts: draw.TextOpts = .{ .size = 32, .color = tint };
+    const icon_opts: draw.TextOpts = .{ .size = 32, .color = tint, .family = .icon };
+    var frames: [2]Frame = undefined;
+    for (&frames, [_]f32{ 1, 0.25 }) |*frame, alpha| {
+        try draw.begin(&r, white.withAlpha(0));
+        draw.pushAlpha(&r, alpha);
+        draw.text(&r, "一", label, text_opts);
+        draw.text(&r, "\u{e8b7}", icon, icon_opts);
+        draw.popAlpha(&r);
+        try draw.end(&r);
+        frame.* = try readPixels(surface);
+    }
+
+    var ink: [2]usize = @splat(0);
+    for (&frames[0], &frames[1]) |*reference, *faded| {
+        for (reference, faded, 0..) |source, pixel, x| {
+            if (source[3] > 128) ink[@intFromBool(x >= 46)] += 1;
+            const expected: u8 = @intCast((@as(u16, source[3]) + 2) / 4);
+            for (pixel) |channel| try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(expected)), @as(f32, @floatFromInt(channel)), 1);
+        }
+    }
+    try std.testing.expect(ink[0] > 0);
+    try std.testing.expect(ink[1] > 0);
+}
+
+test "WARP glow falls off to transparency within its elliptical bounds" {
+    const surface = try initWarpSurface();
+    defer deinitSurface(surface);
+    var r = try draw.initOffscreen(surface.device, surface.context, surface.image, canvas);
+    defer draw.deinit(&r);
+    const white = draw.Color.hex(0xffffff);
+    try draw.begin(&r, white.withAlpha(0));
+    draw.pushClip(&r, .{ .x = 0, .y = 0, .w = 61.5, .h = height });
+    draw.pushAlpha(&r, 0.5);
+    draw.fillGlow(&r, .{ .x = 16, .y = 16, .w = 61, .h = 31 }, white.withAlpha(0.8));
+    draw.popAlpha(&r);
+    draw.popClip(&r);
+    try draw.end(&r);
+
+    const frame = try readPixels(surface);
+    try expectPixels(&frame, &.{
+        .{ .label = "center", .x = 46, .y = 31, .rgba = @splat(102) },
+        .{ .label = "halfway along long radius", .x = 31, .y = 31, .rgba = @splat(52) },
+        .{ .label = "halfway along short radius", .x = 46, .y = 39, .rgba = @splat(49) },
+        .{ .label = "fractional clip halves glow coverage", .x = 61, .y = 31, .rgba = @splat(26) },
+        .{ .label = "faint before the edge", .x = 22, .y = 31, .rgba = @splat(12) },
+        .{ .label = "transparent near the edge", .x = 16, .y = 31, .rgba = @splat(0) },
+        .{ .label = "inside rect but outside ellipse", .x = 20, .y = 44, .rgba = @splat(0) },
+        .{ .label = "outside rect", .x = 15, .y = 31, .rgba = @splat(0) },
+    });
+}
+
+test "WARP alpha scopes must balance within a frame" {
+    const surface = try initWarpSurface();
+    defer deinitSurface(surface);
+    var r = try draw.initOffscreen(surface.device, surface.context, surface.image, canvas);
+    defer draw.deinit(&r);
+    const clear = draw.Color.hex(0).withAlpha(0);
+
+    try draw.begin(&r, clear);
+    draw.popAlpha(&r);
+    try std.testing.expectError(error.UnbalancedAlpha, draw.end(&r));
+    try draw.begin(&r, clear);
+    draw.pushAlpha(&r, 0);
+    try std.testing.expectError(error.UnbalancedAlpha, draw.end(&r));
+    try draw.begin(&r, clear);
+    draw.fillRect(&r, canvas, draw.Color.hex(0xffffff));
+    try draw.end(&r);
+    const frame = try readPixels(surface);
+    try expectPixels(&frame, &.{.{ .label = "next frame clears alpha", .x = 0, .y = 0, .rgba = @splat(255) }});
+}

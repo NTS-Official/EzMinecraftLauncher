@@ -9,7 +9,6 @@ Fluent 动效内核：XAML 主题字典与 WinUI 控件源码中的数值在这�
 | --- | --- | --- |
 | `anim.normal_ms` | 250 | `ControlNormalAnimationDuration` |
 | `anim.fast_ms` | 167 | `ControlFastAnimationDuration` |
-| `anim.fast_after_ms` | 168 | `ControlFastAnimationAfterDuration` |
 | `anim.faster_ms` | 83 | `ControlFasterAnimationDuration` |
 
 `anim.curve` 命名空间里的缓存曲线：
@@ -85,13 +84,17 @@ if (track.running(elapsed_ms)) { ... }
 `anim.pane`：SplitView 窗格，打开 `open.duration_ms = 200`，关闭 `close.duration_ms = 100`，
 共用 `split_view_pane` 曲线。
 
-`anim.popup`：飞出层，`offset = 50` DIP 位移，`open_track` 250ms、`close_track` 167ms。
+`anim.popup` 的位移为 14 DIP，`open_track` 和 `close_track` 均为 167ms。启动器的下拉菜单和页内标签使用 167ms 减速位移，透明度在前 83ms 升满。开关滑块和按钮松开回弹用 167ms，悬停与按下用 83ms。
+
+`ContentDialog` 打开时用 250ms 从 1.05 倍缩至原尺寸，遮罩随面板淡入。关闭时保持原尺寸，用 167ms 淡出；淡出结束前拦截背景输入。
 
 `anim.scrollbar`：折叠宽 8、展开宽 12 DIP，拇指最小 30，展开延迟 400ms、
 收起延迟 500ms、静止 2000ms 后收回（收缩动画 2100ms 起跑），
 `expandWidth/ collapseWidth/ expandOffset` 及两条不透明度轨道。
 
-`anim.toggle`：滑块位移 20 DIP，常态 12、悬停 14、按下 17×14 DIP，轨道 40×20。
+`anim.button.scale(press_fraction)`：接收 0～1 的按下进度，返回 1～0.975 的缩放。给 `widgets.button` 传 `Interact.hover_fraction` 和 `press_fraction` 即可驱动颜色与缩放，开始、反转、结束和减少动态效果均由宿主决定。
+
+`anim.toggle`：轨道 40×20 DIP，滑块常态 12、悬停 14、按下 17×14 DIP。通过 `Interact.toggle_fraction` 独立驱动滑块位置，省略时直接跳到 `on` 对应的一端。`TextBoxState.focus_p` 用 0～1 表示焦点线从中心展开的程度。
 
 `anim.progress_ring.frame(elapsed_ms)` 返回 `{ rotation_deg, trim_start, trim_end }`
 （2000ms 周期）；`anim.progress_bar.indicators(elapsed_ms)` 返回两条不确定进度条的

@@ -24,7 +24,7 @@ const plan = try mcl.launch_plan.planLaunch(
   与游戏目录。
 - `NativePlan = union(enum)`：
   - `none` — 26.x 形态，natives 是普通 classpath jar，LWJGL 自行解压；
-  - `extract` — 1.13 前形态，`[]NativeArtifact`（url/rel_path/sha1/size/
+  - `extract` — 旧式 `natives` 映射，`[]NativeArtifact`（url/rel_path/sha1/size/
     extract.exclude），启动前解压到 `${natives_directory}` 且不上 classpath；
   - `custom` — 预留给第三方加载器（如未来的 Cleanroom）：`Custom{kind,
     jars, flags}` 原样携带，由识别它的执行器处理，vanilla 执行器当 `none`
@@ -59,33 +59,28 @@ Mojang 参数模板展开（`${var}` 占位符）。
 准备阶段编排，`--verify` / `--launch` 与 GUI 的 `校验并修复` 走同一条路径。
 
 ```zig
-var progress = mcl.pipeline.Progress.init(allocator);
-defer progress.deinit();
+var progress = mcl.pipeline.Progress{};
+defer progress.deinit(allocator);
 var outcome = try mcl.pipeline.run(arena, allocator, &dirs, .{
     .version_id = "26.3", .username = "Notch",
-    .memory_mb = 4096, .extra_jvm_args = &.{},
+    .memory_mb = 4096, .extra_jvm_args = "",
 }, &progress);
 defer outcome.deinit(allocator);
 ```
 
 - `Options`：`version_id`、`username`、`dry_run`（true = 走完准备但不 spawn），
   `game_dir?`（null = 实例/全局目录）、`memory_mb?`（null = JVM 默认）、
-  `extra_jvm_args`（前插，用户参数优先于内置）、`java_path?`（null = `java.find`）、
+  `extra_jvm_args`（前插，用户参数优先于内置）、`java_path?`（未指定时按 `launcher_dir` 查托管和系统 Java）、
   `check_assets`、`auto_complete`（false = 只检查缺失文件并报错
-  `NoLibraries` / `NoClientJar`，不下载）、`mirror`（`MirrorConfig`，默认仅官方源）、
+  `NoLibraries` / `NoClientJar` / `NoLogConfig` / `NoAssetIndex` / `MissingAssets`，不下载）、`mirror`（`MirrorConfig`，默认仅官方源）、
   `concurrent_threads`（下载线程池固定大小，0 = 调度器自适应默认；
   接 `settings.downloading_concurrent_threads`）。
 - 阶段顺序（`Stage` 枚举，进度经 `Progress.publish(Event)` 上报）：
   读版本 → 规划 `launch_plan`（规则过滤、natives 方案、资源元数据）→
   检查库/客户端/资源 → 下载缺失项（并发调度）→ 校验资源 →
   解压本地库（仅旧版）→ 构建命令 → 启动。
-- `prepareFiles(arena, allocator, plan, dirs, mirror, check_assets, auto_complete, concurrent_threads, progress) !Prepared`：
-  安装与启动共用的文件准备阶段，只吃 `LaunchPlan`，不碰版本 JSON。
-  `check_assets = false` 时整段跳过资源下载与校验（库、客户端、本地库仍照常）；
-  `auto_complete = false` 时缺失文件直接失败、日志配置与资源校验也一并跳过；
-  `concurrent_threads = 0` 时下载线程池用调度器默认，否则用该固定值；
-  安装路径固定传 `true, true, 0`。`Prepared` 额外携带 `game_assets_override`：
-  旧式虚拟索引会把 `${game_assets}` 指到 `assets/virtual/<id>/`。
+- `readVersion(arena, dirs, id)` 读取本地配置，拒绝非法目录名。`verify(arena, allocator, dirs, options, progress)` 返回 `Prepared`，无需 Java、账户或命令行。显式校验会检查客户端和库的 SHA-1，普通启动优先检查大小。日志配置和资源索引核对官方摘要，资源按哈希目录、文件名、大小检查，下载时再核对哈希。
+- `auto_complete = false` 仍检查本地文件并重建旧版目录；`check_assets = false` 跳过资源校验与下载，保留旧版 `${game_assets}` 的目录。资源下载、还原、解压失败会中止相应任务。`assets_missing` 是修复前缺失的唯一哈希数，`assets_total` 是索引逻辑条数。
 - `progress.requestCancel()`：协作取消，下载批次间检查；`isCancelled()` 查询。
 - `Outcome`：`command`（最终 argv）、`java`（选中的运行时）、`downloaded` /
   `bytes`、`assets_total` / `assets_missing`，用完 `deinit`。
@@ -97,7 +92,8 @@ defer outcome.deinit(allocator);
 远程版本安装：把目录里的一行变成可玩版本，不做启动。
 
 ```zig
-var progress = mcl.pipeline.Progress.init(allocator);
+var progress = mcl.pipeline.Progress{};
+defer progress.deinit(allocator);
 const outcome = try mcl.installer.install(arena, allocator, &dirs, entry.url, entry.sha1, &progress);
 // outcome.version_id / outcome.inherits_from（arena 持有）/ outcome.prepared
 ```
@@ -105,7 +101,7 @@ const outcome = try mcl.installer.install(arena, allocator, &dirs, entry.url, en
 - `install(arena, allocator, dirs, url, sha1, progress) !InstallOutcome`：
   ① 下载版本 JSON（`version_manifest.installVersion`，SHA-1 校验 +
   原子落盘）→ ② 用 `version.parse` 重新解析（与启动同一条解析路径）→
-  ③ `launch_plan.planLaunch` 生成计划 → ④ `pipeline.prepareFiles` 备齐库、
+  ③ 在 `pipeline.verify` 中生成计划并备齐库、
   客户端 jar、log 配置、资源（新旧两种布局）与本地库。进度复用
   `pipeline.Progress` 的阶段与事件，UI 轮询逻辑与启动一致；不碰 Java、
   不创建进程。

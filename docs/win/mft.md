@@ -1,7 +1,7 @@
 # platform/win/mft.zig
 
 内存有界的只读 NTFS MFT 搜索：遍历卷上所有 MFT 记录，找出任意位置的
-`java.exe` / `javaw.exe`。供设置页 Java 卡片的"扫描全部 NTFS（MFT）"手动触发。
+`java.exe` / `javaw.exe`。供调试页的"扫描全部 NTFS（MFT）"手动触发。
 
 ## API
 

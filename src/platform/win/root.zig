@@ -8,10 +8,12 @@ pub const host = @import("host.zig");
 pub const renderer = @import("renderer.zig");
 pub const renderer_test = if (@import("builtin").is_test) @import("renderer_test.zig") else struct {};
 pub const system = @import("system.zig");
+pub const bedrock = @import("bedrock.zig");
 pub const mft = @import("mft.zig");
 pub const sound = @import("sound.zig");
 
 test {
+    _ = bedrock;
     _ = host;
     _ = sound;
     _ = dcomp;

@@ -119,6 +119,9 @@ pub const Options = struct {
     max_retries: u32 = 2,
     /// Optional multi-source router; without it each task uses its plain URL.
     router: ?*mirror_mod.MirrorRouter = null,
+    /// Called after checksum verification and atomic publish, from worker threads.
+    /// Counts can arrive out of order; callbacks must synchronize their own state.
+    on_published: ?*const fn (?*anyopaque, usize, u64) void = null,
     on_progress: ?download.ProgressFn = null,
     progress_userdata: ?*anyopaque = null,
     is_cancelled: ?download.CancelFn = null,
@@ -516,7 +519,10 @@ const Worker = struct {
                     state.mutex.lock();
                     state.result.succeeded += 1;
                     state.result.succeeded_bytes += bytes_written;
+                    const files = state.result.succeeded;
+                    const bytes = state.result.succeeded_bytes;
                     state.mutex.unlock();
+                    if (state.options.on_published) |report| report(state.options.progress_userdata, files, bytes);
                     return;
                 } else |err| {
                     last_err = err;
@@ -860,25 +866,20 @@ pub fn run(
     const workers = try allocator.alloc(Worker, worker_count);
     defer allocator.free(workers);
 
-    var threads = std.ArrayListUnmanaged(std.Thread).empty;
-    defer threads.deinit(allocator);
-    var spawned: usize = 0;
-    errdefer for (threads.items[0..spawned]) |thread| thread.join();
-
-    for (workers) |*worker| {
-        worker.* = .{ .state = &state };
-        const thread = std.Thread.spawn(.{}, Worker.run, .{worker}) catch |err| {
-            // Fewer workers than requested is survivable: run the rest of the
-            // batch on the caller's thread instead of failing the batch.
-            if (err == error.SystemResources and spawned > 0) break;
-            for (threads.items) |t| t.join();
-            return err;
-        };
-        spawned += 1;
-        try threads.append(allocator, thread);
+    {
+        var threads = try std.ArrayList(std.Thread).initCapacity(allocator, worker_count);
+        defer threads.deinit(allocator);
+        defer for (threads.items) |thread| thread.join();
+        for (workers) |*worker| {
+            worker.* = .{ .state = &state };
+            const thread = std.Thread.spawn(.{}, Worker.run, .{worker}) catch |err| {
+                // A smaller pool still drains the same shared task list.
+                if (err == error.SystemResources and threads.items.len > 0) break;
+                return err;
+            };
+            threads.appendAssumeCapacity(thread);
+        }
     }
-
-    for (threads.items) |thread| thread.join();
 
     if (state.cancel_seen.load(.acquire)) return Error.Cancelled;
 
@@ -1082,6 +1083,50 @@ test "scheduler downloads a batch concurrently and verifies sizes" {
     try testing.expectEqual(@as(usize, 0), result.failed_required);
     try testing.expectEqual(@as(u64, 8000), result.succeeded_bytes);
     try testing.expect(mock.max_active.load(.monotonic) <= 4);
+}
+
+test "cancelling after the first published file keeps it and skips the next task" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = io_fs.Dir.fromRaw(tmp.dir);
+    const first = try dir.realpathAlloc(a, "first");
+    defer a.free(first);
+    const second = try dir.realpathAlloc(a, "second");
+    defer a.free(second);
+    var mock = MockTransport{ .allocator = a, .body_len = 1000 };
+    defer mock.deinit();
+
+    // The single worker owns these counters until run joins it.
+    const Published = struct {
+        files: usize = 0,
+        bytes: u64 = 0,
+
+        fn record(ctx: ?*anyopaque, files: usize, bytes: u64) void {
+            const counts: *@This() = @ptrCast(@alignCast(ctx.?));
+            counts.* = .{ .files = files, .bytes = bytes };
+        }
+
+        fn cancel(ctx: ?*anyopaque) bool {
+            const counts: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return counts.files != 0;
+        }
+    };
+    var counts: Published = .{};
+    try testing.expectError(Error.Cancelled, run(a, &.{
+        .{ .url = "first", .dest_path = first, .expected_sha1 = sha1OfAs(1000) },
+        .{ .url = "second", .dest_path = second },
+    }, mock.transport(), .{
+        .worker_count = 1,
+        .on_published = Published.record,
+        .progress_userdata = &counts,
+        .is_cancelled = Published.cancel,
+        .cancel_userdata = &counts,
+    }));
+    try testing.expectEqual(1, counts.files);
+    try testing.expectEqual(1000, counts.bytes);
+    try testing.expectEqual(counts.bytes, (try dir.statFile("first")).size);
+    try testing.expectError(error.FileNotFound, dir.statFile("second"));
 }
 
 test "small files never create .part files" {

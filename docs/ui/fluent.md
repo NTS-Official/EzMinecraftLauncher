@@ -13,7 +13,7 @@ page_module.addImport("fluent", pkg.module("fluent"));
 
 ## 组装页面
 
-每个窗口保存一份 `ui.navigation.State` 和按显示顺序排列的 `[]ui.navigation.Item`，每个条目提供 UTF-8 的 `label` 和可选图标。末项可指定 `.role = .footer`；顶部模式下它只显示图标。页面标识与条目下标的对应关系由应用决定。不要跨帧引用临时文本。
+每个窗口保存一份 `ui.navigation.State` 和按显示顺序排列的 `[]ui.navigation.Item`，每个条目提供 UTF-8 的 `label` 和可选图标。末尾可连续放置 `.role = .footer` 条目，左栏按顺序贴底，顶部模式下靠右显示图标。`separator_before` 在左栏分隔相邻组。页面标识与条目下标的对应关系由应用决定。不要跨帧引用临时文本。
 
 以下片段放在 `ui.draw.begin` 和 `ui.draw.end` 之间。`bounds` 是扣除标题栏的客户区，单位为物理像素，`scale = DPI / 96`。`now_ms` 使用同一单调时钟。
 
@@ -34,7 +34,9 @@ pub fn paint(r: *ui.draw.Renderer, th: *const ui.theme.Theme, state: *nav.State,
 }
 ```
 
-把 `card` 换成任意页面树即可。`frame.begin/end` 画固定背景和内描边，并把页面裁在边线以内；切页时用 `frame.sample` 的位移和透明度处理内容，只有新页面登记输入。导航在内容之后画，让收窄时打开的窗格盖在页面上。标题栏可独立使用 `ui.title_bar.paint`，返回的 `targets[0..count]` 包含返回、菜单及系统按钮的矩形。
+把 `card` 换成任意页面树即可。`frame.begin/end` 画固定背景和内描边，并把页面裁在边线以内；切页时按 `frame.sample` 移动内容，并用 `draw.pushAlpha` / `draw.popAlpha` 控制逐图元透明度，只有新页面登记输入。导航在内容之后画，让收窄时打开的窗格盖在页面上。
+
+标题栏可独立使用 `ui.title_bar.paint`，返回的 `targets[0..count]` 只包含可见按钮的矩形。宿主设置 `back = app.history.items.len != 0`，没有历史记录时返回键不占位，也不接收点击。`maximized = true` 时隐藏顶边并显示还原图标，普通窗口按主题的分隔线颜色绘制 1 个物理像素的顶边。
 
 ## 布局与输入
 

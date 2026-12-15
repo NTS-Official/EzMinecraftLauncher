@@ -39,9 +39,8 @@ pub fn wipeAndExtract(
     natives_dir: []const u8,
     jars: []const NativeJar,
 ) !ExtractResult {
-    // `deleteTree` tolerates a missing directory on Windows; anything else that
-    // goes wrong shows up as a failure to `makePath` right after.
-    io_fs.cwd().deleteTree(natives_dir) catch {};
+    // A locked DLL can prevent cleanup even when makePath would succeed.
+    try io_fs.cwd().deleteTree(natives_dir);
     try io_fs.cwd().makePath(natives_dir);
 
     var dir = try io_fs.cwd().openDir(natives_dir, .{ .iterate = true });
@@ -55,7 +54,7 @@ pub fn wipeAndExtract(
         };
         defer file.close();
 
-        _ = try extractOverwriting(dir, file, jar.exclude);
+        try extractOverwriting(dir, file, jar.exclude);
         result.jars += 1;
     }
 
@@ -89,14 +88,23 @@ fn extractOverwriting(dest: io_fs.Dir, file: io_fs.File, exclude: []const []cons
         // listed prefixes (e.g. `META-INF/`) is skipped entirely, matching
         // Prism's `ExtractNatives` behaviour.
         if (isExcluded(name, exclude)) continue;
-        if (name.len > 0 and name[name.len - 1] == '/') {
-            const directory_name = name[0 .. name.len - 1];
-            if (dest.statFile(directory_name)) |stat| {
-                if (stat.kind == .file) dest.deleteFile(directory_name) catch {};
-            } else |_| {}
+        // getFilename normalizes separators; drive-qualified names are not
+        // archive-relative on Windows. Check before touching an existing file.
+        if (std.mem.findAny(u8, name, ":\x00") != null) return error.ZipBadFilename;
+        const directory = std.mem.endsWith(u8, name, "/");
+        const path = if (directory) name[0 .. name.len - 1] else name;
+        if (directory) {
+            if (dest.statFile(path)) |stat| {
+                if (stat.kind == .file) try dest.deleteFile(path);
+            } else |err| switch (err) {
+                error.FileNotFound => {}, // Entry.extract creates the directory.
+                else => return err,
+            }
         } else {
-            dest.deleteFile(name) catch {};
-            if (std.fs.path.dirname(name)) |dirname| try dest.makePath(dirname);
+            dest.deleteFile(path) catch |err| switch (err) {
+                error.FileNotFound => {}, // First jar contributing this entry.
+                else => return err,
+            };
         }
         // Zig 0.17's std.zip API writes exclusively; deleting an existing
         // entry first retains Prism's overwrite semantics for shared metadata.
@@ -117,11 +125,11 @@ fn isExcluded(name: []const u8, exclude: []const []const u8) bool {
 pub fn listJars(
     allocator: std.mem.Allocator,
     dir_path: []const u8,
-) !std.ArrayListUnmanaged([]const u8) {
+) !std.ArrayList([]const u8) {
     var dir = try io_fs.cwd().openDir(dir_path, .{ .iterate = true });
     defer dir.close();
 
-    var names = std.ArrayListUnmanaged([]const u8).empty;
+    var names = std.ArrayList([]const u8).empty;
     errdefer {
         for (names.items) |name| allocator.free(name);
         names.deinit(allocator);
@@ -131,7 +139,8 @@ pub fn listJars(
     while (try it.next()) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".jar")) continue;
-        try names.append(allocator, try allocator.dupe(u8, entry.name));
+        try names.ensureUnusedCapacity(allocator, 1);
+        names.appendAssumeCapacity(try allocator.dupe(u8, entry.name));
     }
 
     std.mem.sort([]const u8, names.items, {}, struct {
@@ -165,7 +174,7 @@ fn writeFixtureJar(path: []const u8, entries: []const FixtureEntry) !void {
         size: u32,
         offset: u32,
     };
-    var central = std.ArrayListUnmanaged(Central).empty;
+    var central = std.ArrayList(Central).empty;
     defer central.deinit(std.testing.allocator);
 
     for (entries) |entry| {
@@ -239,16 +248,16 @@ test "wipeAndExtract unpacks archive-relative paths and wipes stale files" {
     const root = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(root);
 
-    const natives = try std.fs.path.join(a, &.{ root, "natives" });
+    const natives = try std.Io.Dir.path.join(a, &.{ root, "natives" });
     defer a.free(natives);
 
     // A leftover from a previous version must not survive.
     try io_fs.cwd().makePath(natives);
-    const stale = try std.fs.path.join(a, &.{ natives, "stale.dll" });
+    const stale = try std.Io.Dir.path.join(a, &.{ natives, "stale.dll" });
     defer a.free(stale);
     try io_fs.cwd().writeFile(.{ .sub_path = stale, .data = "old" });
 
-    const jar = try std.fs.path.join(a, &.{ root, "fixture.jar" });
+    const jar = try std.Io.Dir.path.join(a, &.{ root, "fixture.jar" });
     defer a.free(jar);
     try writeFixtureJar(jar, &.{
         .{ .name = "META-INF/MANIFEST.MF", .content = "Manifest-Version: 1.0\n" },
@@ -281,7 +290,7 @@ test "wipeAndExtract reports a missing jar" {
 
     const root = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(root);
-    const natives = try std.fs.path.join(a, &.{ root, "natives" });
+    const natives = try std.Io.Dir.path.join(a, &.{ root, "natives" });
     defer a.free(natives);
 
     const jars = [_]NativeJar{.{ .path = "does-not-exist.jar" }};
@@ -295,10 +304,10 @@ test "wipeAndExtract honours extract.exclude prefixes" {
 
     const root = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
     defer a.free(root);
-    const natives = try std.fs.path.join(a, &.{ root, "natives" });
+    const natives = try std.Io.Dir.path.join(a, &.{ root, "natives" });
     defer a.free(natives);
 
-    const jar = try std.fs.path.join(a, &.{ root, "fixture.jar" });
+    const jar = try std.Io.Dir.path.join(a, &.{ root, "fixture.jar" });
     defer a.free(jar);
     try writeFixtureJar(jar, &.{
         .{ .name = "META-INF/MANIFEST.MF", .content = "Manifest-Version: 1.0\n" },
@@ -339,4 +348,34 @@ test "listJars filters and sorts" {
     try std.testing.expectEqual(@as(usize, 2), names.items.len);
     try std.testing.expectEqualStrings("a.jar", names.items[0]);
     try std.testing.expectEqualStrings("b.jar", names.items[1]);
+}
+
+test "native jars overwrite shared entries and normalize excluded directory separators" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_fs.Dir.fromRaw(tmp.dir).realpathAlloc(a, ".");
+    defer a.free(root);
+    const dest = try std.Io.Dir.path.join(a, &.{ root, "natives" });
+    defer a.free(dest);
+    const one = try std.Io.Dir.path.join(a, &.{ root, "one.jar" });
+    defer a.free(one);
+    const two = try std.Io.Dir.path.join(a, &.{ root, "two.jar" });
+    defer a.free(two);
+    try writeFixtureJar(one, &.{
+        .{ .name = "win/shared.dll", .content = "one" },
+        .{ .name = "extra", .content = "replaced by a directory" },
+    });
+    try writeFixtureJar(two, &.{
+        .{ .name = "extra/", .content = "" },
+        .{ .name = "win/", .content = "" },
+        .{ .name = "win/shared.dll", .content = "two" },
+        .{ .name = "META-INF\\MANIFEST.MF", .content = "ignore" },
+    });
+    const result = try wipeAndExtract(a, dest, &.{ .{ .path = one }, .{ .path = two, .exclude = &.{"META-INF/"} } });
+    try std.testing.expectEqual(2, result.jars);
+    try std.testing.expectEqual(1, result.files);
+    const dll = try io_fs.Dir.fromRaw(tmp.dir).readFileAlloc(a, "natives/win/shared.dll", 16);
+    defer a.free(dll);
+    try std.testing.expectEqualStrings("two", dll);
 }

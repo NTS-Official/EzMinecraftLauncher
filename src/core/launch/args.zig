@@ -55,22 +55,22 @@ pub fn expand(
     allocator: std.mem.Allocator,
     input: []const u8,
     vars: Variables,
-    unknown: ?*std.ArrayListUnmanaged([]const u8),
+    unknown: ?*std.ArrayList([]const u8),
 ) ![]const u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
+    var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
 
     var i: usize = 0;
     while (i < input.len) {
         const rest = input[i..];
-        const start = std.mem.indexOf(u8, rest, "${") orelse {
+        const start = std.mem.find(u8, rest, "${") orelse {
             try out.appendSlice(allocator, rest);
             break;
         };
         try out.appendSlice(allocator, rest[0..start]);
 
         const after = rest[start + 2 ..];
-        const end = std.mem.indexOfScalar(u8, after, '}') orelse {
+        const end = std.mem.findScalar(u8, after, '}') orelse {
             // Unterminated placeholder: keep the remainder verbatim.
             try out.appendSlice(allocator, rest[start..]);
             break;
@@ -80,7 +80,10 @@ pub fn expand(
         if (vars.lookup(key)) |value| {
             try out.appendSlice(allocator, value);
         } else {
-            if (unknown) |list| try list.append(allocator, try allocator.dupe(u8, key));
+            if (unknown) |list| {
+                try list.ensureUnusedCapacity(allocator, 1);
+                list.appendAssumeCapacity(try allocator.dupe(u8, key));
+            }
             try out.appendSlice(allocator, rest[start .. start + 2 + end + 1]);
         }
 
@@ -96,17 +99,17 @@ pub fn expandAll(
     allocator: std.mem.Allocator,
     args: []const []const u8,
     vars: Variables,
-    unknown: ?*std.ArrayListUnmanaged([]const u8),
-) !std.ArrayListUnmanaged([]const u8) {
-    var out = std.ArrayListUnmanaged([]const u8).empty;
+    unknown: ?*std.ArrayList([]const u8),
+) !std.ArrayList([]const u8) {
+    var out = try std.ArrayList([]const u8).initCapacity(allocator, args.len);
     errdefer freeAll(allocator, &out);
     for (args) |arg| {
-        try out.append(allocator, try expand(allocator, arg, vars, unknown));
+        out.appendAssumeCapacity(try expand(allocator, arg, vars, unknown));
     }
     return out;
 }
 
-pub fn freeAll(allocator: std.mem.Allocator, args: *std.ArrayListUnmanaged([]const u8)) void {
+pub fn freeAll(allocator: std.mem.Allocator, args: *std.ArrayList([]const u8)) void {
     for (args.items) |arg| allocator.free(arg);
     args.deinit(allocator);
 }
@@ -140,7 +143,7 @@ test "expand substitutes known variables" {
 
 test "expand leaves unknown placeholders verbatim and reports them" {
     const a = std.testing.allocator;
-    var unknown = std.ArrayListUnmanaged([]const u8).empty;
+    var unknown = std.ArrayList([]const u8).empty;
     defer {
         for (unknown.items) |k| a.free(k);
         unknown.deinit(a);
@@ -192,4 +195,18 @@ test "classpath separator is a semicolon on Windows" {
     try std.testing.expectEqualStrings(";", vars.classpath_separator);
     try std.testing.expect(vars.lookup("classpath_separator") != null);
     try std.testing.expect(vars.lookup("nonexistent") == null);
+}
+
+fn expandWithUnknown(allocator: std.mem.Allocator) !void {
+    var unknown: std.ArrayList([]const u8) = .empty;
+    defer freeAll(allocator, &unknown);
+    var expanded = try expandAll(allocator, &.{ "${auth_session}", "${path}" }, .{ .auth_session = "session" }, &unknown);
+    defer freeAll(allocator, &expanded);
+    try std.testing.expectEqualStrings("session", expanded.items[0]);
+    try std.testing.expectEqualStrings("${path}", expanded.items[1]);
+    try std.testing.expectEqualStrings("path", unknown.items[0]);
+}
+
+test "partial argument expansion releases owned strings on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, expandWithUnknown, .{});
 }

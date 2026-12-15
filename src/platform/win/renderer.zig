@@ -21,6 +21,7 @@ const Opacity = struct { alpha: f32, depth: usize };
 const Clip = struct { bounds: Rect, corner_count: usize = 0 };
 const transparent = Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
 const max_clips = gpu.max_corners + 1;
+const max_alphas = 16;
 
 pub const Renderer = struct {
     pipeline: gpu.Pipeline,
@@ -31,6 +32,8 @@ pub const Renderer = struct {
     layer: ?Layer = null,
     layer_used: bool = false,
     opacity: ?Opacity = null,
+    alphas: [max_alphas + 1]f32 = @splat(1),
+    alpha_depth: usize = 0,
     rotation: gpu.Float4 = gpu.identity,
     clips: [max_clips]Clip = undefined,
     corners: [gpu.max_corners]gpu.Float4 = undefined,
@@ -109,6 +112,7 @@ pub fn begin(r: *Renderer, background: Color) !void {
     r.depth = 0;
     r.rotation = gpu.identity;
     r.opacity = null;
+    r.alpha_depth = 0;
     r.layer_used = false;
     gpu.begin(&r.pipeline, target, background);
 }
@@ -117,8 +121,36 @@ pub fn begin(r: *Renderer, background: Color) !void {
 pub fn end(r: *Renderer) !void {
     if (r.failure) |err| return err;
     if (r.depth != 0 or r.opacity != null) return error.UnbalancedLayer;
+    if (r.alpha_depth != 0) return error.UnbalancedAlpha;
     try gpu.flush(&r.pipeline);
     if (!r.layer_used) releaseLayer(r);
+}
+
+/// Multiplies the alpha of each subsequent primitive without changing render targets.
+/// Up to 16 scopes can nest; NaN or a stack error fails the frame at end().
+pub fn pushAlpha(r: *Renderer, alpha: f32) void {
+    if (r.failure != null) return;
+    if (r.alpha_depth == max_alphas) {
+        r.failure = error.AlphaOverflow;
+        return;
+    }
+    if (std.math.isNan(alpha)) {
+        r.failure = error.InvalidAlpha;
+        return;
+    }
+    const combined = r.alphas[r.alpha_depth] * std.math.clamp(alpha, 0, 1);
+    r.alpha_depth += 1;
+    r.alphas[r.alpha_depth] = combined;
+}
+
+/// Restores the alpha of the enclosing scope.
+pub fn popAlpha(r: *Renderer) void {
+    if (r.failure != null) return;
+    if (r.alpha_depth == 0) {
+        r.failure = error.UnbalancedAlpha;
+        return;
+    }
+    r.alpha_depth -= 1;
 }
 
 pub fn pushClip(r: *Renderer, rect: Rect) void {
@@ -178,8 +210,8 @@ fn edges(rect: Rect) gpu.Float4 {
 fn box(rect: Rect) gpu.Float4 {
     return .{ rect.x, rect.y, rect.w, rect.h };
 }
-fn channels(color: Color) gpu.Float4 {
-    return .{ color.r, color.g, color.b, color.a };
+fn channels(r: *const Renderer, color: Color) gpu.Float4 {
+    return .{ color.r, color.g, color.b, color.a * r.alphas[r.alpha_depth] };
 }
 
 fn beginLayer(r: *Renderer, alpha: f32) !void {
@@ -227,6 +259,7 @@ fn compositeLayer(r: *Renderer) !void {
     gpu.bind(&r.pipeline, target, null);
     r.opacity = null;
     // Apply inherited clip coverage once, after the layer's draws have blended.
+    // Each draw already captured its alpha scope; the composite only uses its own opacity.
     try gpu.queue(&r.pipeline, .{ .kind = .texture, .view = layer.texture.view }, .{
         .box = box(layer.target.rect),
         .shape = @splat(0),
@@ -243,6 +276,7 @@ pub fn popOpacity(r: *Renderer) void {
 }
 
 const Shape = struct {
+    coverage: enum { rounded, glow } = .rounded,
     radius: f32 = 0,
     top_left: ?f32 = null,
     stroke: f32 = 0, // Negative selects only the top-left inset band in ui.hlsl.
@@ -255,12 +289,15 @@ fn geometry(r: *Renderer, rect: Rect, shape: Shape) void {
     if (r.failure != null or rect.w <= 0 or rect.h <= 0) return;
     const clip = activeClip(r).bounds;
     if (clip.w <= 0 or clip.h <= 0) return;
-    const radius = @max(0, shape.radius);
+    const radius = switch (shape.coverage) {
+        .rounded => @max(0, shape.radius),
+        .glow => -1, // The geometry shader uses a negative radius to select the radial falloff.
+    };
     gpu.queue(&r.pipeline, .{}, .{
         .box = box(rect),
         .shape = .{ shape.top_left orelse radius, radius, shape.stroke, 1 },
-        .top = channels(shape.top),
-        .bottom = channels(shape.bottom orelse shape.top),
+        .top = channels(r, shape.top),
+        .bottom = channels(r, shape.bottom orelse shape.top),
         .bounds = edges(clip),
         .rotation = shape.rotation orelse r.rotation,
     }, activeCorners(r)) catch |err| {
@@ -273,6 +310,10 @@ pub fn fillRect(r: *Renderer, rect: Rect, color: Color) void {
 }
 pub fn fillRound(r: *Renderer, rect: Rect, radius: f32, color: Color) void {
     geometry(r, rect, .{ .top = color, .radius = radius });
+}
+/// Fades from color at the ellipse center to transparent at its edge.
+pub fn fillGlow(r: *Renderer, rect: Rect, color: Color) void {
+    geometry(r, rect, .{ .coverage = .glow, .top = color });
 }
 pub fn fillRoundTopLeft(r: *Renderer, rect: Rect, radius: f32, color: Color) void {
     geometry(r, rect, .{ .top = color, .top_left = types.topLeftRadius(rect, radius) });
@@ -347,7 +388,7 @@ pub fn drawLogo(r: *Renderer, rect: Rect, radius: f32, pixels: *const [64 * 64 *
     gpu.queue(&r.pipeline, .{ .kind = .texture, .view = logo.view }, .{
         .box = box(rect),
         .shape = .{ radius, radius, 0, 1 },
-        .top = @splat(1),
+        .top = channels(r, Color.hex(0xffffff)),
         .bounds = edges(clip),
         .rotation = r.rotation,
     }, activeCorners(r)) catch |err| {
@@ -391,7 +432,7 @@ pub fn text(r: *Renderer, str: []const u8, rect: Rect, opts: TextOpts) void {
     const parent = activeClip(r).bounds;
     const clip = if (opts.clip) intersection(parent, rect) else parent;
     if (clip.w <= 0 or clip.h <= 0) return;
-    const run: Run = .{ .renderer = r, .bounds = edges(clip), .tint = channels(opts.color) };
+    const run: Run = .{ .renderer = r, .bounds = edges(clip), .tint = channels(r, opts.color) };
     dwrite.draw(&r.fonts, displayText(str), rect, opts, run, emitGlyph) catch |err| {
         r.failure = err;
     };

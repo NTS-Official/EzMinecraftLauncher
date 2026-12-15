@@ -35,6 +35,15 @@ pub const Rgba = struct {
         return copy;
     }
 
+    /// Interpolates straight sRGB channels, including opacity.
+    pub fn mix(from: Rgba, to: Rgba, fraction: f32) Rgba {
+        const t = std.math.clamp(fraction, 0, 1);
+        const first: @Vector(4, f32) = @floatFromInt(@as(@Vector(4, u8), .{ from.r, from.g, from.b, from.a }));
+        const last: @Vector(4, f32) = @floatFromInt(@as(@Vector(4, u8), .{ to.r, to.g, to.b, to.a }));
+        const channels: @Vector(4, u8) = @intFromFloat(@round(first + (last - first) * @as(@Vector(4, f32), @splat(t))));
+        return .{ .r = channels[0], .g = channels[1], .b = channels[2], .a = channels[3] };
+    }
+
     /// Straight alpha blend of `self` over `background` (both opaque-safe).
     pub fn over(self: Rgba, background: Rgba) Rgba {
         if (self.a == 255 or background.a == 0) return self;
@@ -45,7 +54,7 @@ pub const Rgba = struct {
         const out_a: f32 = sa + ba * (1.0 - sa);
         if (out_a <= 0.0) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
 
-        const mix = struct {
+        const composite = struct {
             fn channel(fg: u8, bg: u8, sa_: f32, ba_: f32, out_a_: f32) u8 {
                 const f: f32 = @floatFromInt(fg);
                 const b: f32 = @floatFromInt(bg);
@@ -54,9 +63,9 @@ pub const Rgba = struct {
             }
         };
         return .{
-            .r = mix.channel(self.r, background.r, sa, ba, out_a),
-            .g = mix.channel(self.g, background.g, sa, ba, out_a),
-            .b = mix.channel(self.b, background.b, sa, ba, out_a),
+            .r = composite.channel(self.r, background.r, sa, ba, out_a),
+            .g = composite.channel(self.g, background.g, sa, ba, out_a),
+            .b = composite.channel(self.b, background.b, sa, ba, out_a),
             .a = @intFromFloat(@round(out_a * 255.0)),
         };
     }
@@ -118,28 +127,12 @@ pub const Accent = struct {
         const black = Rgba{ .r = 0, .g = 0, .b = 0 };
         return .{
             .base = rgb,
-            .light1 = blend(rgb, white, 0.10),
-            .light2 = blend(rgb, white, 0.20),
-            .light3 = blend(rgb, white, 0.30),
-            .dark1 = blend(rgb, black, 0.10),
-            .dark2 = blend(rgb, black, 0.20),
-            .dark3 = blend(rgb, black, 0.30),
-        };
-    }
-
-    fn blend(from: Rgba, to: Rgba, t: f32) Rgba {
-        const mix = struct {
-            fn c(a: u8, b: u8, t_: f32) u8 {
-                const af: f32 = @floatFromInt(a);
-                const bf: f32 = @floatFromInt(b);
-                return @intFromFloat(@round(af + (bf - af) * t_));
-            }
-        };
-        return .{
-            .r = mix.c(from.r, to.r, t),
-            .g = mix.c(from.g, to.g, t),
-            .b = mix.c(from.b, to.b, t),
-            .a = 255,
+            .light1 = Rgba.mix(rgb, white.withAlpha(rgb.a), 0.10),
+            .light2 = Rgba.mix(rgb, white.withAlpha(rgb.a), 0.20),
+            .light3 = Rgba.mix(rgb, white.withAlpha(rgb.a), 0.30),
+            .dark1 = Rgba.mix(rgb, black.withAlpha(rgb.a), 0.10),
+            .dark2 = Rgba.mix(rgb, black.withAlpha(rgb.a), 0.20),
+            .dark3 = Rgba.mix(rgb, black.withAlpha(rgb.a), 0.30),
         };
     }
 };
@@ -188,7 +181,9 @@ pub const Palette = struct {
     control_fill_hover: Rgba,
     control_fill_pressed: Rgba,
     control_fill_disabled: Rgba,
+    input_fill_focused: Rgba = Rgba.fromHex(0x1F1F1F),
     control_stroke: Rgba,
+    input_underline: Rgba = Rgba.fromHex(0xFFFFFF).withAlpha(0x8A),
     control_stroke_focus: Rgba,
     /// `ControlStrongStrokeColorDefault`: the crisp border of unchecked
     /// CheckBox/RadioButton boxes (hover keeps it, pressed dims to `disabled`).
@@ -205,14 +200,13 @@ pub const Palette = struct {
     control_strong_fill_disabled: Rgba,
     /// `SurfaceStrokeColorFlyout`: the rim of flyouts and popup menus.
     flyout_stroke: Rgba,
+    flyout_background: Rgba = Rgba.fromHex(0x2C2C2C),
     /// `AccentFillColorDefault`: the shell shade WinUI uses as the primary
     /// button fill — Light2 in dark mode, Dark1 in light mode.
     accent_fill: Rgba,
     /// `AccentFillColorDisabled`.
     accent_fill_disabled: Rgba,
-    /// Gradient rim for the accent (primary) button: a bright accent-light rim
-    /// at the top easing into a darker accent-dark rim, painted over the pure
-    /// accent fill so the button reads as glass, not a flat chip.
+    /// Neutral specular rim retains the accent hue.
     accent_stroke_top: Rgba,
     accent_stroke_bottom: Rgba,
 
@@ -241,6 +235,9 @@ pub const Palette = struct {
     accent: Accent,
 };
 
+pub const accent_hover_alpha: u8 = 0xE6;
+pub const accent_pressed_alpha: u8 = 0xCC;
+
 pub fn palette(mode: ThemeMode, accent: Accent) Palette {
     return switch (mode) {
         .dark => .{
@@ -257,11 +254,11 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
 
             .window_background = Rgba.fromHex(0x202020),
             .card_background = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0D },
-            .card_background_hover = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x14 },
+            .card_background_hover = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x17 },
             .card_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x19 },
             // Top rim lit by the window's top light, bottom rim receding.
-            .card_stroke_top = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x5C },
-            .card_stroke_bottom = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x4A },
+            .card_stroke_top = Rgba.fromHex(0xFFFFFF).withAlpha(0x18),
+            .card_stroke_bottom = Rgba.fromHex(0xFFFFFF).withAlpha(0x0F),
             // Recesses invert it: the inner bottom edge catches light.
             .recess_stroke_top = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x66 },
             .recess_stroke_bottom = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x2A },
@@ -269,9 +266,9 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             .mica_overlay_top = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x26 },
             .mica_overlay_bottom = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x19 },
 
-            .control_fill = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0F },
-            .control_fill_hover = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x17 },
-            .control_fill_pressed = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0A },
+            .control_fill = Rgba.fromHex(0xFFFFFF).withAlpha(0x10),
+            .control_fill_hover = Rgba.fromHex(0xFFFFFF).withAlpha(0x15),
+            .control_fill_pressed = Rgba.fromHex(0xFFFFFF).withAlpha(0x08),
             .control_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0B },
             .control_stroke = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x18 },
             .control_stroke_focus = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xFF },
@@ -283,11 +280,11 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             .control_alt_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x00 },
             .control_strong_fill = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x8B },
             .control_strong_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x3F },
-            .flyout_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x33 },
+            .flyout_stroke = Rgba.fromHex(0xFFFFFF).withAlpha(0x14),
             .accent_fill = accent.light2,
             .accent_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x28 },
-            .accent_stroke_top = accent.light3,
-            .accent_stroke_bottom = accent.dark2,
+            .accent_stroke_top = Rgba.fromHex(0xFFFFFF).withAlpha(0x28),
+            .accent_stroke_bottom = Rgba.fromHex(0x000000).withAlpha(0x29),
 
             .subtle_hover = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0F },
             .subtle_pressed = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x0A },
@@ -322,8 +319,8 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             .card_background = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xB3 },
             .card_background_hover = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xCC },
             .card_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x0F },
-            .card_stroke_top = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xE6 },
-            .card_stroke_bottom = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x1E },
+            .card_stroke_top = Rgba.fromHex(0x000000).withAlpha(0x0F),
+            .card_stroke_bottom = Rgba.fromHex(0x000000).withAlpha(0x29),
             .recess_stroke_top = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x2A },
             .recess_stroke_bottom = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0xB3 },
             // White scrim over Mica: nudges the backdrop brighter so black
@@ -335,6 +332,8 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             .control_fill_hover = Rgba{ .r = 249, .g = 249, .b = 249, .a = 0xB3 },
             .control_fill_pressed = Rgba{ .r = 240, .g = 240, .b = 240, .a = 0xB3 },
             .control_fill_disabled = Rgba{ .r = 249, .g = 249, .b = 249, .a = 0x4D },
+            .input_fill_focused = Rgba.fromHex(0xFFFFFF),
+            .input_underline = Rgba.fromHex(0x000000).withAlpha(0x72),
             .control_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x10 },
             .control_stroke_focus = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0xFF },
             .control_strong_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x72 },
@@ -345,11 +344,12 @@ pub fn palette(mode: ThemeMode, accent: Accent) Palette {
             .control_alt_fill_disabled = Rgba{ .r = 255, .g = 255, .b = 255, .a = 0x00 },
             .control_strong_fill = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x72 },
             .control_strong_fill_disabled = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x51 },
-            .flyout_stroke = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x0F },
+            .flyout_stroke = Rgba.fromHex(0x000000).withAlpha(0x14),
+            .flyout_background = Rgba.fromHex(0xFCFCFC),
             .accent_fill = accent.dark1,
             .accent_fill_disabled = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x37 },
-            .accent_stroke_top = accent.light3,
-            .accent_stroke_bottom = accent.dark2,
+            .accent_stroke_top = Rgba.fromHex(0xFFFFFF).withAlpha(0x28),
+            .accent_stroke_bottom = Rgba.fromHex(0x000000).withAlpha(0x29),
 
             .subtle_hover = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x09 },
             .subtle_pressed = Rgba{ .r = 0, .g = 0, .b = 0, .a = 0x06 },
@@ -401,6 +401,7 @@ pub const Fonts = struct {
     /// Segoe UI Variable with the Windows 10/11 fallbacks.
     pub const ui = "Segoe UI Variable Text";
     pub const ui_fallback = "Segoe UI";
+    pub const small = "Segoe UI Variable Small";
     pub const display = "Segoe UI Variable Display";
     pub const mono = "Cascadia Mono";
     pub const mono_fallback = "Consolas";
@@ -433,15 +434,23 @@ pub const sizes = struct {
     pub const control_height: f32 = 32;
     pub const button_min_width: f32 = 88;
     pub const nav_item_height: f32 = 36;
-    pub const nav_rail_width: f32 = 320;
+    pub const nav_rail_width: f32 = 200;
     pub const nav_rail_collapsed_width: f32 = 48;
     pub const progress_bar_height: f32 = 4;
     pub const scrollbar_width: f32 = 12;
 };
 
+/// Width of a device pixel in DIPs. The D3D11 draw API receives physical bounds
+/// and places a one-pixel stroke entirely inside their rounded outer edges.
+pub fn physicalPixel(dpi: u32) f32 {
+    std.debug.assert(dpi > 0);
+    return 96.0 / @as(f32, @floatFromInt(dpi));
+}
+
 pub const motion = struct {
-    pub const fast_ms: u32 = 150;
-    pub const normal_ms: u32 = 200;
+    pub const faster_ms: u32 = 83;
+    pub const fast_ms: u32 = 167;
+    pub const normal_ms: u32 = 250;
     pub const slow_ms: u32 = 300;
     /// WinUI "FastOutSlowIn" control point used for hovers and reveals.
     pub const ease_out: f32 = 0.25;
@@ -529,7 +538,9 @@ test "glass-edge strokes are translucent and directional" {
     inline for (.{ ThemeMode.light, ThemeMode.dark }) |mode| {
         const p = palette(mode, Accent.fromBase(default_accent));
         // Raised surfaces: the lit top rim is brighter than the bottom rim.
-        try testing.expect(p.card_stroke_top.luminance() > p.card_stroke_bottom.luminance());
+        const top = p.card_stroke_top.over(p.window_background);
+        const bottom = p.card_stroke_bottom.over(p.window_background);
+        try testing.expect(top.luminance() > bottom.luminance());
         // Recesses invert the highlight direction.
         try testing.expect(p.recess_stroke_bottom.luminance() > p.recess_stroke_top.luminance());
         try testing.expect(p.card_stroke_top.a < 255);
@@ -559,7 +570,6 @@ test "check box brushes match the WinUI dictionary" {
     // TextOnAccentFillColorSecondary: black 50% dark, white 70% light.
     try testing.expectEqual(@as(u8, 0x80), dark.text_on_accent_secondary.a);
     try testing.expectEqual(@as(u8, 0xB3), light.text_on_accent_secondary.a);
-    // SurfaceStrokeColorFlyout: black 20% dark, black 6% light.
-    try testing.expectEqual(@as(u8, 0x33), dark.flyout_stroke.a);
-    try testing.expectEqual(@as(u8, 0x0F), light.flyout_stroke.a);
+    try testing.expectEqual(Rgba.fromHex(0xFFFFFF).withAlpha(20), dark.flyout_stroke);
+    try testing.expectEqual(Rgba.fromHex(0).withAlpha(20), light.flyout_stroke);
 }

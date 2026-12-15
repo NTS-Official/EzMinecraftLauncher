@@ -29,7 +29,8 @@ pub const TextField = struct {
     }
 
     pub fn set(self: *TextField, text: []const u8) void {
-        const n = @min(text.len, self.buf.len);
+        var n = @min(text.len, self.buf.len);
+        while (n > 0 and n < text.len and text[n] & 0xc0 == 0x80) n -= 1;
         @memcpy(self.buf[0..n], text[0..n]);
         self.len = n;
         self.caret = n;
@@ -209,4 +210,12 @@ test "toInt parses only digits" {
     try std.testing.expectEqual(@as(?u32, 2048), field.toInt());
     field.set("12x");
     try std.testing.expectEqual(@as(?u32, null), field.toInt());
+}
+
+test "clamping a saved field never leaves a partial UTF-8 character" {
+    var value: [TextField.capacity + 1]u8 = @splat('x');
+    @memcpy(value[value.len - 3 ..], "中");
+    const field = TextField.init(&value);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(field.slice()));
+    try std.testing.expectEqual(value.len - 3, field.caret);
 }

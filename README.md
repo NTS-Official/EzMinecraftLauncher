@@ -10,8 +10,9 @@ English | [**简体中文**](README_ZH.md)
 
 As the name indicates, building a application that harnesses the launching progress of Minecraft is too easy.
 
-Just like any other Minecraft launchers, it can launches Minecraft, and manages some instances and Java runtime environments.
-Maybe mods management and modpack imports in the future.
+On Windows x64, you can install and launch vanilla Minecraft: Java Edition releases from 1.0 through 26.x with an offline account. The launcher selects Java per instance and offers to download a missing runtime. Mod loaders and Microsoft sign-in are not supported.
+
+See the [usage guide](docs/overview.md) and [tested versions](docs/history/vanilla-versions.md) (in Chinese).
 
 But here comes the difference:
 

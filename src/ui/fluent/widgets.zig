@@ -24,6 +24,14 @@ pub const Interact = struct {
     pressed: bool = false,
     focused: bool = false,
     disabled: bool = false,
+    /// Eased 0..1 hover and press samples. Null uses the matching boolean color state.
+    hover_fraction: ?f32 = null,
+    /// Null also leaves the button at its original size.
+    press_fraction: ?f32 = null,
+    /// Absolute knob position, 0 = off and 1 = on. Null follows the on state.
+    toggle_fraction: ?f32 = null,
+    /// Optional Segoe Fluent Icons glyph painted with the button's label.
+    icon: []const u8 = "",
 };
 
 pub const ButtonStyle = enum { accent, standard, subtle };
@@ -44,8 +52,12 @@ pub fn card(r: *draw.Renderer, th: *const Theme, rect: Rect, u: f32, hovered: bo
     draw.strokeVerticalGradient(r, rect, radius, theme_mod.color(p.card_stroke_top), theme_mod.color(p.card_stroke_bottom), 1);
 }
 
-pub fn divider(r: *draw.Renderer, th: *const Theme, rect: Rect, u: f32) void {
-    draw.fillRect(r, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = px(1, u) }, theme_mod.color(th.palette.divider));
+pub fn divider(r: *draw.Renderer, th: *const Theme, rect: Rect, _: f32) void {
+    draw.fillRect(r, .{ .x = rect.x, .y = @round(rect.y), .w = rect.w, .h = 1 }, theme_mod.color(th.palette.divider));
+}
+
+pub fn familyFor(style: tokens.TypeStyle) draw.Family {
+    return if (style.size >= 24) .display else if (style.size <= 12) .small else .ui;
 }
 
 /// Text helper: applies the token type ramp and the right optical size.
@@ -65,7 +77,7 @@ pub fn label(
         .color = color_value,
         .alignment = alignment,
         .bold = style.weight != .regular,
-        .family = if (style.size >= 24) .display else .ui,
+        .family = familyFor(style),
         .vcenter = true,
     });
 }
@@ -92,94 +104,63 @@ pub fn button(
     u: f32,
 ) void {
     const p = &th.palette;
-    const radius = px(tokens.radii.control, u);
-
-    var fill: Color = undefined;
-    var stroke: ?Color = null;
-    // Raised controls get the gradient rim instead of a flat stroke.
-    var gradient_stroke: ?struct { top: Color, bottom: Color } = null;
-    var text_color: Color = theme_mod.color(p.text_primary);
-
-    switch (style) {
-        .accent => {
-            // AccentFillColorDefault: the shell's Light2 (dark theme) or Dark1
-            // (light theme) shade; Secondary/Tertiary are the same colour at
-            // 0.9/0.8 opacity.
-            const base = p.accent_fill;
-            const value = if (state.disabled)
-                p.accent_fill_disabled
-            else if (state.pressed)
-                base.withAlpha(0xCC)
-            else if (state.hovered)
-                base.withAlpha(0xE6)
-            else
-                base;
-
-            fill = theme_mod.color(value);
-            text_color = theme_mod.color(if (state.disabled)
-                p.text_disabled
-            else
-                p.text_on_accent);
-            // Pure accent fill + a gradient rim: bright accent-light at the
-            // top, darker accent-dark at the bottom, like backlit glass.
-            gradient_stroke = .{ .top = theme_mod.color(p.accent_stroke_top), .bottom = theme_mod.color(p.accent_stroke_bottom) };
-        },
-        .standard => {
-            fill = theme_mod.color(if (state.disabled)
-                p.control_fill_disabled
-            else if (state.pressed)
-                p.control_fill_pressed
-            else if (state.hovered)
-                p.control_fill_hover
-            else
-                p.control_fill);
-            stroke = theme_mod.color(p.control_stroke);
-            // Standard buttons are raised: same top-light rim as cards, just
-            // a touch quieter than the accent rim.
-            gradient_stroke = .{
-                .top = theme_mod.color(p.card_stroke_top),
-                .bottom = theme_mod.color(p.card_stroke_bottom),
-            };
-            if (state.disabled) text_color = theme_mod.color(p.text_disabled);
-        },
-        .subtle => {
-            fill = theme_mod.color(if (state.pressed)
-                p.subtle_pressed
-            else if (state.hovered)
-                p.subtle_hover
-            else
-                p.text_primary.withAlpha(0));
-            if (state.disabled) text_color = theme_mod.color(p.text_disabled);
-        },
+    const hover = state.hover_fraction orelse @as(f32, @floatFromInt(@intFromBool(state.hovered)));
+    const press = state.press_fraction orelse @as(f32, @floatFromInt(@intFromBool(state.pressed)));
+    const scale = if (state.disabled) 1 else anim.button.scale(state.press_fraction orelse 0);
+    const visual = Rect{
+        .x = rect.x + rect.w * (1 - scale) / 2,
+        .y = rect.y + rect.h * (1 - scale) / 2,
+        .w = rect.w * scale,
+        .h = rect.h * scale,
+    };
+    const size_scale = u * scale;
+    const radius = px(tokens.radii.control, size_scale);
+    const transparent = p.subtle_hover.withAlpha(0);
+    const fills = switch (style) {
+        .accent => [4]tokens.Rgba{ p.accent_fill, p.accent_fill.withAlpha(tokens.accent_hover_alpha), p.accent_fill.withAlpha(tokens.accent_pressed_alpha), p.accent_fill_disabled },
+        .standard => [4]tokens.Rgba{ p.control_fill, p.control_fill_hover, p.control_fill_pressed, p.control_fill_disabled },
+        .subtle => [4]tokens.Rgba{ transparent, p.subtle_hover, p.subtle_pressed, transparent },
+    };
+    const fill = if (state.disabled) fills[3] else fills[0].mix(fills[1], hover).mix(fills[2], press);
+    const regular = if (style == .accent) p.text_on_accent else p.text_primary;
+    const dimmed = if (style == .accent) p.text_on_accent_secondary else p.text_secondary;
+    const disabled = if (style == .accent) p.text_on_accent_disabled else p.text_disabled;
+    const foreground = theme_mod.color(if (state.disabled) disabled else regular.mix(dimmed, press));
+    draw.fillRound(r, visual, radius, theme_mod.color(fill));
+    if (style != .subtle and !state.disabled) {
+        const top = if (style == .accent) p.accent_stroke_top else p.card_stroke_top;
+        const bottom = if (style == .accent) p.accent_stroke_bottom else p.card_stroke_bottom;
+        draw.strokeVerticalGradient(r, visual, radius, theme_mod.color(top), theme_mod.color(bottom), 1);
     }
+    if (state.focused and !state.disabled) focusRing(r, th, visual, radius);
 
-    draw.fillRound(r, rect, radius, fill);
-    if (gradient_stroke) |g| {
-        draw.strokeVerticalGradient(r, rect, radius, g.top, g.bottom, 1);
-    } else if (stroke) |s| {
-        draw.strokeRound(r, rect, radius, s, 1);
+    const type_style = if (style == .accent) tokens.typography.body_strong else tokens.typography.body;
+    if (state.icon.len == 0) {
+        label(r, th, visual, text, type_style, foreground, size_scale, .center);
+        return;
     }
-
-    if (state.focused) focusRing(r, th, rect, radius);
-
-    label(
-        r,
-        th,
-        rect,
-        text,
-        tokens.typography.body,
-        text_color,
-        u,
-        .center,
-    );
+    const icon_size = 16 * size_scale;
+    const gap = if (text.len == 0) 0 else 8 * size_scale;
+    const text_width = draw.measure(r, text, .{ .size = type_style.size * size_scale, .bold = type_style.weight != .regular, .family = .ui });
+    const padding = 8 * size_scale;
+    const inner = Rect{ .x = visual.x + padding, .y = visual.y, .w = visual.w - 2 * padding, .h = visual.h };
+    const group_width = @max(0, @min(inner.w, icon_size + gap + @ceil(text_width)));
+    if (group_width <= 0) return;
+    const x = visual.x + (visual.w - group_width) / 2;
+    draw.pushClip(r, inner);
+    defer draw.popClip(r);
+    glyph(r, .{ .x = x, .y = visual.y, .w = icon_size, .h = visual.h }, state.icon, icon_size, foreground);
+    const offset = icon_size + gap;
+    if (group_width > offset) {
+        label(r, th, .{ .x = x + offset, .y = visual.y, .w = group_width - offset, .h = visual.h }, text, type_style, foreground, size_scale, .left);
+    }
 }
 
-/// WinUI focus visual: a two-pixel ring just inside the control. The ring is
-/// drawn in physical pixels, so it stays crisp at any DPI.
+/// Two concentric one-pixel bands. The shader draws each band inside its bounds.
 pub fn focusRing(r: *draw.Renderer, th: *const Theme, rect: Rect, radius: f32) void {
     const p = &th.palette;
-    draw.strokeRound(r, rect.inset(1), radius, theme_mod.color(p.focus_outer), 2);
-    draw.strokeRound(r, rect.inset(2.5), radius, theme_mod.color(p.focus_inner), 1);
+    draw.strokeRound(r, rect, radius, theme_mod.color(p.focus_outer), 1);
+    draw.strokeRound(r, rect.inset(1), @max(0, radius - 1), theme_mod.color(p.focus_inner), 1);
 }
 
 // --------------------------------------------------------------------- text box
@@ -187,13 +168,15 @@ pub fn focusRing(r: *draw.Renderer, th: *const Theme, rect: Rect, radius: f32) v
 pub const TextBoxState = struct {
     focused: bool = false,
     hovered: bool = false,
+    hover_fraction: ?f32 = null,
+    press_fraction: ?f32 = null,
     disabled: bool = false,
     /// Used by the closed ComboBox (pressed = flyout open).
     pressed: bool = false,
-    /// Extra effective-pixel inset from the right edge for the text/caret
+    /// Extra physical pixels to reserve on the right for the text/caret
     /// (NumberBox reserves this strip for its spin buttons).
     text_right: f32 = 0,
-    /// Focus underline growth, 0..1 (WinUI's focus underline animation).
+    /// Focus underline growth, 0..1, outward from the center.
     focus_p: f32 = 1,
     caret_visible: bool = false,
 };
@@ -211,42 +194,22 @@ pub fn textBox(
     const p = &th.palette;
     const radius = px(tokens.radii.control, u);
 
+    const active = state.focused and !state.disabled;
     const fill = if (state.disabled)
         p.control_fill_disabled
-    else if (state.focused)
-        p.control_fill_pressed
-    else if (state.hovered)
-        p.control_fill_hover
+    else if (active)
+        p.input_fill_focused
     else
-        p.control_fill;
-
+        p.control_fill.mix(p.control_fill_hover, state.hover_fraction orelse if (state.hovered) 1 else 0);
     draw.fillRound(r, rect, radius, theme_mod.color(fill));
+    draw.strokeVerticalGradient(r, rect, radius, theme_mod.color(p.recess_stroke_top), theme_mod.color(p.recess_stroke_bottom), 1);
 
-    // A text box is a recess: the highlight direction inverts against raised
-    // controls because the light lands on the inner bottom edge of the well.
-    // Focus keeps the rim and adds the 2px accent underline, as in WinUI.
-    draw.strokeVerticalGradient(
-        r,
-        rect,
-        radius,
-        theme_mod.color(p.recess_stroke_top),
-        theme_mod.color(p.recess_stroke_bottom),
-        1,
-    );
-    if (state.focused) {
-        // WinUI's focus underline grows from the left edge over the focus
-        // animation; the shell feeds the eased progress in via `focus_p`.
-        const progress = std.math.clamp(state.focus_p, 0.0, 1.0);
-        const full = rect.w - px(2, u);
-        if (progress > 0) {
-            const underline = Rect{
-                .x = rect.x + px(1, u),
-                .y = rect.bottom() - px(1.5, u),
-                .w = @max(full * progress, px(1, u)),
-                .h = px(1.5, u),
-            };
-            draw.fillRound(r, underline, px(1, u), theme_mod.color(p.accent_fill));
-        }
+    if (!state.disabled) draw.fillRect(r, .{ .x = @round(rect.x + radius), .y = @round(rect.bottom()) - 1, .w = @max(0, @round(rect.right() - radius) - @round(rect.x + radius)), .h = 1 }, theme_mod.color(p.input_underline));
+    if (active) {
+        const w = @max(0, rect.w - 2 * radius) * std.math.clamp(state.focus_p, 0, 1);
+        const h = @min(rect.h, 2);
+        const underline = Rect{ .x = rect.x + (rect.w - w) / 2, .y = @round(rect.bottom()) - h, .w = w, .h = h };
+        draw.fillRound(r, underline, h / 2, theme_mod.color(p.accent_fill));
     }
 
     const text_rect = Rect{
@@ -260,12 +223,12 @@ pub fn textBox(
     if (text_rect.w <= 0) return;
     // Blinking affects only the caret, never the scroll offset of a long value.
     const before = text[0..@min(caret, text.len)];
-    const caret_width = if (state.focused) draw.measure(r, before, .{ .size = size, .bold = false, .family = .ui }) else 0;
+    const caret_width = if (active) draw.measure(r, before, .{ .size = size, .bold = false, .family = .ui }) else 0;
     const overflow = @max(caret_width - text_rect.w + px(2, u), 0);
     draw.pushClip(r, text_rect);
     defer draw.popClip(r);
     if (text.len == 0) {
-        label(r, th, text_rect, placeholder, tokens.typography.body, theme_mod.color(p.text_tertiary), u, .left);
+        label(r, th, text_rect, placeholder, tokens.typography.body, theme_mod.color(if (state.disabled) p.text_disabled else p.text_secondary), u, .left);
     } else {
         label(
             r,
@@ -278,11 +241,11 @@ pub fn textBox(
             .left,
         );
     }
-    if (state.caret_visible) {
+    if (active and state.caret_visible) {
         const caret_x = text_rect.x - overflow + caret_width;
         draw.fillRect(
             r,
-            .{ .x = caret_x, .y = rect.y + px(7, u), .w = px(1, u), .h = rect.h - px(14, u) },
+            .{ .x = caret_x, .y = rect.y + px(7, u), .w = 1, .h = rect.h - px(14, u) },
             theme_mod.color(p.text_primary),
         );
     }
@@ -305,8 +268,8 @@ pub fn navItem(r: *draw.Renderer, th: *const Theme, rect: Rect, icon: []const u8
     const radius = tokens.radii.control * u;
     const top = state.placement == .top;
     if (!(top and state.selected) and (state.selected or state.hovered or state.pressed)) {
-        const tertiary = if (state.selected) state.hovered and !state.pressed else state.pressed;
-        draw.fillRound(r, rect, radius, theme_mod.color(if (tertiary) p.subtle_pressed else p.subtle_hover));
+        const fill = if (state.pressed) p.subtle_pressed else if (state.hovered) p.subtle_hover else p.subtle_selected;
+        draw.fillRound(r, rect, radius, theme_mod.color(fill));
     }
     const foreground = theme_mod.color(if (state.pressed) p.text_secondary else p.text_primary);
     if (icon.len != 0) {
@@ -413,23 +376,22 @@ pub fn progressBar(r: *draw.Renderer, th: *const Theme, rect: Rect, fraction: f3
 
 // -------------------------------------------------------------- toggle switch
 
-/// ToggleSwitch: 40x20 DIP track, 12 DIP knob. WinUI jumps the knob to the
-/// other side with a zero-duration animation and only animates its size:
-/// 12 -> 14 DIP on hover and 17x14 while pressed, both over 83ms (`expand`).
+/// ToggleSwitch: the host can animate knob position independently of hover/press size.
 pub fn toggleSwitch(r: *draw.Renderer, th: *const Theme, rect: Rect, on: bool, state: Interact, expand: f32, u: f32) void {
     const p = &th.palette;
+    const metrics = anim.toggle;
     const track = Rect{
         .x = rect.x,
-        .y = rect.y + rect.h * 0.5 - px(10, u),
-        .w = px(40, u),
-        .h = px(20, u),
+        .y = rect.y + (rect.h - px(metrics.track_height, u)) / 2,
+        .w = px(metrics.track_width, u),
+        .h = px(metrics.track_height, u),
     };
     const radius = track.h * 0.5;
 
     const track_color = if (state.disabled)
         p.control_fill_disabled
     else if (on)
-        (if (state.hovered) p.accent_fill.withAlpha(0xE6) else p.accent_fill)
+        (if (state.hovered) p.accent_fill.withAlpha(tokens.accent_hover_alpha) else p.accent_fill)
     else if (state.pressed)
         p.control_fill_pressed
     else if (state.hovered)
@@ -443,17 +405,18 @@ pub fn toggleSwitch(r: *draw.Renderer, th: *const Theme, rect: Rect, on: bool, s
     const knob_color = if (state.disabled)
         theme_mod.color(p.text_disabled)
     else if (on)
-        (if (th.isDark()) Color.hex(0x000000) else Color.hex(0xFFFFFF))
+        theme_mod.color(p.text_on_accent)
     else
         theme_mod.color(p.text_secondary);
 
-    const rest = px(12, u);
-    const e = std.math.clamp(expand, 0.0, 1.0);
-    const knob_w = if (state.pressed) anim.lerp(rest, px(17, u), e) else anim.lerp(rest, px(14, u), e);
-    const knob_h = if (state.pressed) anim.lerp(rest, px(14, u), e) else knob_w;
+    const rest = px(metrics.knob_normal, u);
+    const e = std.math.clamp(expand, 0, 1);
+    const knob_w = anim.lerp(rest, px(if (state.pressed) metrics.knob_width_pressed else metrics.knob_hover, u), e);
+    const knob_h = anim.lerp(rest, px(if (state.pressed) metrics.knob_height_pressed else metrics.knob_hover, u), e);
     const off_x = track.x + px(3, u);
     const on_x = track.right() - knob_w - px(3, u);
-    const knob_x = if (on) on_x else off_x;
+    const position = std.math.clamp(state.toggle_fraction orelse (if (on) @as(f32, 1) else 0), 0, 1);
+    const knob_x = anim.lerp(off_x, on_x, position);
     draw.fillRound(
         r,
         .{ .x = knob_x, .y = track.y + (track.h - knob_h) * 0.5, .w = knob_w, .h = knob_h },
@@ -461,7 +424,7 @@ pub fn toggleSwitch(r: *draw.Renderer, th: *const Theme, rect: Rect, on: bool, s
         knob_color,
     );
 
-    if (state.focused) focusRing(r, th, track, radius);
+    if (state.focused and !state.disabled) focusRing(r, th, track, radius);
 }
 
 // ------------------------------------------------------ check box / radio dot
@@ -497,9 +460,9 @@ fn boxState(
         // AccentFillColorDefault, Secondary (0.9), Tertiary (0.8) for the
         // three rest states; the glyph dims while pressing.
         const fill = if (state.pressed)
-            p.accent_fill.withAlpha(0xCC)
+            p.accent_fill.withAlpha(tokens.accent_pressed_alpha)
         else if (state.hovered)
-            p.accent_fill.withAlpha(0xE6)
+            p.accent_fill.withAlpha(tokens.accent_hover_alpha)
         else
             p.accent_fill;
         return .{
@@ -567,54 +530,30 @@ pub fn radio(r: *draw.Renderer, th: *const Theme, rect: Rect, selected: bool, st
 
 // -------------------------------------------------------------------- combo box
 
-/// Closed ComboBox visual: a standard-height field with the selected text and
-/// a chevron at the right. (The popup flyout is painted by the shell with
-/// `card` + `flyout_stroke`; this paints only the control itself.)
-/// `chev_p` (0..1) is the flyout's open progress: the chevron flips 180° with
-/// it, and a pressed control dims its glyphs, like WinUI's pressed states.
+/// Closed ComboBox; use flyout to paint the option list separately.
+/// The chevron rotates with the host's open sample (0..1).
 pub fn comboBox(r: *draw.Renderer, th: *const Theme, rect: Rect, text: []const u8, placeholder: []const u8, state: TextBoxState, chev_p: f32, u: f32) void {
     const p = &th.palette;
     const radius = px(tokens.radii.control, u);
-
-    const fill = if (state.disabled)
-        p.control_fill_disabled
-    else if (state.pressed)
-        p.control_fill_pressed
-    else if (state.hovered)
-        p.control_fill_hover
-    else
-        p.control_fill;
+    const hover = state.hover_fraction orelse if (state.hovered) @as(f32, 1) else 0;
+    const press = state.press_fraction orelse if (state.pressed) @as(f32, 1) else 0;
+    const fill = if (state.disabled) p.control_fill_disabled else p.control_fill.mix(p.control_fill_hover, hover).mix(p.control_fill_pressed, press);
     draw.fillRound(r, rect, radius, theme_mod.color(fill));
-    // ControlElevationBorderBrush: the same raised rim as standard buttons.
     draw.strokeVerticalGradient(r, rect, radius, theme_mod.color(p.card_stroke_top), theme_mod.color(p.card_stroke_bottom), 1);
-    if (state.focused) focusRing(r, th, rect, radius);
+    if (state.focused and !state.disabled) focusRing(r, th, rect, radius);
 
-    // Drop-down glyph: ComboBoxDropDownGlyphForeground (TextFillColorSecondary).
-    // WinUI flips it 180° while the flyout opens; a pressed control dims it.
-    const glyph_rect = Rect{ .x = rect.right() - px(30, u), .y = rect.y, .w = px(20, u), .h = rect.h };
-    var chev_color = theme_mod.color(if (state.disabled) p.text_disabled else p.text_secondary);
-    if (state.pressed) chev_color = chev_color.withAlpha(chev_color.a * 0.5);
-    if (chev_p > 0.001) {
-        draw.rotateAround(r, glyph_rect.x + glyph_rect.w * 0.5, glyph_rect.y + glyph_rect.h * 0.5, 180.0 * chev_p);
-        glyph(r, glyph_rect, "\u{e70d}", px(12, u), chev_color);
-        draw.resetTransform(r);
-    } else {
-        glyph(r, glyph_rect, "\u{e70d}", px(12, u), chev_color);
+    const glyph_rect = Rect{ .x = rect.right() - 30 * u, .y = rect.y, .w = 20 * u, .h = rect.h };
+    const glyph_color = if (state.disabled) p.text_disabled else if (state.pressed) p.text_tertiary else p.text_secondary;
+    const angle = 180 * std.math.clamp(chev_p, 0, 1);
+    if (rect.w >= 30 * u) {
+        if (angle != 0) draw.rotateAround(r, glyph_rect.x + glyph_rect.w / 2, glyph_rect.y + glyph_rect.h / 2, angle);
+        defer if (angle != 0) draw.resetTransform(r);
+        glyph(r, glyph_rect, "\u{e70d}", 12 * u, theme_mod.color(glyph_color));
     }
 
-    var text_color = theme_mod.color(if (state.disabled) p.text_disabled else p.text_primary);
-    if (state.pressed) text_color = text_color.withAlpha(text_color.a * 0.5);
-    const text_rect = Rect{
-        .x = rect.x + px(12, u),
-        .y = rect.y,
-        .w = rect.w - px(44, u),
-        .h = rect.h,
-    };
-    if (text.len == 0) {
-        label(r, th, text_rect, placeholder, tokens.typography.body, theme_mod.color(p.text_tertiary), u, .left);
-    } else {
-        label(r, th, text_rect, text, tokens.typography.body, text_color, u, .left);
-    }
+    const foreground = if (state.disabled) p.text_disabled else if (text.len == 0 or state.pressed) p.text_secondary else p.text_primary;
+    const text_rect = Rect{ .x = rect.x + 12 * u, .y = rect.y, .w = rect.w - 44 * u, .h = rect.h };
+    if (text_rect.w > 0) label(r, th, text_rect, if (text.len == 0) placeholder else text, tokens.typography.body, theme_mod.color(foreground), u, .left);
 }
 
 // ---------------------------------------------------------------------- slider
@@ -638,9 +577,9 @@ pub fn slider(r: *draw.Renderer, th: *const Theme, rect: Rect, fraction: f32, st
     const value_fill = if (state.disabled)
         p.accent_fill_disabled
     else if (state.pressed)
-        p.accent_fill.withAlpha(0xCC)
+        p.accent_fill.withAlpha(tokens.accent_pressed_alpha)
     else if (state.hovered)
-        p.accent_fill.withAlpha(0xE6)
+        p.accent_fill.withAlpha(tokens.accent_hover_alpha)
     else
         p.accent_fill;
     if (ratio > 0) {
@@ -740,34 +679,19 @@ pub fn infoBar(r: *draw.Renderer, th: *const Theme, rect: Rect, kind: InfoKind, 
     const p = &th.palette;
     const radius = px(tokens.radii.control, u);
 
-    const kind_color = switch (kind) {
-        .info => p.attention,
-        .success => p.success,
-        .warning => p.caution,
-        .failure => p.critical,
+    const severity: struct { color: tokens.Rgba, icon: []const u8 } = switch (kind) {
+        .info => .{ .color = p.attention, .icon = "\u{e946}" },
+        .success => .{ .color = p.success, .icon = "\u{e73e}" },
+        .warning => .{ .color = p.caution, .icon = "\u{e7ba}" },
+        .failure => .{ .color = p.critical, .icon = "\u{ea39}" },
     };
+    draw.fillRound(r, rect, radius, theme_mod.color(severity.color.withAlpha(if (th.isDark()) 0x1A else 0x14)));
+    draw.strokeRound(r, rect, radius, theme_mod.color(severity.color.withAlpha(0x40)), 1);
 
-    draw.fillRound(r, rect, radius, theme_mod.color(kind_color.withAlpha(if (th.isDark()) 0x1A else 0x14)));
-    draw.strokeRound(r, rect, radius, theme_mod.color(kind_color.withAlpha(0x40)), 1);
-
-    // 3px severity stripe on the leading edge.
-    draw.fillRound(
-        r,
-        .{ .x = rect.x + px(1, u), .y = rect.y + px(6, u), .w = px(3, u), .h = rect.h - px(12, u) },
-        px(1.5, u),
-        theme_mod.color(kind_color),
-    );
-
-    label(
-        r,
-        th,
-        .{ .x = rect.x + px(14, u), .y = rect.y, .w = rect.w - px(24, u), .h = rect.h },
-        text,
-        tokens.typography.body,
-        theme_mod.color(p.text_primary),
-        u,
-        .left,
-    );
+    if (rect.w < 40 * u) return;
+    glyph(r, .{ .x = rect.x + 12 * u, .y = rect.y, .w = 16 * u, .h = rect.h }, severity.icon, 16 * u, theme_mod.color(severity.color));
+    const message = Rect{ .x = rect.x + 36 * u, .y = rect.y, .w = @max(0, rect.w - 48 * u), .h = rect.h };
+    if (message.w > 0) label(r, th, message, text, tokens.typography.body, theme_mod.color(p.text_primary), u, .left);
 }
 
 // ------------------------------------------------------------------ list row
@@ -969,4 +893,100 @@ pub fn radioRow(r: *draw.Renderer, th: *const Theme, row: Rect, choices: []Radio
         label(r, th, text_box, choice.label, tokens.typography.body, theme_mod.color(tint), u, .left);
         x = choice.rect.right() + spacing;
     }
+}
+
+test "text box focus underline begins at the horizontal center" {
+    const render_test = @import("win32").renderer_test;
+    const width = 128;
+    const height = 48;
+    const surface = try render_test.initSurface(width, height);
+    defer render_test.deinitSurface(surface);
+    const bounds: Rect = .{ .x = 0, .y = 0, .w = width, .h = height };
+    var r = try draw.initOffscreen(surface.device, surface.context, surface.image, bounds);
+    defer draw.deinit(&r);
+    const th = theme_mod.resolve(.dark, .dark, tokens.Accent.fromBase(tokens.default_accent));
+    const box: Rect = .{ .x = 8, .y = 8, .w = 112, .h = 32 };
+    try draw.begin(&r, Color.hex(0x202020));
+    textBox(&r, &th, box, "", "", 0, .{ .focused = true, .focus_p = 0.25 }, 1);
+    try draw.end(&r);
+    var pixels: [height * width][4]u8 = undefined;
+    try render_test.readSurface(surface, &pixels);
+    const row = pixels[38 * width ..][0..width];
+    try testing.expectEqual(row[24], row[103]);
+    try testing.expect(!std.mem.eql(u8, &row[63], &row[24]));
+}
+
+test "button hover samples blend and press samples shrink around the center" {
+    const render_test = @import("win32").renderer_test;
+    const width = 192;
+    const height = 160;
+    const surface = try render_test.initSurface(width, height);
+    defer render_test.deinitSurface(surface);
+    const bounds: Rect = .{ .x = 0, .y = 0, .w = width, .h = height };
+    var r = try draw.initOffscreen(surface.device, surface.context, surface.image, bounds);
+    defer draw.deinit(&r);
+    const th = theme_mod.resolve(.dark, .dark, tokens.Accent.fromBase(tokens.default_accent));
+    try draw.begin(&r, Color.hex(0x202020));
+    const samples: [4]Interact = .{ .{}, .{ .hovered = true, .hover_fraction = 0.5 }, .{ .hovered = true }, .{ .press_fraction = 1, .icon = "\u{e710}" } };
+    for (samples, 0..) |state, i| {
+        const rect: Rect = .{ .x = 8, .y = @floatFromInt(i * 40 + 4), .w = 176, .h = 32 };
+        button(&r, &th, rect, if (i == 3) "Add" else "", .accent, state, 1);
+    }
+    try draw.end(&r);
+    var pixels: [height * width][4]u8 = undefined;
+    try render_test.readSurface(surface, &pixels);
+    const normal = pixels[20 * width + 32][0];
+    const half = pixels[60 * width + 32][0];
+    const hovered = pixels[100 * width + 32][0];
+    try testing.expect(normal > half and half > hovered);
+    const pressed = pixels[140 * width ..][0..width];
+    try testing.expectEqual(pressed[0], pressed[8]);
+    try testing.expectEqual(pressed[0], pressed[183]);
+    try testing.expect(!std.mem.eql(u8, &pressed[10], &pressed[0]));
+    try testing.expectEqual(pressed[10], pressed[181]);
+}
+
+test "toggle samples move the knob between its legacy endpoints" {
+    const render_test = @import("win32").renderer_test;
+    const width = 64;
+    const height = 80;
+    const surface = try render_test.initSurface(width, height);
+    defer render_test.deinitSurface(surface);
+    const bounds: Rect = .{ .x = 0, .y = 0, .w = width, .h = height };
+    var r = try draw.initOffscreen(surface.device, surface.context, surface.image, bounds);
+    defer draw.deinit(&r);
+    const th = theme_mod.resolve(.dark, .dark, tokens.Accent.fromBase(tokens.default_accent));
+    try draw.begin(&r, Color.hex(0x202020));
+    const samples: [3]?f32 = .{ null, 0.5, 1 };
+    for (samples, 0..) |position, i| {
+        const rect: Rect = .{ .x = 8, .y = @floatFromInt(i * 24 + 4), .w = 40, .h = 24 };
+        toggleSwitch(&r, &th, rect, false, .{ .toggle_fraction = position }, 0, 1);
+    }
+    try draw.end(&r);
+    var pixels: [height * width][4]u8 = undefined;
+    try render_test.readSurface(surface, &pixels);
+    for ([_]usize{ 17, 28, 39 }, 0..) |x, i| {
+        const row = pixels[(16 + i * 24) * width ..][0..width];
+        try testing.expect(row[x][0] > row[10][0]);
+    }
+}
+
+test "a short button leaves the icon its full vertical drawing area" {
+    const render_test = @import("win32").renderer_test;
+    const width = 64;
+    const height = 64;
+    const surface = try render_test.initSurface(width, height);
+    defer render_test.deinitSurface(surface);
+    const bounds: Rect = .{ .x = 0, .y = 0, .w = width, .h = height };
+    var r = try draw.initOffscreen(surface.device, surface.context, surface.image, bounds);
+    defer draw.deinit(&r);
+    const th = theme_mod.resolve(.dark, .dark, tokens.Accent.fromBase(tokens.default_accent));
+    const icon = "\u{e710}";
+    try draw.begin(&r, Color.hex(0x202020));
+    button(&r, &th, .{ .x = 8, .y = 4, .w = 48, .h = 24 }, "", .subtle, .{ .icon = icon }, 1);
+    glyph(&r, .{ .x = 24, .y = 36, .w = 16, .h = 24 }, icon, 16, theme_mod.color(th.palette.text_primary));
+    try draw.end(&r);
+    var pixels: [height * width][4]u8 = undefined;
+    try render_test.readSurface(surface, &pixels);
+    try testing.expectEqualSlices([4]u8, pixels[36 * width ..][0 .. 24 * width], pixels[4 * width ..][0 .. 24 * width]);
 }
