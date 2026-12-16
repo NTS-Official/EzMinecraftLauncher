@@ -121,6 +121,19 @@ version = "1.0.0"
         [elements.settings.nav_style]
         typeof = "settings.nav_style"
 
+        [elements.settings.after_launch]
+        type = "string"
+        allowedvalues = ["keep", "tray", "hide"]
+
+        [elements.settings.follow_accent]
+        type = "boolean"
+
+        [elements.settings.forward_log]
+        type = "boolean"
+
+        [elements.settings.mirror_base]
+        type = "string"
+
         [elements.settings.element_sound]
         type = "boolean"
 

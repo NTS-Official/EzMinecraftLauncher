@@ -54,6 +54,11 @@ pub const default_max_bytes: usize = 2 * 1024 * 1024;
 pub const default_keep_files: usize = 5;
 const line_capacity = 2048;
 
+/// Game output is explicitly opted in and independent of the launcher severity threshold.
+pub fn forwardGame(logger: *Logger, level: Level, message: []const u8) void {
+    logger.emit(level, "game", message);
+}
+
 pub const Logger = struct {
     allocator: std.mem.Allocator,
     mutex: core_io.Mutex = .{},
@@ -144,7 +149,10 @@ pub const Logger = struct {
         comptime fmt: []const u8,
         args: anytype,
     ) void {
-        if (@backingInt(level) < @backingInt(self.min_level)) return;
+        self.mutex.lock();
+        const enabled = @backingInt(level) >= @backingInt(self.min_level);
+        self.mutex.unlock();
+        if (!enabled) return;
 
         var message_buf: [line_capacity]u8 = undefined;
         const message = std.fmt.bufPrint(&message_buf, fmt, args) catch blk: {
@@ -152,6 +160,10 @@ pub const Logger = struct {
             break :blk message_buf[0 .. line_capacity - 4];
         };
 
+        self.emit(level, scope, message);
+    }
+
+    fn emit(self: *Logger, level: Level, scope: []const u8, message: []const u8) void {
         const now = std.Io.Clock.real.now(core_io.get()).toMilliseconds();
         var line_buf: [line_capacity + 128]u8 = undefined;
         const line = formatLine(&line_buf, now, level, scope, message);
@@ -430,6 +442,17 @@ test "logger writes lines, filters by level and notifies listeners" {
     defer a.free(data);
     try testing.expect(std.mem.indexOf(u8, data, "INFO  [test] visible 2") != null);
     try testing.expect(std.mem.indexOf(u8, data, "invisible 1") == null);
+}
+
+test "game forwarding reaches listeners even at the release WARN threshold with disk logging off" {
+    var logger: Logger = .{ .allocator = testing.allocator, .dir = "", .path = "", .min_level = .warn, .disabled = true };
+    defer logger.deinit();
+    var collector = Collector{};
+    try logger.addListener(.{ .ctx = &collector, .on_record = Collector.onRecord });
+    logger.log(.info, "ui", "filtered", .{});
+    forwardGame(&logger, .info, "stdout");
+    try testing.expectEqual(1, collector.lines);
+    try testing.expectEqualStrings("stdout", collector.last_message[0..collector.last_len]);
 }
 
 test "rotation keeps the previous file as launcher.1.log" {

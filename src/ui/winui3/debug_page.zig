@@ -5,6 +5,7 @@ const model = @import("model.zig");
 const ctl = @import("components.zig");
 const layout = @import("layout.zig");
 const l10n = @import("l10n.zig");
+const diagnostics = @import("emcl").pipeline.diagnostics;
 const logging = @import("emcl").logging;
 const draw = ui.draw;
 const widgets = ui.widgets;
@@ -56,7 +57,7 @@ fn sections(app: *const App, area: Rect) Sections {
     const forwarding = row(area, if (have_instance) pitch else 0, settings);
     const level = row(area, forwarding.bottom() - area.y + space, settings);
     const log = row(area, level.bottom() - area.y + space, log_card_height * u);
-    const dumps = row(area, log.bottom() - area.y + space, 160 * u);
+    const dumps = row(area, log.bottom() - area.y + space, 218 * u);
     const mft = row(area, dumps.bottom() - area.y + space, 118 * u);
     const defaults = row(area, mft.bottom() - area.y + space, settings);
     const open_height = (default_fields_height + setting_pitch + java_card_height) * u;
@@ -92,14 +93,13 @@ pub fn paint(app: *model.App, area: ui.draw.Rect) void {
         });
         ctl.input(app, slot, .instance_jvm, text(lang, .placeholder_inst_jvm));
     }
-    const forward = ctl.card(app, section.forwarding, .{
+    const forwarding = ctl.card(app, section.forwarding, .{
         .icon = "\u{e8bd}",
         .title = text(lang, .forward_log),
-        .subtitle = text(lang, .off_label),
+        .subtitle = text(app.lang, .diag_next_launch),
         .width = 40 * u,
     });
-    widgets.toggleSwitch(&app.renderer, &app.theme, forward, false, .{ .disabled = true }, 0, u);
-    ctl.pushHit(app, section.forwarding, .{ .placeholder = .forward_pending });
+    ctl.toggle(app, forwarding, .forward_log);
 
     const level = ctl.card(app, section.log_level, .{
         .icon = "\u{e756}",
@@ -165,12 +165,17 @@ fn readVisibleLogs(app: *App, displayed: layout.Visible) VisibleLogs {
 fn paintLogToolbar(app: *App, inner: Rect) void {
     const u = app.scale;
     const toolbar = row(inner, 30 * u, control_height * u);
-    const copy = right(toolbar, @min(108 * u, inner.w * 0.30), toolbar.h);
-    const clear_w = @min(82 * u, inner.w * 0.23);
-    const clear = box(copy.x - gap * u - clear_w, copy.y, clear_w, copy.h);
-    const auto = layout.left(toolbar, @min(156 * u, clear.x - toolbar.x - gap * u), toolbar.h);
-    ctl.label(app, layout.left(auto, auto.w - 47 * u, auto.h), text(app.lang, .label_autoscroll), font.caption, .secondary, .left);
+    const save = right(toolbar, @min(control_height * u, toolbar.w / 5), toolbar.h);
+    const spacing = @min(gap * u, toolbar.w / 32);
+    const budget = @max(0, toolbar.w - save.w - 40 * u - 3 * spacing);
+    const copy_w = @min(108 * u, budget * 0.56);
+    const copy = box(save.x - spacing - copy_w, toolbar.y, copy_w, toolbar.h);
+    const clear_w = @min(82 * u, budget - copy_w);
+    const clear = box(copy.x - spacing - clear_w, toolbar.y, clear_w, toolbar.h);
+    const auto = layout.left(toolbar, @min(156 * u, clear.x - toolbar.x - spacing), toolbar.h);
+    if (auto.w >= 118 * u) ctl.label(app, layout.left(auto, auto.w - 47 * u, auto.h), text(app.lang, .label_autoscroll), font.caption, .secondary, .left);
     ctl.toggle(app, auto, .autoscroll);
+    ctl.button(app, save, .{ .icon = "\u{e74e}", .hit = .log_export });
     ctl.button(app, clear, .{ .text = text(app.lang, .btn_clear), .hit = .log_clear });
     ctl.button(app, copy, .{ .text = text(app.lang, .copy_all), .hit = .log_copy });
 
@@ -235,17 +240,58 @@ fn paintLogs(app: *App, area: Rect) void {
     ctl.scrollBar(app, .list, well.inset(4 * u), ui.frame.rows(logs.first, log_rows, logs.total));
 }
 
+pub fn start(app: *App, kind: diagnostics.Kind) void {
+    if (app.diagnostic.worker != null) return;
+    diagnostics.start(&app.diagnostic, &app.progress, app.launcher_dir, kind) catch |err| {
+        app.diagnostic.status = if (err == error.GameUnavailable) .stopped else .failed;
+        app.logger.log(.err, "diagnostics", "{s}", .{@errorName(err)});
+    };
+    app.dirty = true;
+}
+
+pub fn collect(app: *App) void {
+    if (diagnostics.collect(&app.diagnostic)) {
+        if (app.diagnostic.status == .saved) app.logger.log(.info, "diagnostics", "{s}/diagnostics/{s}", .{ app.launcher_dir, std.mem.sliceTo(&app.diagnostic.status.saved, 0) });
+        app.dirty = true;
+    }
+    if (app.diagnostic.status == .confirm and app.game_pid == 0) app.diagnostic.status = .idle;
+}
+
+pub fn shutdown(app: *App) void {
+    diagnostics.shutdown(&app.diagnostic);
+}
+
 fn paintDumps(app: *App, area: Rect) void {
     const u = app.scale;
+    const status = &app.diagnostic.status;
+    const available = app.game_pid != 0 and app.diagnostic.worker == null;
     widgets.card(&app.renderer, &app.theme, area, u, false);
     const inner = area.inset(12 * u);
     ctl.label(app, row(inner, 0, 24 * u), text(app.lang, .diagnostics), font.body_strong, .primary, .left);
-    for ([_]l10n.Key{ .thread_dump, .heap_dump, .process_snapshot }, 0..) |key, i| {
+    for ([_]l10n.Key{ .thread_dump, .heap_dump, .process_snapshot }, [_]diagnostics.Kind{ .threads, .heap, .resources }, 0..) |key, kind, i| {
         const action = row(inner, (30 + @as(f32, @floatFromInt(i)) * 36) * u, control_height * u);
-        const button = right(action, @min(88 * u, action.w * 0.30), action.h);
-        ctl.label(app, layout.left(action, action.w - button.w - 8 * u, action.h), text(app.lang, key), font.caption, .primary, .left);
-        // Distinct hits keep focus and hover on one button; all three share the same unavailable notice.
-        ctl.button(app, button, .{ .text = text(app.lang, .generate), .hit = .{ .placeholder = key } });
+        const button = right(action, @min(104 * u, action.w * 0.35), action.h);
+        const title = text(app.lang, key);
+        ctl.label(app, layout.left(action, action.w - button.w - 8 * u, action.h), title, font.caption, .primary, .left);
+        const caption = if (kind == .heap and status.* == .confirm) text(app.lang, .diag_confirm_dump) else text(app.lang, .generate);
+        ctl.button(app, button, .{ .text = caption, .hit = if (available) .{ .diagnostic = kind } else null });
+    }
+    var buf: [256]u8 = undefined;
+    const line: []const u8 = switch (status.*) {
+        .idle, .stopped => if (available) text(app.lang, .diag_game_only) else text(app.lang, .diag_start_game),
+        .working => text(app.lang, .diag_reading),
+        .confirm => text(app.lang, .diag_warning),
+        .saved => |*name| std.mem.print(&buf, "{s} diagnostics/{s}", .{ text(app.lang, .diag_saved), std.mem.sliceTo(name, 0) }) catch return,
+        .no_tool => text(app.lang, .diag_no_tool),
+        .unsupported => text(app.lang, .diag_unsupported),
+        .space => text(app.lang, .diag_space),
+        .failed => text(app.lang, .diag_failed),
+    };
+    ctl.label(app, row(inner, 142 * u, 24 * u), line, font.caption, .secondary, .left);
+    if (status.* == .confirm) {
+        const space = status.confirm;
+        const details = std.mem.print(&buf, "{s} {d} MiB · {s} {d} MiB", .{ text(app.lang, .diag_reserve), @divCeil(space.required, 1048576), text(app.lang, .diag_free), space.available / 1048576 }) catch return;
+        ctl.label(app, row(inner, 168 * u, 24 * u), details, font.caption, .secondary, .left);
     }
 }
 

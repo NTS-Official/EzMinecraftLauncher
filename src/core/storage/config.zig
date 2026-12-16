@@ -49,7 +49,23 @@ pub const Properties = struct {
     schema_version: u4 = schema_version,
 };
 
+pub const AfterLaunch = enum { keep, tray, hide };
+
+/// Empty selects official downloads. Mirror bases cannot contain credentials or parameters.
+pub fn validMirror(base: []const u8) bool {
+    if (base.len == 0) return true;
+    if (base.len > 256 or !std.mem.startsWith(u8, base, "https://")) return false;
+    for (base) |byte| if (byte <= 32 or byte >= 127 or byte == '\\') return false;
+    const uri = std.Uri.parse(base) catch return false;
+    const host = uri.host orelse return false;
+    return !host.isEmpty() and uri.user == null and uri.password == null and uri.query == null and uri.fragment == null;
+}
+
 pub const Settings = struct {
+    after_launch: AfterLaunch = .keep,
+    follow_accent: bool = true,
+    forward_log: bool = false,
+    mirror_base: []const u8 = "",
     theme: Theme = .system,
     nav_style: NavStyle = .left,
     element_sound: bool = false,
@@ -148,6 +164,7 @@ pub const Config = struct {
 
     /// Free every owned string. Safe on a zeroed/`defaults`-built value.
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
+        allocator.free(self.settings.mirror_base);
         freeList(allocator, self.auth.offline_usernames);
         allocator.free(self.auth.selected_offline_username);
         freeList(allocator, self.jvm.paths);
@@ -284,6 +301,8 @@ pub fn parseInto(allocator: std.mem.Allocator, text: []const u8) !Config {
         .properties = parsed.value.properties,
         .settings = parsed.value.settings,
     };
+    const mirror = parsed.value.settings.mirror_base;
+    config.settings.mirror_base = if (validMirror(mirror)) try allocator.dupe(u8, mirror) else "";
     errdefer config.deinit(allocator);
 
     config.auth = .{
@@ -373,10 +392,18 @@ fn freeList(allocator: std.mem.Allocator, items: []const []const u8) void {
 }
 
 fn dupeList(allocator: std.mem.Allocator, items: []const []const u8) ![]const []const u8 {
-    const copy = try allocator.alloc([]const u8, items.len);
-    errdefer allocator.free(copy);
-    for (items, 0..) |item, i| copy[i] = try allocator.dupe(u8, item);
-    return copy;
+    // Legacy TOML templates put an empty sentinel in account, Java and directory lists.
+    var copy: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (copy.items) |item| allocator.free(item);
+        copy.deinit(allocator);
+    }
+    try copy.ensureTotalCapacity(allocator, items.len);
+    for (items) |item| {
+        if (std.mem.trim(u8, item, &std.ascii.whitespace).len == 0) continue;
+        copy.appendAssumeCapacity(try allocator.dupe(u8, item));
+    }
+    return copy.toOwnedSlice(allocator);
 }
 
 // ------------------------------------------------------------ toml emitter
@@ -428,6 +455,10 @@ fn emit(writer: *std.Io.Writer, config: Config) !void {
     try writeTomlString(writer, @tagName(config.settings.theme));
     try writer.print("\nnav_style = ", .{});
     try writeTomlString(writer, @tagName(config.settings.nav_style));
+    try writer.print("\nafter_launch = ", .{});
+    try writeTomlString(writer, @tagName(config.settings.after_launch));
+    try writer.print("\nfollow_accent = {}\nforward_log = {}\nmirror_base = ", .{ config.settings.follow_accent, config.settings.forward_log });
+    try writeTomlString(writer, config.settings.mirror_base);
     try writer.print("\nelement_sound = {}\ndpi_awareness = {}\nlog = {}\nlog_level = ", .{
         config.settings.element_sound,
         config.settings.dpi_awareness,
@@ -564,6 +595,10 @@ test "save then load round-trips values" {
     original.settings.theme = .dark;
     original.settings.nav_style = .top;
     original.settings.element_sound = true;
+    original.settings.follow_accent = false;
+    original.settings.forward_log = true;
+    original.settings.after_launch = .tray;
+    original.settings.mirror_base = try std.testing.allocator.dupe(u8, "https://example.org/game/");
     original.settings.dpi_awareness = false;
     original.settings.log = false;
     original.settings.log_level = .ERROR;
@@ -585,6 +620,9 @@ test "save then load round-trips values" {
     try testing.expectEqual(Theme.dark, loaded.settings.theme);
     try testing.expectEqual(NavStyle.top, loaded.settings.nav_style);
     try testing.expect(loaded.settings.element_sound);
+    try testing.expect(!loaded.settings.follow_accent and loaded.settings.forward_log);
+    try testing.expectEqual(AfterLaunch.tray, loaded.settings.after_launch);
+    try testing.expectEqualStrings("https://example.org/game/", loaded.settings.mirror_base);
     try testing.expect(!loaded.settings.dpi_awareness);
     try testing.expectEqual(Language.en_us, loaded.properties.language);
     try testing.expect(!loaded.settings.log);
@@ -757,4 +795,16 @@ test "selected directory outside the list falls back to the primary root" {
     defer config.deinit(a);
 
     try testing.expectEqualStrings("", config.instances.selected);
+}
+
+test "download mirror rejects ambiguous, insecure and credential-bearing bases" {
+    for ([_][]const u8{ "http://example.org", "https://", "https://x@y", "https://x/?q", "https://x/#frag", "https://a b" }) |url| try std.testing.expect(!validMirror(url));
+    try std.testing.expect(validMirror(""));
+}
+
+test "legacy empty account placeholders never become selectable rows" {
+    var config = try parseInto(testing.allocator, "[auth]\noffline_usernames = [\"\", \"Alex\", \" \"]\n");
+    defer config.deinit(testing.allocator);
+    try testing.expectEqual(1, config.auth.offline_usernames.len);
+    try testing.expectEqualStrings("Alex", config.auth.offline_usernames[0]);
 }

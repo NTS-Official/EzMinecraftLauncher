@@ -327,10 +327,10 @@ test "WARP usual size paints all instance tabs, local versions, accounts and cli
             .{ .page = .instances, .tab = 2, .visible = &.{.{ .hit = .{ .folder = .mods } }} },
             .{ .page = .instances, .tab = 3, .visible = &.{.{ .hit = .{ .folder = .saves } }} },
             .{ .page = .instances, .tab = 4, .visible = &.{.{ .hit = .{ .folder = .instance }, .count = 2 }} },
-            .{ .page = .versions, .tab = 1, .visible = &.{ .{ .hit = .{ .version_verify = 0 } }, .{ .hit = .{ .version_launch = 1 } } } },
-            .{ .page = .accounts, .visible = &.{ .{ .hit = .{ .rename_account = 0 } }, .{ .hit = .{ .delete_account = 1 } } } },
-            .{ .page = .logs, .visible = &.{ .{ .hit = .log_clear }, .{ .hit = .log_copy }, .{ .hit = .{ .scroll_bar = .list } } } },
-            .{ .page = .about, .visible = &.{.{ .hit = .{ .placeholder = .update_pending } }} },
+            .{ .page = .versions, .tab = 1, .visible = &.{ .{ .hit = .import_folder }, .{ .hit = .{ .version_verify = 0 } }, .{ .hit = .{ .version_launch = 1 } } } },
+            .{ .page = .accounts, .visible = &.{ .{ .hit = .{ .select_account = 1 } }, .{ .hit = .{ .rename_account = 0 } }, .{ .hit = .{ .delete_account = 1 } } } },
+            .{ .page = .logs, .visible = &.{ .{ .hit = .forward_log }, .{ .hit = .log_export }, .{ .hit = .log_clear }, .{ .hit = .log_copy }, .{ .hit = .{ .scroll_bar = .list } } } },
+            .{ .page = .about, .visible = &.{.{ .hit = .{ .folder = .data } }} },
             .{ .page = .settings, .visible = &.{.{ .hit = .{ .combo = .nav_style } }} },
         },
     });
@@ -475,7 +475,7 @@ test "WARP maximized 4K client keeps launch and settings actions in bounds" {
         .window = .maximized,
         .views = &.{
             .{ .page = .home, .visible = &.{ .{ .hit = .launch }, .{ .hit = .{ .combo = .account } } }, .absent = &.{.get_version} },
-            .{ .page = .settings, .visible = &.{ .{ .hit = .{ .combo = .language } }, .{ .hit = .element_sound }, .{ .hit = .{ .folder = .data } } } },
+            .{ .page = .settings, .visible = &.{ .{ .hit = .{ .combo = .language } }, .{ .hit = .element_sound }, .{ .hit = .forward_log }, .{ .hit = .{ .field = .parallel_downloads } }, .{ .hit = .{ .field = .mirror_base } }, .{ .hit = .{ .combo = .behavior } }, .{ .hit = .{ .folder = .data } } } },
         },
     });
 }

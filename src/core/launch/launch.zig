@@ -77,20 +77,29 @@ pub fn build(
 
 /// Starts the game process and returns immediately.
 ///
-/// The launcher stays open so the log pane keeps working; callers are expected
-/// to have redirected stdio to a file if they want to show it.
+/// CLI launches discard game stdio. Use spawnGame for monitored output.
 pub fn spawn(
     allocator: std.mem.Allocator,
     argv: []const []const u8,
     cwd: []const u8,
 ) !std.process.Child {
     _ = allocator; // SpawnOptions borrows the argv and cwd slices for the call.
+    return spawnGame(argv, cwd, .ignore);
+}
+
+pub const Output = enum { ignore, forward };
+
+pub fn spawnGame(argv: []const []const u8, cwd: []const u8, output: Output) !std.process.Child {
+    const stream: std.process.SpawnOptions.StdIo = switch (output) {
+        .ignore => .ignore,
+        .forward => .pipe,
+    };
     return std.process.spawn(core_io.get(), .{
         .argv = argv,
         .cwd = .{ .path = cwd },
         .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
+        .stdout = stream,
+        .stderr = stream,
         .create_no_window = true,
     });
 }
@@ -98,7 +107,7 @@ pub fn spawn(
 /// `std.process.Child.id` is a Windows process HANDLE, not a pid, so callers
 /// must ask the kernel while the child is still running.
 pub fn processId(child: *const std.process.Child) u32 {
-    if (@import("builtin").os.tag != .windows) return 0;
+    if (@import("builtin").target.os.tag != .windows) return 0;
     const handle = child.id orelse return 0;
     return GetProcessId(handle);
 }

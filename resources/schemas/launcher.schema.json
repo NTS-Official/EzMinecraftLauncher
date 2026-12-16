@@ -62,6 +62,10 @@
           "enum": ["left", "top"],
           "default": "left"
         },
+        "after_launch": { "type": "string", "enum": ["keep", "tray", "hide"], "default": "keep" },
+        "follow_accent": { "type": "boolean", "default": true },
+        "forward_log": { "type": "boolean", "default": false },
+        "mirror_base": { "type": "string", "maxLength": 256, "default": "" },
         "element_sound": {
           "description": "启用交互音效。",
           "type": "boolean",

@@ -8,7 +8,7 @@ Windows 基岩版可从[命令行](#命令行)查看和启动当前用户已安�
 
 Java 版支持离线账户、原版 1.0～26.x 正式版的安装与启动、实例（隔离存档目录、独立内存/JVM 参数/Java 路径）、
 本机 Java 运行时枚举与手动选择（含 NTFS MFT 深度搜索）、按需下载 Mojang 运行时、
-设置持久化、结构化日志与诊断导出。
+[外部目录关联、存档备份、日志转发和游戏诊断](ui/shell.md)。
 
 ## 构建与运行
 
@@ -166,7 +166,7 @@ Windows 界面依赖方向：`app → winui → fluent → win32`。`winui` 另�
 | `schemas/launcher.schema.toml` / `launcher.schema.json` | launcher.toml 的模式定义与编辑器校验 |
 | `schemas/i18n.schema.json` | 文案键清单的编辑器校验 |
 | `schemas/updates.schema.json` | `updates.json`（更新检查清单）的结构定义 |
-| `examples/launcher.toml` | launcher.toml 示例 |
+| `examples/launcher_debug.toml`、`examples/launcher_release.toml` | launcher.toml 示例 |
 
 `updates.json` 是启动器检查更新用的清单，发布时托管在更新源上，
 结构与 `schemas/updates.schema.json` 对应：`latest`（最新版）、

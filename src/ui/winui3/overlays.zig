@@ -18,7 +18,8 @@ const nowMs = binding.nowMs;
 const notify = binding.notify;
 const report = binding.report;
 const text = l10n.text;
-const resolutions = [_][]const u8{ "1280 × 720", "1920 × 1080" };
+const resolutions = [_][2]u16{ .{ 854, 480 }, .{ 1280, 720 }, .{ 1600, 900 }, .{ 1920, 1080 }, .{ 2560, 1440 }, .{ 3840, 2160 } };
+const clipboard = @import("clipboard.zig");
 const languages = [_]mcl.config.Language{ .system, .zh_cn, .en_us };
 const keys = struct {
     const language = [_]l10n.Key{ .lang_system, .lang_zh, .lang_en };
@@ -26,9 +27,15 @@ const keys = struct {
     const behavior = [_]l10n.Key{ .keep_window, .minimize_tray, .hide_window };
     const nav_style = [_]l10n.Key{ .nav_style_left, .nav_style_top };
     const log_level = model.levels;
-    const overflow = [_]l10n.Key{ .copy_instance, .btn_set_default, .import_settings, .delete_instance };
+    const overflow = [_]l10n.Key{ .copy_instance, .btn_set_default, .import_settings, .export_settings, .delete_instance };
+    const external = overflow[0..4].* ++ [_]l10n.Key{ .relink_instance, .unlink_instance };
     const option_menu = [_]l10n.Key{ .copy_option, .reset_option };
 };
+
+fn overflowKeys(app: *const App) []const l10n.Key {
+    const inst = model.selected(app) orelse return &keys.overflow;
+    return if (inst.external_path != null) &keys.external else &keys.overflow;
+}
 
 pub fn focus(app: *App, field: model.Focus) void {
     const changed = app.focus != field;
@@ -56,7 +63,8 @@ pub fn count(app: *const App) usize {
         .account => app.config.auth.offline_usernames.len + 1,
         .java, .instance_java => app.runtimes.len + 1,
         .version => app.version_ids.items.len + 1,
-        .resolution => resolutions.len + 1,
+        .overflow => overflowKeys(app).len,
+        .resolution => resolutions.len + 2,
         inline else => |key| @field(keys, @tagName(key)).len,
     };
 }
@@ -85,7 +93,12 @@ fn selectedIndex(app: *const App) ?usize {
         },
         .version => indexOf(app.version_ids.items, app.version.slice()),
         .log_level => app.log_level,
-        .resolution, .behavior => 0,
+        .behavior => @backingInt(app.config.settings.after_launch),
+        .resolution => blk: {
+            const size = (model.selected(app) orelse return null).resolution orelse break :blk 0;
+            for (resolutions, 1..) |preset, i| if (std.meta.eql(size, preset)) break :blk i;
+            break :blk resolutions.len + 1;
+        },
         .none, .nav_more, .overflow, .option_menu => null,
     };
 }
@@ -96,7 +109,13 @@ fn optionText(app: *App, i: usize) []const u8 {
         .instance, .target => if (i < app.instances.len) app.instances[i].name else text(app.lang, .add_version),
         .account => if (i < app.config.auth.offline_usernames.len) app.config.auth.offline_usernames[i] else text(app.lang, .manage_accounts),
         .version => if (i < app.version_ids.items.len) app.version_ids.items[i] else text(app.lang, .add_version),
-        .resolution => if (i == 0) text(app.lang, .badge_default) else resolutions[i - 1],
+        .overflow => text(app.lang, overflowKeys(app)[i]),
+        .resolution => blk: {
+            if (i == 0) break :blk text(app.lang, .badge_default);
+            if (i > resolutions.len) break :blk text(app.lang, .custom_resolution);
+            const size = resolutions[i - 1];
+            break :blk std.mem.print(&app.java_line_buf, "{d} × {d}", .{ size[0], size[1] }) catch "";
+        },
         .java, .instance_java => blk: {
             if (i == 0) break :blk text(app.lang, if (app.flyout == .java) .auto_detect else .follow_global);
             const rt = app.runtimes[i - 1];
@@ -117,7 +136,7 @@ pub fn openMenu(app: *App, kind: model.Flyout, anchor: Rect) void {
     app.flyout_anchor.w = @max(anchor.w, app.scale * switch (kind) {
         .java, .instance_java => @as(f32, 392),
         .overflow => 246,
-        .option_menu, .account, .target, .instance, .version, .nav_more => 210,
+        .resolution, .option_menu, .account, .target, .instance, .version, .nav_more => 210,
         else => 154,
     });
     app.flyout_cursor = selectedIndex(app) orelse 0;
@@ -222,27 +241,32 @@ pub fn choose(app: *App, i: usize) ?Page {
             } else binding.selectRuntime(app, i - 1);
         },
         .instance_java => binding.saveOption(app, .{ .java = if (i == 0) "" else app.runtimes[i - 1].path }) catch |err| report(app, .save_failed, err),
-        .overflow => switch (i) {
-            0 => if (app.running) notify(app, .processing, .info) else binding.duplicateInstance(app) catch |err| report(app, .save_failed, err),
-            1 => {
+        .overflow => switch (overflowKeys(app)[i]) {
+            .copy_instance => if (app.running) notify(app, .processing, .info) else binding.duplicateInstance(app) catch |err| report(app, .save_failed, err),
+            .btn_set_default => {
                 binding.selectInstance(app, app.selected_instance) catch |err| {
                     report(app, .save_failed, err);
                     return null;
                 };
                 notify(app, .configured, .success);
             },
-            2 => notify(app, .import_pending, .info),
-            3 => if (app.running) notify(app, .processing, .info) else openDialog(app, .delete_instance),
-            else => unreachable, // The menu length was checked above.
+            .import_settings => openDialog(app, .import_settings),
+            .export_settings => openDialog(app, .export_settings),
+            .relink_instance => if (app.running or app.running_install) notify(app, .processing, .info) else @import("external.zig").relink(app),
+            .delete_instance, .unlink_instance => if (app.running) notify(app, .processing, .info) else openDialog(app, .delete_instance),
+            else => unreachable, // overflowKeys only contains the commands above.
         },
         .option_menu => if (i == 0) openDialog(app, .{ .broadcast = app.option }) else binding.resetOption(app),
-        .behavior => if (i != 0) notify(app, .behavior_pending, .info),
+        .behavior => {
+            app.config.settings.after_launch = @fromBackingInt(@intCast(i));
+            binding.saveConfig(app);
+        },
         .log_level => {
             app.log_level = @intCast(i);
             app.logger.setMinLevel(std.enums.values(mcl.logging.Level)[i]);
             binding.saveConfig(app);
         },
-        .resolution => if (i != 0) notify(app, .no_resolution, .info),
+        .resolution => if (i > resolutions.len) openDialog(app, .custom_resolution) else binding.saveOption(app, .{ .resolution = if (i == 0) null else resolutions[i - 1] }) catch |err| report(app, .save_failed, err),
         .version => {
             if (i == app.version_ids.items.len) return .versions;
             binding.switchVersion(app, i) catch |err| report(app, .save_failed, err);
@@ -261,9 +285,19 @@ pub fn resolveLang(request: mcl.config.Language) l10n.Lang {
         .en_us => .en_us,
     };
 }
+fn readSettings(app: *App) !profiles.Exchange {
+    const inst = model.selected(app) orelse return error.NoInstance;
+    const input = try clipboard.readText(app.allocator, profiles.exchange_limit, .document);
+    defer app.allocator.free(input);
+    return profiles.decodeSettings(app.allocator, inst, input);
+}
+
 pub fn openDialog(app: *App, kind: model.Dialog) void {
     if (app.modal.kind != .none) return;
+    var buf: [32]u8 = undefined;
     const name = switch (kind) {
+        .custom_resolution => if ((model.selected(app) orelse return).resolution) |size| std.mem.print(&buf, "{d} x {d}", .{ size[0], size[1] }) catch return else "",
+        .import_settings, .export_settings => "",
         .none => return,
         .add_account, .delete_instance, .delete_account, .broadcast => "",
         .rename_account => |i| if (i < app.config.auth.offline_usernames.len) app.config.auth.offline_usernames[i] else return,
@@ -275,16 +309,22 @@ pub fn openDialog(app: *App, kind: model.Dialog) void {
             break :blk rows[i].id;
         },
     };
-    if (app.running_install and (kind == .broadcast or kind == .create or kind == .delete_instance)) return notify(app, .processing, .info);
-    const targets: []bool = if (kind == .broadcast) app.allocator.alloc(bool, app.instances.len) catch |err| return report(app, .save_failed, err) else &.{};
-    @memset(targets, false);
-    app.modal = .{ .kind = kind, .previous = app.keyboard, .selected = targets };
+    const sharing = kind == .import_settings or kind == .export_settings;
+    if (app.running_install and (sharing or kind == .broadcast or kind == .create or kind == .delete_instance or kind == .custom_resolution)) return notify(app, .processing, .info);
+    if (sharing and model.selected(app) == null) return;
+    const unlinked = kind == .delete_instance and (model.selected(app) orelse return).external_path != null;
+    const exchange: profiles.Exchange = if (kind == .import_settings) readSettings(app) catch |err| return report(app, .exchange_invalid, err) else .{};
+    if (exchange.len == 0) return notify(app, .exchange_same, .info);
+    const n = if (sharing) exchange.len else if (kind == .broadcast) app.instances.len else 0;
+    const targets = app.allocator.alloc(bool, n) catch |err| return report(app, .save_failed, err);
+    for (targets, 0..) |*picked, i| picked.* = sharing and !profiles.sensitive(exchange.options[i]);
+    app.modal = .{ .kind = kind, .previous = app.keyboard, .selected = targets, .unlinked = unlinked, .exchange = exchange };
     app.dialog_name.set(name);
     app.flyout = .none;
     app.hot = null;
     app.pressed = null;
     app.hits.clearRetainingCapacity();
-    const edit = kind == .create or kind == .add_account or kind == .rename_account or kind == .install;
+    const edit = kind == .custom_resolution or kind == .create or kind == .add_account or kind == .rename_account or kind == .install;
     app.keyboard = if (edit) .{ .field = .dialog_name } else .dialog_close;
     focus(app, if (edit) .dialog_name else .none);
     model.transition(app, &app.modal.reveal, nowMs(), 1, anim.normal_ms);
@@ -329,6 +369,23 @@ fn saveDialog(app: *App) !void {
             return binding.install(app, rows[i], name);
         },
         .runtime => return binding.startJavaDownload(app, name),
+        .custom_resolution => return binding.saveOption(app, .{ .resolution = try profiles.parseResolution(name) }),
+        .export_settings => {
+            const inst = model.selected(app) orelse return error.NoInstance;
+            const json = try profiles.encodeSettings(app.allocator, inst, app.modal.selected);
+            defer app.allocator.free(json);
+            return clipboard.writeText(app.hwnd, app.allocator, json);
+        },
+        .import_settings => {
+            const inst = model.selected(app) orelse return error.NoInstance;
+            const store = app.store orelse return error.NoInstanceStore;
+            try profiles.saveSettings(app.allocator, &store, inst, .{ .exchange = &app.modal.exchange, .selected = app.modal.selected });
+            for (app.modal.selected, 0..) |picked, i| {
+                if (picked and app.modal.exchange.options[i] == .java) app.instance_java_major = null;
+            }
+            binding.refreshInstanceFields(app);
+            return;
+        },
         .delete_instance => return binding.deleteInstance(app),
         .broadcast => |option| return binding.broadcast(app, option),
     };
@@ -338,21 +395,31 @@ fn saveDialog(app: *App) !void {
 pub fn accept(app: *App) ?Page {
     if (app.modal.reveal.to == 0) return null;
     const kind = app.modal.kind;
-    if (kind == .broadcast and model.selectedCount(&app.modal) == 0) return null;
+    if ((kind == .broadcast or kind == .import_settings or kind == .export_settings) and model.selectedCount(&app.modal) == 0) return null;
+    if (app.modal.exchange.review and app.modal.exchange.review_lines == 0) return null;
     app.modal.issue = null;
     saveDialog(app) catch |err| {
         report(app, switch (err) {
             error.EmptyName, error.EmptyUsername => .invalid_name,
             error.DuplicateUsername => .duplicate_name,
-            error.Unsupported => .no_resolution,
+            error.InvalidResolution => .invalid_resolution,
+            error.ConfirmationRequired => {
+                app.modal.exchange.review = true;
+                app.modal.first = 0;
+                app.hits.clearRetainingCapacity();
+                app.keyboard = .dialog_close;
+                app.dirty = true;
+                return null;
+            },
             error.Busy => .processing,
             error.NoVersion => .need_version,
-            else => if (kind == .runtime) .java_unavailable else if (kind == .broadcast) .partial_save else .save_failed,
+            else => if (kind == .export_settings) .copy_failed else if (kind == .runtime) .java_unavailable else if (kind == .broadcast) .partial_save else .save_failed,
         }, err);
         return null;
     };
     closeDialog(app);
-    if (kind == .broadcast) notify(app, .applied, .success);
+    if (kind == .broadcast or kind == .import_settings) notify(app, .applied, .success);
+    if (kind == .export_settings) notify(app, .copied, .success);
     if (kind == .create) return .instances;
     return null;
 }
@@ -360,10 +427,6 @@ pub fn accept(app: *App) ?Page {
 pub fn selectTargets(app: *App, filter: model.Filter) void {
     const instance = model.selected(app) orelse return;
     if (app.modal.kind != .broadcast or app.modal.selected.len != app.instances.len) return;
-    if (filter == .loader) {
-        app.modal.issue = .no_loader;
-        return;
-    }
     app.modal.issue = null;
     const clear = app.modal.filter == filter;
     app.modal.filter = if (clear) null else filter;

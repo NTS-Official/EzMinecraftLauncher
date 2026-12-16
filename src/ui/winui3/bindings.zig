@@ -19,6 +19,7 @@ const l10n = @import("l10n.zig");
 const logfmt = @import("logfmt.zig");
 const profiles = @import("profiles.zig");
 const catalog = @import("catalog.zig");
+const external = @import("external.zig");
 const clipboard = @import("clipboard.zig");
 
 pub fn nowMs() i64 {
@@ -423,11 +424,22 @@ fn requiredJavaMajor(self: *App) ?u32 {
     return major;
 }
 
+fn selectedVersion(app: *App, arena: std.mem.Allocator, id: []const u8) !mcl.version.Version {
+    if (model.selected(app)) |inst| {
+        if (inst.external_mode == .full and std.mem.eql(u8, inst.version_id, id)) {
+            const store = app.store orelse return error.NoInstanceStore;
+            const dirs = try paths.GameDirs.init(arena, try inst.minecraftDir(arena, store.root));
+            return pipeline.readVersion(arena, &dirs, id);
+        }
+    }
+    return pipeline.readVersion(arena, &app.dirs, id);
+}
+
 fn readRequiredJavaMajor(self: *App, id: []const u8) ?u32 {
     var arena_state = std.heap.ArenaAllocator.init(self.allocator);
     defer arena_state.deinit();
 
-    const parsed = pipeline.readVersion(arena_state.allocator(), &self.dirs, id) catch |err| {
+    const parsed = selectedVersion(self, arena_state.allocator(), id) catch |err| {
         self.logger.log(.warn, "java", "{s}: {s}", .{ id, @errorName(err) });
         return null;
     };
@@ -537,7 +549,7 @@ pub fn startJavaDownload(self: *App, id: []const u8) !void {
     if (self.java_worker != null) return error.Busy;
     var scratch = std.heap.ArenaAllocator.init(self.allocator);
     defer scratch.deinit();
-    const version = try pipeline.readVersion(scratch.allocator(), &self.dirs, id);
+    const version = try selectedVersion(self, scratch.allocator(), id);
     const component = try self.allocator.dupe(u8, version.java_component orelse return error.UnknownRuntimeComponent);
     errdefer self.allocator.free(component);
     self.java_download = .{ .active = true, .component = component };
@@ -750,11 +762,15 @@ const WorkerArgs = struct {
     /// Fixed download pool size (0 = scheduler default), from
     /// `settings.downloading_concurrent_threads`.
     concurrent_threads: u32 = 0,
+    mirror_base: []const u8 = "",
+    forward_log: bool = false,
+    resolution: ?[2]u16 = null,
     /// Stop before spawning java: the "校验并修复" path runs the whole
     /// preparation (check, repair, assets, natives) and reports instead.
     verify: bool = false,
 
     fn deinit(self: WorkerArgs, allocator: std.mem.Allocator) void {
+        allocator.free(self.mirror_base);
         allocator.free(self.username);
         allocator.free(self.version_id);
         if (self.java_path) |path| allocator.free(path);
@@ -762,7 +778,9 @@ const WorkerArgs = struct {
     }
 };
 
-fn workerMain(args: WorkerArgs) void {
+fn workerMain(args: WorkerArgs, launch_dirs: paths.GameDirs) void {
+    var dirs = launch_dirs;
+    defer dirs.deinit();
     const self = args.app;
     defer args.deinit(self.allocator);
 
@@ -780,14 +798,17 @@ fn workerMain(args: WorkerArgs) void {
         .check_assets = args.check_assets,
         .auto_complete = args.auto_complete,
         .concurrent_threads = args.concurrent_threads,
+        .mirror = .{ .mirrors = if (args.mirror_base.len != 0) &.{args.mirror_base} else &.{} },
+        .forward_log = args.forward_log,
+        .resolution = args.resolution,
     };
     const failure: ?anyerror = task: {
         const arena = arena_state.allocator();
         if (args.verify) {
-            _ = pipeline.verify(arena, self.allocator, &self.dirs, options, &self.progress) catch |err| break :task err;
+            _ = pipeline.verify(arena, self.allocator, &dirs, options, &self.progress) catch |err| break :task err;
             break :task null;
         }
-        var outcome = pipeline.run(arena, self.allocator, &self.dirs, options, &self.progress) catch |err| break :task err;
+        var outcome = pipeline.run(arena, self.allocator, &dirs, options, &self.progress) catch |err| break :task err;
         defer outcome.deinit(self.allocator);
         self.logger.log(.info, "launch", "Java: {s} ({d})", .{ outcome.java.path, outcome.java.major });
         break :task null;
@@ -806,6 +827,8 @@ fn workerMain(args: WorkerArgs) void {
 /// Selection changes also rebind the editor, including the inherited memory value.
 pub fn bindInstance(app: *App, index: usize) void {
     app.selected_instance = index;
+    app.java_req_loaded = false;
+    refreshInstanceFields(app);
     app.instance_java_major = null;
     defer {
         app.java_req_major = requiredJavaMajor(app);
@@ -813,9 +836,6 @@ pub fn bindInstance(app: *App, index: usize) void {
         app.dirty = true;
     }
     const instance = model.selected(app) orelse {
-        app.instance_name.set("");
-        app.instance_jvm.set("");
-        app.instance_memory.set("");
         app.version.set(preferredVersionId(app));
         return;
     };
@@ -825,6 +845,17 @@ pub fn bindInstance(app: *App, index: usize) void {
         } else java_mod.probeVersion(app.allocator, instance.java_path) orelse 0;
     }
     app.version.set(instance.version_id);
+}
+
+/// Refresh editable text without changing selection or probing Java.
+pub fn refreshInstanceFields(app: *App) void {
+    app.dirty = true;
+    const instance = model.selected(app) orelse {
+        app.instance_name.set("");
+        app.instance_jvm.set("");
+        app.instance_memory.set("");
+        return;
+    };
     app.instance_name.set(instance.name);
     app.instance_jvm.set(instance.jvm_args);
     var buf: [16]u8 = undefined;
@@ -896,6 +927,13 @@ pub fn switchVersion(app: *App, index: usize) !void {
     const instance = model.selected(app) orelse return error.NoInstance;
     const store = app.store orelse return error.NoInstanceStore;
     var candidate = instance.*;
+    if (instance.external_mode == .full) {
+        var scratch = std.heap.ArenaAllocator.init(app.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const dirs = try paths.GameDirs.init(arena, try instance.minecraftDir(arena, store.root));
+        _ = try pipeline.readVersion(arena, &dirs, app.version_ids.items[index]);
+    }
     candidate.version_id = try app.allocator.dupe(u8, app.version_ids.items[index]);
     errdefer app.allocator.free(candidate.version_id);
     try store.save(app.allocator, &candidate);
@@ -919,7 +957,7 @@ pub fn resetOption(app: *App) void {
         .memory => .{ .memory = 0 },
         .assets => .{ .assets = app.config.launch.check_resources },
         .jvm => .{ .jvm = "" },
-        .resolution => return notify(app, .no_resolution, .info),
+        .resolution => .{ .resolution = null },
     }) catch |err| report(app, .save_failed, err);
 }
 
@@ -933,7 +971,7 @@ pub fn broadcast(app: *App, option: model.Option) !void {
         .memory => .{ .memory = source.memory_mb },
         .assets => .{ .assets = source.check_assets },
         .jvm => .{ .jvm = source.jvm_args },
-        .resolution => return error.Unsupported,
+        .resolution => .{ .resolution = source.resolution },
     };
     for (app.instances, app.modal.selected, 0..) |*inst, *picked, i| {
         if (!picked.* or i == app.selected_instance) continue;
@@ -955,7 +993,7 @@ pub fn copyOption(app: *App, option: model.Option) !void {
     try clipboard.writeText(app.hwnd, app.allocator, value);
 }
 
-pub fn copyLogs(app: *App) !void {
+pub fn exportLogs(app: *App, destination: enum { clipboard, file }) !void {
     const ring = app.log_ring orelse return error.NoLog;
     var text = try std.ArrayList(u8).initCapacity(app.allocator, (LogRing.line_len + 2) * LogRing.max_lines);
     defer text.deinit(app.allocator);
@@ -967,7 +1005,17 @@ pub fn copyLogs(app: *App) !void {
             text.appendSliceAssumeCapacity("\r\n");
         }
     }
-    try clipboard.writeText(app.hwnd, app.allocator, text.items);
+    switch (destination) {
+        .clipboard => try clipboard.writeText(app.hwnd, app.allocator, text.items),
+        .file => {
+            const io = mcl.io.get();
+            const path = try app.allocator.print("{s}\\console-{d}.txt", .{ app.launcher_dir, std.Io.Clock.real.now(io).toMilliseconds() });
+            defer app.allocator.free(path);
+            const file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+            defer file.close(io);
+            try file.writeStreamingAll(io, text.items);
+        },
+    }
 }
 
 pub fn exportDiagnostics(app: *App) !void {
@@ -1003,6 +1051,20 @@ pub fn commitField(app: *App, focus: model.Focus) void {
     const value = std.mem.trim(u8, field.slice(), " \t");
     switch (focus) {
         .none, .dialog_name => return,
+        .parallel_downloads => {
+            var buf: [12]u8 = undefined;
+            const count = std.fmt.parseInt(u32, value, 10) catch app.config.settings.downloading_concurrent_threads;
+            app.config.settings.downloading_concurrent_threads = @min(count, config_mod.max_concurrent_threads);
+            field.set(std.mem.print(&buf, "{d}", .{app.config.settings.downloading_concurrent_threads}) catch unreachable);
+        },
+        .mirror_base => {
+            if (!config_mod.validMirror(value)) {
+                field.set(app.config.settings.mirror_base);
+                return notify(app, .mirror_error, .warning);
+            }
+            setConfigString(app, &app.config.settings.mirror_base, value) catch |err| return report(app, .save_failed, err);
+            field.set(app.config.settings.mirror_base);
+        },
         .game_root => {
             if (std.mem.eql(u8, value, app.dirs.root)) return;
             if (app.running or value.len == 0) {
@@ -1057,7 +1119,23 @@ pub fn startLaunch(app: *App, request: Request) !void {
     if (!verify and username.len == 0) return error.NoAccount;
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
-    const version = try pipeline.readVersion(scratch.allocator(), &app.dirs, id);
+    const full = if (instance) |inst| inst.external_mode == .full else false;
+    const game_dir = if (instance) |inst| blk: {
+        if (inst.external_path == null) break :blk null;
+        const store = app.store orelse return error.NoInstanceStore;
+        break :blk inst.minecraftDir(scratch.allocator(), store.root) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.InvalidExternalPath => return error.MissingExternalFolder,
+            else => return err,
+        };
+    } else null;
+    const root = if (full) game_dir orelse return error.InvalidExternalPath else app.dirs.root;
+    var dirs = try paths.GameDirs.init(gpa, root);
+    errdefer dirs.deinit();
+    const version = try pipeline.readVersion(scratch.allocator(), &dirs, id);
+    if (full and (verify or app.config.launch.auto_completion) and !try external.confirmRepair(app, root)) {
+        dirs.deinit();
+        return;
+    }
     var args = WorkerArgs{
         .app = app,
         .username = try gpa.dupe(u8, if (username.len == 0) config_mod.Config.default_username else username),
@@ -1070,12 +1148,16 @@ pub fn startLaunch(app: *App, request: Request) !void {
     };
     errdefer args.deinit(gpa);
     errdefer if (args.game_dir) |dir| gpa.free(dir);
+    args.mirror_base = try gpa.dupe(u8, app.config.settings.mirror_base);
+    args.forward_log = app.config.settings.forward_log;
+    if (args.forward_log and !verify) ensureLogRing(app);
     args.version_id = try gpa.dupe(u8, id);
     var extra = app.config.jvm.custom_args;
     var java = app.config.jvm.selected;
     if (instance) |inst| {
         const store = app.store orelse return error.NoInstanceStore;
-        args.game_dir = try inst.minecraftDir(gpa, store.root);
+        args.game_dir = if (game_dir) |path| try gpa.dupe(u8, path) else try inst.minecraftDir(gpa, store.root);
+        args.resolution = inst.resolution;
         if (inst.memory_mb > 0) args.memory_mb = inst.memory_mb;
         if (inst.java_path.len > 0) java = inst.java_path;
         if (inst.jvm_args.len > 0) extra = inst.jvm_args;
@@ -1101,9 +1183,10 @@ pub fn startLaunch(app: *App, request: Request) !void {
     app.launch_version.set(id);
     app.launch_memory = args.memory_mb orelse app.config.jvm.mem;
     app.launch_java_major = major;
-    app.worker = try std.Thread.spawn(.{}, workerMain, .{args});
+    app.worker = try std.Thread.spawn(.{}, workerMain, .{ args, dirs });
     app.launch_game_dir = args.game_dir;
     app.running = true;
+    if (!verify and args.resolution != null and !pipeline.supportsResolution(version.main_class)) notify(app, .legacy_size, .info);
     app.logger.log(.info, "launch", "{s} {s}", .{ @tagName(request), id });
 }
 

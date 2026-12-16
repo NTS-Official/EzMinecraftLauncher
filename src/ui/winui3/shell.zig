@@ -35,6 +35,10 @@ const overlays = @import("overlays.zig");
 const dialogs = @import("dialogs.zig");
 const catalog = @import("catalog.zig");
 const profiles = @import("profiles.zig");
+const tray = @import("win32").tray;
+const external = @import("external.zig");
+const files = @import("files.zig");
+const debug_page = @import("debug_page.zig");
 const stage = @import("stage.zig");
 pub const App = model.App;
 pub const Page = model.Page;
@@ -270,6 +274,7 @@ fn navigate(app: *App, page: Page, direction: frame.Direction) void {
         };
     }
     app.page = page;
+    if (previous == .instances or page == .instances) files.refresh(app);
     app.transition_from = previous;
     app.transition = .{ .direction = direction, .start_ms = now };
     if (app.keyboard != null) app.keyboard = .{ .nav = page };
@@ -415,8 +420,28 @@ fn updateCatalog(app: *App) void {
 }
 const notice_ms = 4600;
 fn tick(self: *App) u32 {
+    if (self.scan_ready and self.modal.kind == .none and self.flyout == .none and self.pressed == null) {
+        self.scan_ready = false;
+        if (external.collect(self)) {
+            navigate(self, .instances, .forward);
+            switchTab(self, &self.manage, 0);
+            self.scrolls[@backingInt(Page.instances)].offset = 0;
+            self.keyboard = .{ .field = .instance_name };
+            overlays.focus(self, .instance_name);
+        }
+        files.refresh(self);
+    }
     updateCatalog(self);
+    const previous_pid = self.game_pid;
     binding.collectWorker(self);
+    debug_page.collect(self);
+    if (previous_pid != self.game_pid) {
+        if (self.game_pid == 0) {
+            tray.restore(&self.visibility, self.hwnd);
+        } else if (self.config.settings.after_launch != .keep) {
+            tray.hide(&self.visibility, self.hwnd, if (self.config.settings.after_launch == .tray) .tray else .hidden) catch |err| report(self, .tray_error, err);
+        }
+    }
     binding.pollJavaDownload(self);
     binding.pollMftSearch(self);
     if (self.log_ring) |ring| {
@@ -474,7 +499,7 @@ fn tick(self: *App) u32 {
     }
     // An invalidated window wakes MsgWait immediately. Present(1) paces motion.
     if (running) return 0;
-    var timeout: i64 = if (self.running or self.java_worker != null or self.mft_worker != null or catalog.busy(&self.catalog)) (if (self.minimized or self.game_pid != 0) @as(i64, 150) else 40) else std.math.maxInt(u32);
+    var timeout: i64 = if (self.diagnostic.worker != null or self.running or self.java_worker != null or self.mft_worker != null or catalog.busy(&self.catalog)) (if (self.minimized or self.game_pid != 0) @as(i64, 150) else 40) else std.math.maxInt(u32);
     if (self.notice) |notice| timeout = @min(timeout, notice.start_ms + notice_ms - now);
     if (!self.minimized) {
         if (self.active and self.focus != .none) timeout = @min(timeout, self.caret_at_ms + caret_period_ms - now);
@@ -676,7 +701,7 @@ fn onMouseWheel(self: *App, delta: i16) void {
     if (delta == 0 or nav.isOverlayOpen(&self.navigation)) return;
     if (self.modal.kind != .none) {
         const m = &self.modal;
-        const limit = self.instances.len -| 1 -| m.visible;
+        const limit = (if (m.kind == .broadcast) self.instances.len -| 1 else if (m.exchange.review) m.exchange.review_lines else m.selected.len) -| m.visible;
         m.first = if (delta > 0) m.first -| 3 else @min(limit, m.first + 3);
         self.dirty = true;
         return;
@@ -748,6 +773,8 @@ fn initApp(self: *App, allocator: std.mem.Allocator, options: Options) !void {
             .light => .light,
             .dark => .dark,
         }),
+        .follow_accent = loaded.settings.follow_accent,
+        .mirror_base = TextField.init(loaded.settings.mirror_base),
         .lang = overlays.resolveLang(loaded.properties.language),
         .motion_mode = if (system.prefersReducedMotion()) .reduced else .full,
         .log_level = @backingInt(loaded.settings.log_level),
@@ -761,11 +788,14 @@ fn initApp(self: *App, allocator: std.mem.Allocator, options: Options) !void {
 }
 
 pub fn run(allocator: std.mem.Allocator, options: Options) !void {
+    if (tray.wakeHidden()) return;
     const self = try allocator.create(App);
     errdefer allocator.destroy(self);
     try initApp(self, allocator, options);
     errdefer freeAppResources(self);
 
+    var parallel_buf: [12]u8 = undefined;
+    self.parallel_downloads.set(try std.mem.print(&parallel_buf, "{d}", .{self.config.settings.downloading_concurrent_threads}));
     try binding.resetMemoryField(self);
     try self.logger.addListener(.{ .ctx = self, .on_record = binding.onLogRecord });
     logging.global = &self.logger;
@@ -792,7 +822,7 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
     // is not a GDI surface, which is the precondition for handing it to
     // DirectComposition. DWM then draws real Mica behind our alpha surface.
     const window = try host.Window.create(
-        "EzMinecraftLauncherWindow",
+        tray.window_class,
         "EzMinecraftLauncher",
         @intFromFloat(App.design_width),
         @intFromFloat(App.design_height),
@@ -811,7 +841,7 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
 
     self.mica = system.applyBackdrop(self.hwnd, .mica);
     system.setCorners(self.hwnd, .round);
-    system.setDarkTitleBar(self.hwnd, self.theme.isDark());
+    overlays.refreshTheme(self);
 
     // Create only the final, DPI-sized swapchain. WM_SIZE can arrive synchronously.
     resizeToDesignSize(self.hwnd);
@@ -843,19 +873,15 @@ pub fn run(allocator: std.mem.Allocator, options: Options) !void {
             break;
         };
     }
+    tray.remove(&self.visibility, self.hwnd);
+    external.deinit(self);
+    files.deinit(self);
+    debug_page.shutdown(self);
     logSoundFailure(self, feedback.deinit(&self.sounds, mcl.io.get()));
     if (self.running) self.progress.requestCancel();
     if (self.java_worker != null) self.java_download.cancel_requested.store(true, .release);
     if (self.mft_worker != null) self.mft_search.cancel_requested.store(true, .release);
-    // A launched game belongs to the user: closing its launcher must not kill it.
-    self.progress.mutex.lock();
-    const game_alive = self.progress.game_pid != 0;
-    self.progress.mutex.unlock();
-    if (game_alive) {
-        binding.saveConfig(self);
-        catalog.deinit(&self.catalog, allocator);
-        return;
-    }
+    // The worker detaches the running Java child on cancellation before returning.
     if (self.worker) |thread| thread.join();
     if (self.java_worker) |thread| thread.join();
     shutdown(self);
@@ -866,7 +892,41 @@ fn windowProc(hwnd: c.HWND, msg: c.UINT, wparam: c.WPARAM, lparam: c.LPARAM) cal
     if (address == 0) return c.DefWindowProcW(hwnd, msg, wparam, lparam);
     const self: *App = @ptrFromInt(@as(usize, @bitCast(address)));
 
+    if (msg != 0 and msg == self.visibility.taskbar_created) {
+        tray.readd(&self.visibility, hwnd);
+        return 0;
+    }
     switch (msg) {
+        external.message => {
+            self.scan_ready = true;
+            return 0;
+        },
+        files.message => {
+            files.finish(self);
+            self.dirty = true;
+            return 0;
+        },
+        tray.wake => {
+            tray.restore(&self.visibility, hwnd);
+            return 1;
+        },
+        tray.callback => {
+            if (self.visibility.mode != .tray or wparam != 1) return 0;
+            const action: tray.Command = switch (lparam) {
+                c.WM_LBUTTONUP => .open,
+                c.WM_RBUTTONUP => tray.menu(hwnd, .{ l10n.text(self.lang, .tray_restore), l10n.text(self.lang, .tray_logs), l10n.text(self.lang, .tray_exit) }),
+                else => .none,
+            };
+            switch (action) {
+                .none => {},
+                .open, .logs => {
+                    tray.restore(&self.visibility, hwnd);
+                    if (action == .logs and self.modal.kind == .none) navigate(self, .logs, .forward);
+                },
+                .exit => c.PostQuitMessage(0),
+            }
+            return 0;
+        },
         // The custom top bar replaces the system caption: WM_NCCALCSIZE keeps
         // the whole window rect as client area (inset when maximized so the
         // off-screen resize frame does not clip content), and WM_NCHITTEST
@@ -1229,6 +1289,7 @@ fn previewMemory(app: *App, rect: Rect) void {
 
 fn choose(app: *App, i: usize) void {
     const more = app.flyout == .nav_more;
+    defer if (app.page == .instances and app.manage.index >= 2) files.refresh(app);
     if (overlays.choose(app, i)) |page| {
         if (page == .versions and !more) {
             app.download = .{};
@@ -1288,7 +1349,10 @@ fn activate(app: *App, hit: Hit) void {
             overlays.focus(app, focus);
             if (model.field(app, focus)) |field| field.caret = field.len;
         },
-        .manage_tab => |index| switchTab(app, &app.manage, index),
+        .manage_tab => |index| {
+            switchTab(app, &app.manage, index);
+            files.refresh(app);
+        },
         .download_tab => |index| {
             switchTab(app, &app.download, index);
             if (index == 0 and !app.manifest_requested) binding.fetchVersions(app);
@@ -1338,6 +1402,7 @@ fn activate(app: *App, hit: Hit) void {
         },
         .copy => |option| openDialog(app, .{ .broadcast = option }),
         .launch, .instance_verify, .version_launch, .version_verify => {
+            if (files.writing(app)) return notify(app, .processing, .info);
             binding.startLaunch(app, switch (hit) {
                 .launch => .play,
                 .instance_verify => .verify,
@@ -1345,6 +1410,7 @@ fn activate(app: *App, hit: Hit) void {
                 .version_verify => |i| .{ .local_verify = i },
                 else => unreachable, // Only the four launch commands enter this branch.
             }) catch |err| return report(app, switch (err) {
+                error.MissingExternalFolder => .link_missing,
                 error.NoAccount => .need_account,
                 error.NoInstance, error.NoVersion => .need_version,
                 error.NoCompatibleJava => {
@@ -1356,7 +1422,7 @@ fn activate(app: *App, hit: Hit) void {
                 error.Busy => .processing,
                 else => .start_failed,
             }, err);
-            navigate(app, .home, .forward);
+            if (app.running) navigate(app, .home, .forward);
         },
         .cancel => if (app.game_pid != 0) binding.terminateGame(app) else app.progress.requestCancel(),
         .check_assets => {
@@ -1369,6 +1435,8 @@ fn activate(app: *App, hit: Hit) void {
         },
         .system_accent => {
             app.follow_accent = !app.follow_accent;
+            app.config.settings.follow_accent = app.follow_accent;
+            binding.saveConfig(app);
             overlays.refreshTheme(app);
         },
         .defaults => {
@@ -1403,14 +1471,23 @@ fn activate(app: *App, hit: Hit) void {
             app.log_scroll = 0;
         },
         .log_copy => {
-            binding.copyLogs(app) catch |err| return report(app, .copy_failed, err);
+            binding.exportLogs(app, .clipboard) catch |err| return report(app, .copy_failed, err);
             notify(app, .copied, .success);
+        },
+        .log_export => {
+            binding.exportLogs(app, .file) catch |err| return report(app, .export_failed, err);
+            notify(app, .log_saved, .success);
         },
         .log_autoscroll => app.log_autoscroll = !app.log_autoscroll,
         .add_account => openDialog(app, .add_account),
         .rename_account => |i| openDialog(app, .{ .rename_account = i }),
         .delete_account => |i| openDialog(app, .{ .delete_account = i }),
-        .dialog_accept => if (overlays.accept(app)) |page| navigate(app, page, .forward),
+        .dialog_accept => {
+            if (app.modal.kind == .delete_instance and files.writing(app)) return notify(app, .processing, .info);
+            const changing = app.modal.kind == .delete_instance or app.modal.kind == .create;
+            if (overlays.accept(app)) |page| navigate(app, page, .forward);
+            if (changing and app.modal.reveal.to == 0) files.refresh(app);
+        },
         .dialog_close => overlays.closeDialog(app),
         .dialog_copy => {
             if (app.modal.kind != .broadcast) return;
@@ -1419,16 +1496,21 @@ fn activate(app: *App, hit: Hit) void {
             notify(app, .copied, .success);
         },
         .target_check => |index| {
-            if (index >= app.modal.selected.len or index == app.selected_instance) return;
+            if (index >= app.modal.selected.len or (app.modal.kind == .broadcast and index == app.selected_instance)) return;
             app.modal.selected[index] = !app.modal.selected[index];
             app.modal.filter = null;
             app.modal.issue = null;
         },
         .filter => |filter| overlays.selectTargets(app, filter),
-        .placeholder => |key| notify(app, switch (key) {
-            .thread_dump, .heap_dump, .process_snapshot => .dump_pending,
-            else => key,
-        }, .info),
+        .external_version => external.changeVersion(app),
+        .import_folder => if (!app.running) external.importFolder(app),
+        .files => |action| files.activate(app, action),
+        .diagnostic => |kind| debug_page.start(app, kind),
+        .forward_log => {
+            app.config.settings.forward_log = !app.config.settings.forward_log;
+            binding.saveConfig(app);
+        },
+        .select_account => |index| profiles.saveAccount(app.allocator, &app.config, app.config_path, .{ .select = index }) catch |err| report(app, .save_failed, err),
     }
 }
 
@@ -1473,8 +1555,6 @@ test "broadcast locks navigation, filters actual versions and updates only selec
     activate(&app, .{ .copy = .memory });
     activate(&app, .{ .nav = .accounts });
     try std.testing.expectEqual(Page.instances, app.page);
-    activate(&app, .{ .filter = .loader });
-    try std.testing.expectEqual(l10n.Key.no_loader, app.modal.issue);
     activate(&app, .{ .filter = .all });
     try std.testing.expectEqual(@as(usize, 2), model.selectedCount(&app.modal));
     activate(&app, .{ .filter = .version });

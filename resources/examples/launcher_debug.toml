@@ -8,6 +8,10 @@ language = "zh_cn"
 theme = "system"
 nav_style = "left"
 element_sound = false
+after_launch = "keep"
+follow_accent = true
+forward_log = false
+mirror_base = ""
 dpi_awareness = true
 
 log = true

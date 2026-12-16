@@ -75,17 +75,24 @@ test "clipboard writing rejects a missing owner without opening the clipboard" {
 }
 
 /// Read a bounded Unicode line. Never split a surrogate pair or partially apply pasted text.
-pub fn pasteInto(gpa: std.mem.Allocator, field: *@import("fluent").text_field.TextField) !void {
+/// Read at most `limit` bytes. The caller owns the UTF-8 result.
+pub fn readText(gpa: std.mem.Allocator, limit: usize, mode: enum { line, document }) ![]u8 {
     if (c.OpenClipboard(null) == 0) return error.ClipboardOpenFailed;
     defer if (c.CloseClipboard() == 0) log.warn("CloseClipboard failed: {d}", .{c.GetLastError()});
     const data = c.GetClipboardData(c.CF_UNICODETEXT) orelse return error.NoClipboardText;
     const ptr = c.GlobalLock(data) orelse return error.ClipboardLockFailed;
     defer _ = c.GlobalUnlock(data);
     const wide: [*]const u16 = @ptrCast(@alignCast(ptr));
-    const cap = @min(c.GlobalSize(data) / 2, field.buf.len + 1);
-    const end = std.mem.findAny(u16, wide[0..cap], &.{ 0, '\r', '\n' }) orelse return error.TextTooLong;
+    const cap = @min(c.GlobalSize(data) / 2, limit + 1);
+    const end = std.mem.findAny(u16, wide[0..cap], if (mode == .line) &.{ 0, '\r', '\n' } else &.{0}) orelse return error.TextTooLong;
     const text = try std.unicode.utf16LeToUtf8Alloc(gpa, wide[0..end]);
+    errdefer gpa.free(text);
+    if (text.len > limit) return error.TextTooLong;
+    return text;
+}
+
+pub fn pasteInto(gpa: std.mem.Allocator, field: *@import("fluent").text_field.TextField) !void {
+    const text = try readText(gpa, field.buf.len - field.len, .line);
     defer gpa.free(text);
-    if (text.len > field.buf.len - field.len) return error.TextTooLong;
     field.insertSlice(text);
 }

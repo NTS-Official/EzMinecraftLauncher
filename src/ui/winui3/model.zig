@@ -33,9 +33,9 @@ pub const levels = [_]l10n.Key{ .level_debug, .level_info, .level_warn, .level_e
 pub const Option = profiles.Option;
 pub const Folder = enum { instance, mods, saves, data };
 pub const ScrollTarget = enum { page, list };
-pub const Focus = enum { none, game_root, memory, instance_memory, instance_name, instance_jvm, jvm_args, dialog_name };
+pub const Focus = enum { none, game_root, memory, instance_memory, instance_name, instance_jvm, jvm_args, parallel_downloads, mirror_base, dialog_name };
 pub const Flyout = enum { none, nav_style, nav_more, instance, target, account, java, instance_java, overflow, option_menu, theme, language, behavior, log_level, resolution, version };
-pub const Filter = enum { all, version, loader };
+pub const Filter = enum { all, version };
 pub const Hit = union(enum) {
     back,
     hamburger,
@@ -74,6 +74,7 @@ pub const Hit = union(enum) {
     log_clear,
     log_autoscroll,
     log_copy,
+    log_export,
     log_filter: ?logging.Level,
     defaults,
     element_sound,
@@ -93,7 +94,12 @@ pub const Hit = union(enum) {
     dialog_copy,
     target_check: usize,
     filter: Filter,
-    placeholder: l10n.Key,
+    import_folder,
+    external_version,
+    select_account: usize,
+    forward_log,
+    diagnostic: mcl.pipeline.diagnostics.Kind,
+    files: @import("files.zig").Action,
 };
 pub const HitRect = ui.input.Target(Hit);
 pub const Dialog = union(enum) {
@@ -106,9 +112,14 @@ pub const Dialog = union(enum) {
     install: usize,
     runtime: pipeline.Str,
     broadcast: Option,
+    custom_resolution,
+    import_settings,
+    export_settings,
 };
 pub const Modal = struct {
     kind: Dialog = .none,
+    unlinked: bool = false,
+    exchange: profiles.Exchange = .{},
     reveal: anim.Tween = .{},
     previous: ?Hit = null,
     issue: ?l10n.Key = null,
@@ -129,7 +140,7 @@ pub const Motion = struct {
     value: anim.Tween = .{},
     fade: anim.Tween = .{},
 };
-pub const Switch = enum { assets, global_assets, accent, sound, autoscroll };
+pub const Switch = enum { assets, global_assets, accent, sound, forward_log, autoscroll };
 pub const RamSlider = struct {
     pub const step_mb: u32 = 512;
     pub const steps: u32 = 31;
@@ -198,6 +209,13 @@ pub const MftSearch = struct {
     message_len: usize = 0,
 };
 pub const App = struct {
+    external: @import("external.zig").State = .{},
+    scan_ready: bool = false,
+    files: @import("files.zig").State = .{},
+    diagnostic: mcl.pipeline.diagnostics.Task = .{},
+    visibility: @import("win32").tray.State = .{},
+    parallel_downloads: TextField = .{},
+    mirror_base: TextField = .{},
     allocator: std.mem.Allocator,
     dirs: paths.GameDirs,
     config: config_mod.Config,
@@ -425,7 +443,7 @@ pub fn optionValue(app: *const App, instance: *const mcl.instances.Instance, opt
         .memory => std.mem.print(buf, "{d} MB", .{if (instance.memory_mb == 0) app.config.jvm.mem else instance.memory_mb}) catch "",
         .java => if (instance.java_path.len != 0) instance.java_path else l10n.text(app.lang, .follow_global),
         .assets => l10n.text(app.lang, if (instance.check_assets) .on_label else .off_label),
-        .resolution => l10n.text(app.lang, .badge_default),
+        .resolution => if (instance.resolution) |size| std.mem.print(buf, "{d} × {d}", .{ size[0], size[1] }) catch "" else l10n.text(app.lang, .badge_default),
         .jvm => if (instance.jvm_args.len != 0) instance.jvm_args else l10n.text(app.lang, .follow_global),
     };
 }

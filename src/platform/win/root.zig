@@ -10,9 +10,11 @@ pub const renderer_test = if (@import("builtin").is_test) @import("renderer_test
 pub const system = @import("system.zig");
 pub const bedrock = @import("bedrock.zig");
 pub const mft = @import("mft.zig");
+pub const tray = @import("tray.zig");
 pub const sound = @import("sound.zig");
 
 test {
+    _ = tray;
     _ = bedrock;
     _ = host;
     _ = sound;

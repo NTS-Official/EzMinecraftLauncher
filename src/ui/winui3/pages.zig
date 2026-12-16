@@ -9,6 +9,7 @@ const ctl = @import("components.zig");
 const stage = @import("stage.zig");
 const library = @import("library.zig");
 const debug_page = @import("debug_page.zig");
+const files = @import("files.zig");
 const catalog = @import("catalog.zig");
 const App = model.App;
 const Page = model.Page;
@@ -73,13 +74,13 @@ fn header(app: *App, page: Page, area: Rect) f32 {
         },
         .versions => {
             const refresh = right(actions, 96 * u, 32 * u);
-            button(app, box(refresh.x - 142 * u, refresh.y, 134 * u, 32 * u), .{ .text = text(lang, .import_folder), .hit = .{ .placeholder = .folder_pending } });
+            button(app, box(refresh.x - 142 * u, refresh.y, 134 * u, 32 * u), .{ .text = text(lang, .import_folder), .hit = if (app.running or app.external.pending != null) null else .import_folder });
             button(app, refresh, .{ .icon = "\u{e72c}", .text = text(lang, .refresh), .hit = if (catalog.busy(&app.catalog) or app.running_install) null else .refresh });
         },
         .accounts => {
             const login = right(actions, 142 * u, 32 * u);
             button(app, box(login.x - 186 * u, login.y, 178 * u, 32 * u), .{ .icon = "\u{e710}", .text = text(lang, .add_offline), .style = .accent, .hit = .add_account });
-            button(app, login, .{ .text = text(lang, .ms_login), .hit = .{ .placeholder = .ms_pending } });
+            button(app, login, .{ .text = text(lang, .ms_unconfigured), .hit = null });
         },
         .logs => {
             const export_rect = right(actions, 174 * u, 32 * u);
@@ -186,18 +187,12 @@ fn manage(app: *App, area: Rect) void {
     const pitch = 68 * u;
     const h = 64 * u;
     const first = row(area, 0, h);
-    if (app.manage.index >= 2) {
-        const kind = app.manage.index - 2;
-        const keys = [_]l10n.Key{ .mods_note, .worlds_note, .files_note };
-        const icons = [_][]const u8{ "\u{e74c}", "\u{e774}", "\u{e8b7}" };
-        const folders = [_]model.Folder{ .mods, .saves, .instance };
-        return ctl.empty(app, area, icons[kind], text(lang, keys[kind]), .{ .icon = model.icons[1], .text = text(lang, .open_folder), .hit = .{ .folder = folders[kind] } });
-    }
+    if (app.manage.index >= 2) return files.draw(app, area);
     if (app.manage.index == 1) {
         const controls = actionCard(app, first, .{ .icon = "\u{e7fc}", .title = text(lang, .core_version), .subtitle = inst.version_id, .width = 224 * u });
         const change = right(controls, 128 * u, controls.h);
         button(app, left(controls, change.x - controls.x - 6 * u, controls.h), .{ .text = text(lang, .repair), .hit = if (app.running) null else .instance_verify });
-        button(app, change, .{ .text = text(lang, .change_version), .hit = if (app.running) null else .{ .combo = .version } });
+        button(app, change, .{ .text = text(lang, .change_version), .hit = if (app.running) null else if (inst.external_mode == .full) .external_version else .{ .combo = .version } });
         return;
     }
     const wide = @min(area.w * 0.52, 312 * u);
@@ -231,10 +226,11 @@ fn manage(app: *App, area: Rect) void {
     const check = card(app, row(area, extra + pitch * 3, h), .{ .icon = "\u{e73e}", .title = text(lang, .asset_check), .width = 40 * u, .option = .assets });
     ctl.toggle(app, check, .assets);
     const size = card(app, row(area, extra + pitch * 4, h), .{ .icon = "\u{e7f4}", .title = text(lang, .resolution), .width = @min(wide, 172 * u), .option = .resolution });
-    ctl.combo(app, size, .resolution, text(lang, .badge_default));
+    var size_buf: [40]u8 = undefined;
+    ctl.combo(app, size, .resolution, model.optionValue(app, inst, .resolution, &size_buf));
     var path_buf: [2048]u8 = undefined;
-    const folder = if (app.store) |store| std.mem.print(&path_buf, "{s}\\{s}\\minecraft", .{ store.root, inst.id }) catch inst.id else inst.id;
-    const path = card(app, row(area, extra + pitch * 5, h), .{ .icon = model.icons[1], .title = text(lang, .isolated_folder), .subtitle = folder, .width = 128 * u });
+    const folder = inst.external_path orelse if (app.store) |store| std.mem.print(&path_buf, "{s}\\{s}\\minecraft", .{ store.root, inst.id }) catch inst.id else inst.id;
+    const path = card(app, row(area, extra + pitch * 5, h), .{ .icon = model.icons[1], .title = text(lang, if (inst.external_path != null) .external_game else .isolated_folder), .subtitle = folder, .width = 128 * u });
     button(app, path, .{ .text = text(lang, .open_folder), .hit = .{ .folder = .instance } });
 }
 fn section(app: *App, area: Rect, key: l10n.Key) void {
@@ -273,11 +269,21 @@ fn settings(app: *App, area: Rect) void {
     ctl.combo(app, nav_style, .nav_style, text(lang, if (app.config.settings.nav_style == .left) .nav_style_left else .nav_style_top));
     section(app, row(area, 320 * u, 28 * u), .launcher_behavior);
     const behavior = card(app, row(area, 354 * u, 64 * u), .{ .icon = "\u{e737}", .title = text(lang, .after_launch), .width = w });
-    ctl.combo(app, behavior, .behavior, text(lang, .keep_window));
+    ctl.combo(app, behavior, .behavior, text(lang, switch (app.config.settings.after_launch) {
+        .keep => .keep_window,
+        .tray => .minimize_tray,
+        .hide => .hide_window,
+    }));
     const sound = card(app, row(area, 422 * u, 64 * u), .{ .icon = "\u{e767}", .title = text(lang, .label_element_sound), .width = 40 * u });
     ctl.toggle(app, sound, .sound);
     section(app, row(area, 504 * u, 28 * u), .storage_network);
     dataFolder(app, row(area, 538 * u, 64 * u));
+    const parallel = card(app, row(area, 606 * u, 64 * u), .{ .icon = "\u{e896}", .title = text(lang, .parallel_downloads), .subtitle = text(lang, .parallel_note), .width = 80 * u });
+    ctl.input(app, parallel, .parallel_downloads, "0");
+    const mirror = card(app, row(area, 674 * u, 64 * u), .{ .icon = "\u{e774}", .title = text(lang, .mirror_title), .subtitle = text(lang, .mirror_note), .width = w });
+    ctl.input(app, mirror, .mirror_base, "https://");
+    const forward = card(app, row(area, 742 * u, 64 * u), .{ .icon = "\u{e8a5}", .title = text(lang, .forward_log), .width = 40 * u });
+    ctl.toggle(app, forward, .forward_log);
 }
 fn about(app: *App, area: Rect) void {
     const u = app.scale;
@@ -291,18 +297,18 @@ fn about(app: *App, area: Rect) void {
     label(app, box(badges.x + 82 * u, badges.y, badges.w - 82 * u, badges.h), modeText(app), font.caption, .secondary, .left);
     _ = card(app, row(area, 120 * u, 64 * u), .{ .icon = "\u{e8f1}", .title = text(lang, .about_project), .subtitle = "Apache License 2.0", .width = 0 });
     dataFolder(app, row(area, 188 * u, 64 * u));
-    const update = card(app, row(area, 256 * u, 64 * u), .{ .icon = "\u{e72c}", .title = text(lang, .launcher_updates), .width = 156 * u });
-    button(app, update, .{ .text = text(lang, .check_updates), .hit = .{ .placeholder = .update_pending } });
+    const update = card(app, row(area, 256 * u, 64 * u), .{ .icon = "\u{e72c}", .title = text(lang, .launcher_updates), .subtitle = text(lang, .update_pending), .width = 156 * u });
+    button(app, update, .{ .text = text(lang, .check_updates), .hit = null });
 }
 
 fn extent(app: *const App, page: Page, width: f32) f32 {
     const u = app.scale;
     return switch (page) {
         .home => 0,
-        .instances => if (app.instances.len > 0 and app.manage.index == 0) 404 * u + actionRowHeight(width, u) else 126 * u,
+        .instances => if (app.instances.len > 0 and app.manage.index >= 2) files.extent(app, width) else if (app.instances.len > 0 and app.manage.index == 0) 404 * u + actionRowHeight(width, u) else 126 * u,
         .versions, .accounts => library.extent(app, page, width),
         .logs => debug_page.extent(app, width),
-        .settings => 602 * u,
+        .settings => 806 * u,
         .about => 320 * u,
     };
 }

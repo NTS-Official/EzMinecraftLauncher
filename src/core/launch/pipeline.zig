@@ -17,6 +17,8 @@ const download = @import("../net/download.zig");
 const http_meta_mod = @import("../net/http_meta.zig");
 const java_mod = @import("../java/java.zig");
 const launch = @import("launch.zig");
+pub const diagnostics = @import("diagnostics.zig");
+const monitor = @import("monitor.zig");
 const launch_plan_mod = @import("launch_plan.zig");
 const mirror_mod = @import("../net/mirror.zig");
 const natives = @import("../game/natives.zig");
@@ -129,9 +131,12 @@ pub const Progress = struct {
     command_line_buf: std.ArrayListUnmanaged(u8) = .empty,
     command_line_ready: bool = false,
     /// Process id of the running game, `0` when nothing is running. Published
-    /// before the pipeline blocks in `child.wait()` so the UI can offer
+    /// before the launch worker starts monitoring the child so the UI can offer
     /// "结束游戏" while the log is still being read.
     game_pid: u32 = 0,
+    /// Borrowed under mutex, revoked before wait or detach closes the handle.
+    game_handle: ?std.os.windows.HANDLE = null,
+    game_serial: u64 = 0,
     /// Exit code of the game process; -1 while it runs and after a kill that
     /// left no code behind.
     exit_code: i32 = -1,
@@ -176,6 +181,8 @@ pub const Options = struct {
     launcher_dir: ?[]const u8 = null,
     /// When false the pipeline stops right before spawning java.
     dry_run: bool = false,
+    resolution: ?[2]u16 = null,
+    forward_log: bool = false,
     /// Optional override for the game directory.
     game_dir: ?[]const u8 = null,
     /// Skip object verification only when requested. Old clients still use virtual paths.
@@ -647,9 +654,9 @@ pub fn run(
     // version JSON that happens to carry its own heap flags.
     var prefix_count: usize = 0;
     if (options.memory_mb) |memory_mb| {
-        try jvm.insert(arena, prefix_count, try std.fmt.allocPrint(arena, "-Xms{d}M", .{memory_mb / 2}));
+        try jvm.insert(arena, prefix_count, try arena.print("-Xms{d}M", .{memory_mb / 2}));
         prefix_count += 1;
-        try jvm.insert(arena, prefix_count, try std.fmt.allocPrint(arena, "-Xmx{d}M", .{memory_mb}));
+        try jvm.insert(arena, prefix_count, try arena.print("-Xmx{d}M", .{memory_mb}));
         prefix_count += 1;
     }
     var extra_args = std.mem.tokenizeAny(u8, options.extra_jvm_args, " \t");
@@ -660,6 +667,7 @@ pub fn run(
 
     var game = try args_mod.expandAll(arena, plan.game_args, vars, &unknown);
     defer args_mod.freeAll(arena, &game);
+    if (supportsResolution(plan.main_class)) try setResolution(arena, &game, options.resolution);
 
     const java = if (options.java_path) |explicit|
         try java_mod.fromPath(allocator, explicit)
@@ -688,7 +696,8 @@ pub fn run(
 
     if (!options.dry_run) {
         const cwd = plan.game_dir;
-        var child = try launch.spawn(allocator, command.argv.items, cwd);
+        const output: launch.Output = if (builtin.target.os.tag == .windows and options.forward_log) .forward else .ignore;
+        var child = try launch.spawnGame(command.argv.items, cwd, output);
         // Publish the pid before blocking: the launcher stays open so the user
         // can read the log, exactly like Prism's "keep launcher open"
         // behaviour, and needs a way to stop a game that is already running.
@@ -696,21 +705,34 @@ pub fn run(
         const pid = launch.processId(&child);
         progress.mutex.lock();
         progress.game_pid = pid;
+        progress.game_serial +%= 1;
+        if (builtin.target.os.tag == .windows) progress.game_handle = child.id;
         progress.stage = .running;
         progress.publish(.{ .game_running = .{ .pid = pid } });
         progress.mutex.unlock();
 
-        // The exit code is the only crash signal a launcher gets for free: the
-        // game writes `crash-reports/` itself, but a hard kill (or a JVM that
-        // never got that far) is only visible here.
-        const term: ?std.process.Child.Term = child.wait(core_io.get()) catch null;
-        const exit_code: i32 = if (term) |t| switch (t) {
+        const completion = if (builtin.target.os.tag == .windows)
+            monitor.watch(core_io.get(), &child, &progress.cancel, @import("../base/logging.zig").global)
+        else
+            monitor.Completion.exited;
+        progress.mutex.lock();
+        progress.game_handle = null;
+        progress.game_pid = 0;
+        progress.mutex.unlock();
+        if (builtin.target.os.tag == .windows and completion != .exited) {
+            monitor.detach(&child);
+            return if (completion == .detached) Error.Cancelled else error.GameWaitFailed;
+        }
+        const term = child.wait(core_io.get()) catch |err| {
+            if (builtin.target.os.tag == .windows) monitor.detach(&child);
+            return err;
+        };
+        const exit_code: i32 = switch (term) {
             .exited => |code| @intCast(code),
             else => -1,
-        } else -1;
+        };
 
         progress.mutex.lock();
-        progress.game_pid = 0;
         progress.exit_code = exit_code;
         progress.mutex.unlock();
     }
@@ -886,7 +908,7 @@ fn verifyAssets(
             var rel_buf: [43]u8 = undefined;
             const rel = entry.relPath(&rel_buf);
             try tasks.append(arena, .{
-                .url = try std.fmt.allocPrint(arena, "{s}/{s}", .{ assets_base_url, rel }),
+                .url = try arena.print("{s}/{s}", .{ assets_base_url, rel }),
                 .dest_path = try std.fs.path.join(arena, &.{ dirs.assets_objects, rel }),
                 .expected_sha1 = entry.hash,
                 .expected_size = entry.size,
@@ -1018,4 +1040,70 @@ test "offline checks reject missing resources and corrupt jars, while skipping a
     try std.testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ dirs.assets, "virtual", "legacy" }), files.game_assets_override);
     progress.requestCancel();
     try std.testing.expectError(Error.Cancelled, verify(arena, gpa, &dirs, options, &progress));
+}
+
+/// The pre-1.6 LaunchWrapper path ignores custom width and height.
+pub fn supportsResolution(main_class: []const u8) bool {
+    return std.mem.eql(u8, main_class, "net.minecraft.client.main.Main");
+}
+
+test "LaunchWrapper cannot apply custom dimensions" {
+    try std.testing.expect(!supportsResolution("net.minecraft.launchwrapper.Launch"));
+    try std.testing.expect(supportsResolution("net.minecraft.client.main.Main"));
+}
+
+fn setResolution(gpa: std.mem.Allocator, game: *std.ArrayList([]const u8), resolution: ?[2]u16) !void {
+    const size = resolution orelse return;
+    if (size[0] == 0 or size[1] == 0) return error.InvalidResolution;
+    var i: usize = 0;
+    while (i < game.items.len) {
+        const arg = game.items[i];
+        const separate = std.mem.eql(u8, arg, "--width") or std.mem.eql(u8, arg, "--height");
+        if (!separate and !std.mem.startsWith(u8, arg, "--width=") and !std.mem.startsWith(u8, arg, "--height=")) {
+            i += 1;
+            continue;
+        }
+        gpa.free(game.orderedRemove(i));
+        if (separate and i < game.items.len and !std.mem.startsWith(u8, game.items[i], "--")) gpa.free(game.orderedRemove(i));
+    }
+    try game.ensureUnusedCapacity(gpa, 4);
+    for ([_][]const u8{ "--width", "--height" }, size) |key, value| {
+        game.appendAssumeCapacity(try gpa.dupe(u8, key));
+        game.appendAssumeCapacity(try gpa.print("{d}", .{value}));
+    }
+}
+
+test "resolution replaces manifest flags once and preserves other arguments" {
+    const gpa = std.testing.allocator;
+    var game: std.ArrayList([]const u8) = .empty;
+    defer args_mod.freeAll(gpa, &game);
+    for ([_][]const u8{ "--width", "800", "--fullscreen", "--height=600", "--width=640" }) |arg| {
+        try game.ensureUnusedCapacity(gpa, 1);
+        game.appendAssumeCapacity(try gpa.dupe(u8, arg));
+    }
+    try setResolution(gpa, &game, .{ 1920, 1080 });
+    const expected = [_][]const u8{ "--fullscreen", "--width", "1920", "--height", "1080" };
+    try std.testing.expectEqual(expected.len, game.items.len);
+    for (expected, game.items) |want, got| try std.testing.expectEqualStrings(want, got);
+    try std.testing.expectError(error.InvalidResolution, setResolution(gpa, &game, .{ 0, 720 }));
+}
+
+test "legacy game resolution follows the main class and defaults to no flags" {
+    const gpa = std.testing.allocator;
+    var game: std.ArrayList([]const u8) = .empty;
+    defer args_mod.freeAll(gpa, &game);
+    const options = Options{ .version_id = "1.6.4" };
+    try setResolution(gpa, &game, options.resolution);
+    try std.testing.expectEqual(0, game.items.len);
+    try setResolution(gpa, &game, .{ 1280, 720 });
+    var command = try launch.build(gpa, "java", &.{"-Xmx1G"}, "Main", game.items);
+    defer command.deinit();
+    const expected = [_][]const u8{ "java", "-Xmx1G", "Main", "--width", "1280", "--height", "720" };
+    try std.testing.expectEqual(expected.len, command.argv.items.len);
+    for (expected, command.argv.items) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "launch diagnostics modules" {
+    std.testing.refAllDecls(monitor);
+    std.testing.refAllDecls(diagnostics);
 }

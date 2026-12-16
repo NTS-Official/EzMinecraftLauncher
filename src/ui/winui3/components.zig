@@ -100,6 +100,7 @@ pub fn toggle(app: *App, area: Rect, key: model.Switch) void {
         .assets => .instance_check,
         .global_assets => .check_assets,
         .sound => .element_sound,
+        .forward_log => .forward_log,
         .accent => .system_accent,
         .autoscroll => .log_autoscroll,
     };
@@ -107,6 +108,7 @@ pub fn toggle(app: *App, area: Rect, key: model.Switch) void {
         .assets => (model.selected(app) orelse return).check_assets,
         .global_assets => app.config.launch.check_resources,
         .sound => app.config.settings.element_sound,
+        .forward_log => app.config.settings.forward_log,
         .accent => app.follow_accent,
         .autoscroll => app.log_autoscroll,
     };

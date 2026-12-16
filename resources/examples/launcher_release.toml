@@ -15,6 +15,10 @@ language = "zh_cn" # Your language
 theme = "system"
 nav_style = "left"
 element_sound = false
+after_launch = "keep"
+follow_accent = true
+forward_log = false
+mirror_base = ""
 dpi_awareness = true
 
 # Launcher's log, not related with the game.

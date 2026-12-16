@@ -1,0 +1,58 @@
+title = "EMCL instance.json"
+
+[toml-schema]
+version = "1.0.0"
+
+[elements.schema]
+type = "integer"
+default = 1
+
+[elements.id]
+type = "string"
+description = "实例元数据目录名"
+
+[elements.name]
+type = "string"
+
+[elements.version_id]
+type = "string"
+
+[elements.jvm_args]
+type = "string"
+default = ""
+
+[elements.java_path]
+type = "string"
+default = ""
+
+[elements.memory_mb]
+type = "integer"
+min = 0
+default = 0
+
+[elements.check_assets]
+type = "boolean"
+default = true
+
+[elements.created_ms]
+type = "integer"
+default = 0
+
+[elements.resolution]
+type = "array"
+itemtype = "integer"
+minitems = 2
+maxitems = 2
+nullable = true
+description = "[宽, 高]，宽 320–16384，高 200–16384；缺省或 null 使用游戏默认值。"
+
+[elements.external_path]
+type = "string"
+nullable = true
+description = "外部游戏目录的绝对路径；缺省或 null 使用实例自有目录。"
+
+[elements.external_mode]
+type = "string"
+enum = ["game_only", "full"]
+default = "game_only"
+description = "game_only 仅关联游戏数据；full 同时使用外部目录的版本、依赖和资源。"

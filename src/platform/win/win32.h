@@ -27,6 +27,7 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 // Packaged app discovery and IApplicationActivationManager.
+#include <shellapi.h>
 #include <appmodel.h>
 #include <shobjidl.h>
 

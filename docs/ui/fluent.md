@@ -11,6 +11,10 @@ page_module.addImport("fluent", pkg.module("fluent"));
 
 [双页示例](../../src/ui/examples/fluent.zig) 只导入 `std` 和 `fluent`。`zig build test-ui` 可单独运行控件测试和示例：WARP 离屏绘制两种不同的页面布局，读回并比较内容区像素，不弹窗口。
 
+## 列表布局
+
+`ui.list.layout(width, scale)` 返回工具栏换行、首行位置和行距。`ui.list.extent(grid, count)` 计算滚动高度，`ui.list.actions(n, area, gap)` 将操作区均分为 n 个按钮区域。
+
 ## 组装页面
 
 每个窗口保存一份 `ui.navigation.State` 和按显示顺序排列的 `[]ui.navigation.Item`，每个条目提供 UTF-8 的 `label` 和可选图标。末尾可连续放置 `.role = .footer` 条目，左栏按顺序贴底，顶部模式下靠右显示图标。`separator_before` 在左栏分隔相邻组。页面标识与条目下标的对应关系由应用决定。不要跨帧引用临时文本。

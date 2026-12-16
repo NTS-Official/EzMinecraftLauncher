@@ -259,9 +259,15 @@ fn paintAccounts(app: *model.App, area: Rect) void {
     const names = app.config.auth.offline_usernames;
     if (names.len == 0) return ctl.empty(app, area, account_icon, l10n.text(app.lang, .no_accounts), null);
     const visible = visibleCards(app, area, names.len);
-    const compact = area.w < 340 * u;
+    const compact = area.w < 426 * u;
     for (names[visible.first..visible.end], visible.first..) |name, i| {
-        paintCard(app, cardRect(area, u, i), .{ .icon = account_icon, .title = name, .subtitle = l10n.text(app.lang, .offline) }, &.{
+        const selected = std.mem.eql(u8, name, app.config.auth.selected_offline_username);
+        paintCard(app, cardRect(area, u, i), .{ .icon = account_icon, .title = name, .subtitle = l10n.text(app.lang, if (selected) .current_account else .offline) }, &.{
+            .{ .width = if (area.w < 480 * u) 34 else 92, .button = .{
+                .icon = "\u{e73e}",
+                .text = if (area.w < 480 * u) "" else l10n.text(app.lang, .use_account),
+                .hit = if (selected) null else .{ .select_account = i },
+            } },
             .{ .width = if (compact) 34 else 102, .button = .{
                 .icon = "\u{e70f}",
                 .text = if (compact) "" else l10n.text(app.lang, .rename),

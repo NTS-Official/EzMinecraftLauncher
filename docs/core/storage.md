@@ -24,7 +24,7 @@
 | 实例 | `<启动器数据目录>\instances\<id>\` |
 | 诊断包 | `<启动器数据目录>\diagnostics.txt` |
 
-共享游戏根目录存放 `versions`、`libraries`、`assets` 和日志配置。`--root` 只切换游戏根目录；Java 和实例仍归启动器数据目录管理。旧版镜像在 `assets\virtual\<索引>`，早期版本还会在实际游戏工作目录里建立 `resources`。实例启动时写入实例自己的 `minecraft` 目录。
+共享游戏根目录存放 `versions`、`libraries`、`assets` 和日志配置。`--root` 只切换游戏根目录；Java 和实例仍归启动器数据目录管理。旧版镜像在 `assets\virtual\<索引>`，早期版本还会在实际游戏工作目录里建立 `resources`。未关联外部目录的实例写入自己的 `minecraft` 目录。
 
 ## config.zig
 
@@ -48,6 +48,10 @@ try mcl.config.save(allocator, cfg, config_path);
 | properties | `schema_version` | 整数 | 2 | 文档版本，0 读入后修复 |
 | settings | `theme` | `Theme` | `.system` | `system` / `light` / `dark` |
 | settings | `nav_style` | `NavStyle` | `.left` | 导航样式：`left` / `top` |
+| settings | `follow_accent` | 布尔 | `true` | 跟随系统强调色 |
+| settings | `after_launch` | 枚举 | `keep` | `keep` 保持窗口，`tray` 托盘，`hide` 隐藏 |
+| settings | `forward_log` | 布尔 | `false` | 下次启动时转发游戏输出 |
+| settings | `mirror_base` | 字符串 | `""` | 资源镜像 HTTPS 根地址，空值使用官方源 |
 | settings | `element_sound` | 布尔 | `false` | 交互音效开关 |
 | settings | `dpi_awareness` | 布尔 | `true` | `true` = PerMonitorV2 感知；`false` = 不感知（DWM 位图拉伸）。UI 启动时、首窗口之前由 `system.setProcessDpiAwareness` 应用，改动需重启生效 |
 | settings | `log` | 布尔 | `true` | 启动器自身日志开关，与游戏日志无关 |
@@ -115,4 +119,5 @@ defer mcl.instances.Store.freeList(allocator, list);
 - `store.create(allocator, name, version_id) !Instance`：id 由 `slugify(name)` + 日期生成，冲突时追加序号。
 - `store.load(allocator, id)` / `store.save(allocator, &instance)` / `store.remove(allocator, id)` / `store.duplicate(allocator, id, new_name)`。
 - `store.jsonPath(allocator, id)`：`instance.json` 路径；`instance.minecraftDir(allocator, store.root)`：
-  实例游戏目录。
+  解析实例游戏目录，外部路径不存在时返回错误。`external_path` 为空使用内部目录。`external_mode` 取 `game_only` 或 `full`，分别对应仅关联游戏数据和关联完整安装。解除关联只移除本地记录。
+- `resolution` 为 `[宽, 高]` 或 `null`。剪贴板格式为 `{"version":1,"settings":{"resolution":[1280,720]}}`，可选字段 `name`、`memory`、`java`、`assets`、`resolution`、`jvm`。

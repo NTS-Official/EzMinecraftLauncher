@@ -1,6 +1,7 @@
 //! Window-modal surfaces. The shell owns opening, closing and all actions.
 const std = @import("std");
 const ui = @import("fluent");
+const profiles = @import("profiles.zig");
 const model = @import("model.zig");
 const layout = @import("layout.zig");
 const ctl = @import("components.zig");
@@ -31,6 +32,7 @@ const Content = struct {
 const View = union(enum) {
     content: Content,
     broadcast: model.Option,
+    exchange,
 };
 
 const Panel = struct {
@@ -62,6 +64,8 @@ pub fn paint(app: *App, bounds: Rect) void {
             .placeholder = .placeholder_username,
             .available = index < app.config.auth.offline_usernames.len,
         } },
+        .custom_resolution => .{ .content = .{ .title = .custom_resolution, .action = .apply, .placeholder = .resolution_hint } },
+        .import_settings, .export_settings => .exchange,
         .delete_account, .delete_instance => .{ .content = deleteContent(app) },
         .create => |index| .{ .content = versionContent(.new_instance, .new_instance, if (index < app.version_ids.items.len) app.version_ids.items[index] else null) },
         .install => |index| blk: {
@@ -83,7 +87,7 @@ pub fn paint(app: *App, bounds: Rect) void {
     const r = &app.renderer;
     const dim: f32 = if (app.theme.mode == .dark) 0.58 else 0.36;
     draw.fillRect(r, bounds, draw.Color.hex(0).withAlpha(dim * reveal));
-    const count = app.instances.len - @intFromBool(app.selected_instance < app.instances.len);
+    const count = if (view == .exchange) app.modal.selected.len else app.instances.len - @intFromBool(app.selected_instance < app.instances.len);
     const panel = arrangePanel(bounds, app.scale, view, count, app.modal.issue, dialogScale(app.modal.reveal, reveal)) orelse {
         app.modal.visible = 0;
         return;
@@ -105,6 +109,7 @@ pub fn paint(app: *App, bounds: Rect) void {
     defer draw.popClip(r);
     widgets.divider(r, &app.theme, layout.box(panel.actions.x, panel.actions.y - panel.gap, panel.actions.w, 1), app.scale);
     switch (view) {
+        .exchange => paintExchange(app, panel),
         .content => |content| paintContent(app, panel, content),
         .broadcast => |option| paintBroadcast(app, panel, .{ .option = option, .count = count }),
     }
@@ -127,12 +132,12 @@ fn deleteContent(app: *App) Content {
         if (live_name) |name| app.dialog_name.set(name);
     }
     const saved_name = app.dialog_name.slice();
-    const title: l10n.Key = if (deleting_instance) .delete_instance else .delete_account;
+    const title: l10n.Key = if (app.modal.unlinked) .unlink_instance else if (deleting_instance) .delete_instance else .delete_account;
     return .{
         .title = title,
         .action = title,
         .subject = if (saved_name.len != 0) saved_name else live_name,
-        .warning = if (deleting_instance) .remove_instance_note else null,
+        .warning = if (app.modal.unlinked) .unlink_note else if (deleting_instance) .remove_instance_note else null,
         .available = if (closing) saved_name.len != 0 else live_name != null,
     };
 }
@@ -161,8 +166,8 @@ fn arrangePanel(bounds: Rect, u: f32, view: View, target_count: usize, issue: ?l
     const pad = (if (compact) @as(f32, 16) else 24) * u;
     const gap = (if (compact) @as(f32, 6) else 8) * u;
     const control = control_height * u;
-    const is_broadcast = view == .broadcast;
-    const width = @min(bounds.w - 2 * margin, (if (is_broadcast) @as(f32, 560) else 440) * u);
+    const wide = view != .content;
+    const width = @min(bounds.w - 2 * margin, (if (wide) @as(f32, 560) else 440) * u);
     if (width <= 2 * pad or bounds.h <= 2 * margin) return null;
 
     const actions = if (width - 2 * pad < 280 * u) 2 * control + gap else control;
@@ -171,6 +176,7 @@ fn arrangePanel(bounds: Rect, u: f32, view: View, target_count: usize, issue: ?l
         .content => |form| (if (form.subject != null) ty.body.line_height * u + gap else 0) +
             (if (form.placeholder != null) control + gap else 0) +
             (if (form.warning != null) message_height * u else 0),
+        .exchange => message_height * u + gap + @as(f32, @floatFromInt(@max(4, target_count))) * exchange_pitch * u,
         .broadcast => ty.body.line_height * u + gap + chip_height * u + gap +
             (if (target_count == 0) message_height * u else @as(f32, @floatFromInt(@min(target_count, 7))) * target_pitch * u),
     };
@@ -219,7 +225,7 @@ fn paintContent(app: *App, panel: Panel, content: Content) void {
         .{ .text = l10n.text(app.lang, .btn_cancel), .hit = .dialog_close },
         .{
             .text = l10n.text(app.lang, content.action),
-            .style = if (content.action == .delete_instance or content.action == .delete_account) .standard else .accent,
+            .style = if (content.action == .unlink_instance or content.action == .delete_instance or content.action == .delete_account) .standard else .accent,
             .hit = if (content.available) .dialog_accept else null,
         },
     });
@@ -243,9 +249,8 @@ fn paintBroadcast(app: *App, panel: Panel, view: Broadcast) void {
     const filters = [_]struct { filter: model.Filter, key: l10n.Key }{
         .{ .filter = .all, .key = .all_targets },
         .{ .filter = .version, .key = .same_version },
-        .{ .filter = .loader, .key = .same_loader },
     };
-    const chip_width = @max(0, (chips.w - 2 * panel.gap) / filters.len);
+    const chip_width = @max(0, (chips.w - panel.gap) / filters.len);
     for (filters, 0..) |filter, i| {
         const x = chips.x + @as(f32, @floatFromInt(i)) * (chip_width + panel.gap);
         ctl.chip(app, layout.box(x, chips.y, chip_width, chips.h), l10n.text(app.lang, filter.key), app.modal.filter == filter.filter, .{ .filter = filter.filter });
@@ -270,7 +275,7 @@ fn paintBroadcast(app: *App, panel: Panel, view: Broadcast) void {
 const TargetRows = struct { first: usize, visible: usize };
 
 fn targetRows(height: f32, pitch: f32, total: usize, first: usize) TargetRows {
-    const visible = @min(total, @as(usize, @intFromFloat(height / pitch)));
+    const visible = @min(total, @as(usize, @intFromFloat(@max(0, height) / pitch)));
     return .{ .visible = visible, .first = if (visible == 0) 0 else @min(first, total - visible) };
 }
 
@@ -294,29 +299,131 @@ fn paintTargets(app: *App, area: Rect, view: Broadcast) void {
     const bar = ui.frame.scrollBar(track, ui.frame.rows(rows.first, rows.visible, view.count), .{ .scale = u });
     const width = area.w - if (bar) |value| value.zone.w else @as(f32, 0);
     const r = &app.renderer;
-    const p = &app.theme.palette;
     for (0..rows.visible) |row| {
         const index = targetIndex(rows.first + row, app.selected_instance);
         const instance = &app.instances[index];
         const rect = layout.box(area.x, area.y + @as(f32, @floatFromInt(row)) * pitch, width, pitch - 2 * u);
-        const hit: model.Hit = .{ .target_check = index };
-        const enabled = app.modal.selected.len == app.instances.len;
-        const checked = enabled and app.modal.selected[index];
-        const hovered = enabled and model.sameHit(app.hot, hit);
-        const pressed = enabled and model.sameHit(app.pressed, hit);
-        const fill = if (pressed) p.subtle_pressed else if (hovered) p.subtle_hover else if (checked) p.subtle_selected else p.control_fill;
-        draw.fillRound(r, rect, ui.tokens.radii.control * u, ui.theme.color(fill));
-        const inner = layout.box(rect.x + 8 * u, rect.y, rect.w - 16 * u, rect.h);
-        widgets.checkbox(r, &app.theme, layout.left(inner, 20 * u, inner.h), checked, .{ .hovered = hovered, .pressed = pressed, .disabled = !enabled }, u);
+        const inner = paintCheck(app, rect, index);
         const value_rect = layout.right(inner, @min(122 * u, inner.w * 0.36), inner.h);
         const name = layout.box(inner.x + 28 * u, inner.y, value_rect.x - inner.x - 34 * u, inner.h);
         var value_buf: [64]u8 = undefined;
         const value = model.optionValue(app, instance, view.option, &value_buf);
         ctl.label(app, name, instance.name, ty.body, .primary, .left);
         ctl.label(app, value_rect, value, ty.caption, .secondary, .right);
-        if (enabled) ctl.pushHit(app, rect, hit);
     }
     if (bar) |value| widgets.scrollbar(r, &app.theme, value);
+}
+
+fn paintCheck(app: *App, rect: Rect, index: usize) Rect {
+    const r = &app.renderer;
+    const u = app.scale;
+    const p = &app.theme.palette;
+    const hit: model.Hit = .{ .target_check = index };
+    const enabled = index < app.modal.selected.len;
+    const checked = enabled and app.modal.selected[index];
+    const hovered = enabled and model.sameHit(app.hot, hit);
+    const pressed = enabled and model.sameHit(app.pressed, hit);
+    const fill = if (pressed) p.subtle_pressed else if (hovered) p.subtle_hover else if (checked) p.subtle_selected else p.control_fill;
+    draw.fillRound(r, rect, ui.tokens.radii.control * u, ui.theme.color(fill));
+    const inner = layout.box(rect.x + 8 * u, rect.y, rect.w - 16 * u, rect.h);
+    widgets.checkbox(r, &app.theme, layout.left(inner, 20 * u, inner.h), checked, .{ .hovered = hovered, .pressed = pressed, .disabled = !enabled }, u);
+    if (enabled) ctl.pushHit(app, rect, hit);
+    return inner;
+}
+
+const exchange_pitch = 52;
+
+fn paintExchange(app: *App, panel: Panel) void {
+    const exchange = &app.modal.exchange;
+    const importing = app.modal.kind == .import_settings;
+    const title: l10n.Key = if (exchange.review) .exchange_review else if (importing) .import_settings else .export_settings;
+    const note: l10n.Key = if (exchange.review) .exchange_warning else if (importing) .exchange_preview else .exchange_export;
+    const u = app.scale;
+    ctl.label(app, panel.title, l10n.text(app.lang, title), ty.subtitle, .primary, .left);
+    const header = layout.row(panel.body, 0, message_height * u);
+    paintMessage(app, header, l10n.text(app.lang, note), if (exchange.review) .critical else .secondary);
+    const y = header.bottom() + panel.gap;
+    const list = layout.box(panel.body.x, y, panel.body.w, @max(0, panel.body.bottom() - y));
+    if (exchange.review) paintReview(app, list) else paintDifferences(app, list);
+    const action: l10n.Key = if (exchange.review) .confirm else if (importing) .apply else .copy_clipboard;
+    paintActions(app, panel, .{
+        .{ .text = l10n.text(app.lang, .btn_cancel), .hit = .dialog_close },
+        .{ .text = l10n.text(app.lang, action), .style = .accent, .hit = if (model.selectedCount(&app.modal) > 0 and app.modal.visible > 0) .dialog_accept else null },
+    });
+}
+
+fn paintDifferences(app: *App, area: Rect) void {
+    const inst = model.selected(app) orelse return;
+    const exchange = &app.modal.exchange;
+    const proposed = profiles.preview(exchange);
+    const u = app.scale;
+    const pitch = exchange_pitch * u;
+    const rows = targetRows(area.h, pitch, exchange.len, app.modal.first);
+    app.modal.first = rows.first;
+    app.modal.visible = rows.visible;
+    if (rows.visible == 0) return;
+    const bar = ui.frame.scrollBar(area, ui.frame.rows(rows.first, rows.visible, exchange.len), .{ .scale = u });
+    const width = area.w - if (bar) |value| value.zone.w else @as(f32, 0);
+    for (0..rows.visible) |row| {
+        const i = rows.first + row;
+        const option = exchange.options[i];
+        const inner = paintCheck(app, layout.box(area.x, area.y + @as(f32, @floatFromInt(row)) * pitch, width, pitch - 2 * u), i);
+        const label = layout.box(inner.x + 28 * u, inner.y + 3 * u, inner.w - 28 * u, 22 * u);
+        ctl.label(app, label, l10n.text(app.lang, model.optionName(option)), ty.body, .primary, .left);
+        const line = layout.box(label.x, label.bottom(), label.w, 20 * u);
+        var before: [64]u8 = undefined;
+        const previous = exchangeValue(app, inst, option, &before);
+        if (app.modal.kind == .export_settings) {
+            ctl.label(app, line, previous, ty.caption, .secondary, .left);
+            continue;
+        }
+        const half = (line.w - 24 * u) / 2;
+        var after: [64]u8 = undefined;
+        ctl.label(app, layout.left(line, half, line.h), previous, ty.caption, .secondary, .left);
+        ctl.label(app, layout.center(line, 24 * u, line.h), "→", ty.body, .secondary, .center);
+        ctl.label(app, layout.right(line, half, line.h), exchangeValue(app, &proposed, option, &after), ty.caption, .accent, .left);
+    }
+    if (bar) |value| widgets.scrollbar(&app.renderer, &app.theme, value);
+}
+
+fn exchangeValue(app: *App, inst: *const @import("emcl").instances.Instance, option: model.Option, buf: []u8) []const u8 {
+    if (option == .memory and inst.memory_mb == 0) return l10n.text(app.lang, .follow_global);
+    return model.optionValue(app, inst, option, buf);
+}
+
+// Show every character of selected launch settings, including the tail of long arguments.
+fn paintReview(app: *App, area: Rect) void {
+    const exchange = &app.modal.exchange;
+    const proposed = profiles.preview(exchange);
+    const u = app.scale;
+    const pitch = 22 * u;
+    app.modal.visible = 0;
+    var total: usize = 0;
+    for (exchange.options[0..exchange.len], app.modal.selected) |option, picked| {
+        if (!picked or !profiles.sensitive(option)) continue;
+        var buf: [64]u8 = undefined;
+        var rest = model.optionValue(app, &proposed, option, &buf);
+        var heading = true;
+        while (heading or rest.len > 0) : (total += 1) {
+            var fit_buf: [512]u8 = undefined;
+            const width = area.w - 16 * u;
+            const fit = widgets.elide(&app.renderer, rest, width, ty.caption.size * u, .ui, &fit_buf);
+            const len = if (fit.ptr == rest.ptr) rest.len else fit.len -| "…".len;
+            if (len == 0 and !heading) return;
+            const y = @as(f32, @floatFromInt(total -| app.modal.first)) * pitch;
+            if (total >= app.modal.first and y + pitch <= area.h) {
+                const line = layout.box(area.x, area.y + y, width, pitch);
+                if (heading) ctl.label(app, line, l10n.text(app.lang, model.optionName(option)), ty.body, .primary, .left) else ctl.label(app, line, rest[0..len], ty.caption, .secondary, .left);
+            }
+            if (!heading) rest = rest[len..];
+            heading = false;
+        }
+    }
+    exchange.review_lines = total;
+    const rows = targetRows(area.h, pitch, total, app.modal.first);
+    app.modal.first = rows.first;
+    app.modal.visible = rows.visible;
+    if (rows.visible > 0) if (ui.frame.scrollBar(area, ui.frame.rows(rows.first, rows.visible, total), .{ .scale = u })) |bar| widgets.scrollbar(&app.renderer, &app.theme, bar);
 }
 
 fn paintPair(app: *App, line: Rect, caption: []const u8, value: []const u8) void {
@@ -411,15 +518,10 @@ test "deleting an account keeps the original confirmation name during the fade" 
     try std.testing.expectEqualStrings("Alex", deleteContent(&app).subject orelse return error.MissingSubject);
 }
 
-test "broadcast registers visible targets and keeps just the scrim hit on close" {
-    const bounds = layout.box(0, 0, 400, 360);
+fn testDialogApp(surface: anytype, instances: []@import("emcl").instances.Instance) !App {
     const gpa = std.testing.allocator;
-    const surface = try ui.render_test.initSurface(400, 360);
-    defer ui.render_test.deinitSurface(surface);
-    const mcl = @import("emcl");
-    var instances: [10]mcl.instances.Instance = @splat(.{ .id = "id", .name = "实例 Test", .version_id = "26.3" });
-    var picked: [instances.len]bool = @splat(true);
-    var app: App = .{
+    const bounds = layout.box(0, 0, 400, 360);
+    return .{
         .allocator = gpa,
         .dirs = undefined, // Dialog painting has no filesystem input.
         .config = .{},
@@ -431,11 +533,22 @@ test "broadcast registers visible targets and keeps just the scrim hit on close"
         .instance_name = .{},
         .instance_jvm = .{},
         .jvm_args = .{},
-        .instances = &instances,
+        .instances = instances,
         .selected_instance = 2,
         .renderer = try draw.initOffscreen(surface.device, surface.context, surface.image, bounds),
-        .modal = .{ .kind = .{ .broadcast = .memory }, .selected = &picked, .first = 1, .issue = .partial_save },
     };
+}
+
+test "broadcast registers visible targets and keeps just the scrim hit on close" {
+    const bounds = layout.box(0, 0, 400, 360);
+    const gpa = std.testing.allocator;
+    const surface = try ui.render_test.initSurface(400, 360);
+    defer ui.render_test.deinitSurface(surface);
+    const mcl = @import("emcl");
+    var instances: [10]mcl.instances.Instance = @splat(.{ .id = "id", .name = "实例 Test", .version_id = "26.3" });
+    var picked: [instances.len]bool = @splat(true);
+    var app = try testDialogApp(surface, &instances);
+    app.modal = .{ .kind = .{ .broadcast = .memory }, .selected = &picked, .first = 1, .issue = .partial_save };
     defer draw.deinit(&app.renderer);
     defer app.hits.deinit(gpa);
     app.modal.reveal.set(1);
@@ -461,7 +574,7 @@ test "broadcast registers visible targets and keeps just the scrim hit on close"
         };
         try std.testing.expect(targets > 0 and targets < instances.len - 1);
         try std.testing.expectEqual(app.modal.visible, targets);
-        try std.testing.expectEqual(@as(usize, 3), filters);
+        try std.testing.expectEqual(@as(usize, 2), filters);
         try std.testing.expectEqual(@as(usize, 3), actions);
     }
     app.modal.reveal.begin(app.frame_ms, 1, 0, 167, .linear);
@@ -471,4 +584,71 @@ test "broadcast registers visible targets and keeps just the scrim hit on close"
     try draw.end(&app.renderer);
     try std.testing.expectEqual(@as(usize, 1), app.hits.items.len);
     try std.testing.expectEqual(@as(?model.Hit, .pane), ui.input.hitTest(model.Hit, app.hits.items, .{ .x = 1, .y = 1 }));
+}
+
+test "import renders selectable differences and separately reviews launch settings" {
+    const mcl = @import("emcl");
+    const gpa = std.testing.allocator;
+    const bounds = layout.box(0, 0, 400, 360);
+    const surface = try ui.render_test.initSurface(400, 360);
+    defer ui.render_test.deinitSurface(surface);
+    var instances: [3]mcl.instances.Instance = @splat(.{ .id = "id", .name = "Original", .version_id = "26.3" });
+    var app = try testDialogApp(surface, &instances);
+    defer draw.deinit(&app.renderer);
+    defer app.hits.deinit(gpa);
+    var picked = [_]bool{ true, true, true };
+    const json =
+        \\{"version":1,"settings":{"name":"Changed","java":"custom java","jvm":"-ea"}}
+    ;
+    app.modal = .{ .kind = .import_settings, .selected = &picked, .exchange = try profiles.decodeSettings(gpa, &instances[2], json) };
+    app.modal.reveal.set(1);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &path);
+    var store = try mcl.instances.Store.init(gpa, path[0..n]);
+    defer store.deinit();
+    app.store = store;
+    for (0..2) |step| {
+        app.hits.clearRetainingCapacity();
+        try draw.begin(&app.renderer, draw.Color.hex(0x202020));
+        paint(&app, bounds);
+        try draw.end(&app.renderer);
+        var checks: usize = 0;
+        var actions: usize = 0;
+        for (app.hits.items) |item| switch (item.hit) {
+            .target_check => |i| {
+                try std.testing.expectEqual(checks, i);
+                checks += 1;
+            },
+            .dialog_accept, .dialog_close => actions += 1,
+            .pane => {},
+            else => return error.UnexpectedModalHit,
+        };
+        try std.testing.expectEqual(@as(usize, 2), actions);
+        if (step == 0) {
+            try std.testing.expectEqual(picked.len, checks);
+            _ = @import("overlays.zig").accept(&app);
+            try std.testing.expect(app.modal.exchange.review);
+            try std.testing.expectEqualStrings("Original", instances[2].name);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), checks);
+            try std.testing.expect(app.modal.exchange.review_lines >= 4);
+        }
+    }
+}
+
+test "unlink confirmation keeps its warning after selection changes" {
+    var app: App = undefined;
+    var instances = [_]@import("emcl").instances.Instance{.{ .id = "external", .version_id = "26.3", .name = "Linked", .external_path = "E:\\Game" }};
+    app.instances = &instances;
+    app.selected_instance = 0;
+    app.dialog_name = .{};
+    app.modal = .{ .kind = .delete_instance, .unlinked = true };
+    app.modal.reveal.set(1);
+    try std.testing.expectEqual(l10n.Key.unlink_instance, deleteContent(&app).action);
+    app.instances = &.{};
+    app.modal.reveal.set(0);
+    try std.testing.expectEqual(l10n.Key.unlink_note, deleteContent(&app).warning);
+    try std.testing.expectEqualStrings("Linked", deleteContent(&app).subject orelse return error.MissingSubject);
 }

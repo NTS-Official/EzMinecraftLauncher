@@ -25,6 +25,7 @@ pub const io_fs = @import("base/io_fs.zig");
 pub const logging = @import("base/logging.zig");
 pub const paths = @import("storage/paths.zig");
 pub const config = @import("storage/config.zig");
+pub const game_files = @import("storage/game_files.zig");
 pub const instances = @import("storage/instances.zig");
 pub const http = @import("net/http.zig");
 pub const mirror = @import("net/mirror.zig");
@@ -54,6 +55,7 @@ test {
     testing.refAllDecls(logging);
     testing.refAllDecls(paths);
     testing.refAllDecls(config);
+    testing.refAllDecls(game_files);
     testing.refAllDecls(instances);
     testing.refAllDecls(http);
     testing.refAllDecls(mirror);
