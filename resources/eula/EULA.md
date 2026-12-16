@@ -2,8 +2,8 @@
 
 **Last Updated:** [2026-12-16]  
 **Software:** EzMinecraftLauncher (the "Software")  
-**Maintainer:** [NoTuring_Steve](https://github.com/NTS-Official)
-**Source Repository:** [https://github.com/NTS-Official/EzMinecraftLauncher]
+**Maintainer:** [NoTuring_Steve](https://github.com/NTS-Official)  
+**Source Repository:** [EzMinecraftLauncher Repository](https://github.com/NTS-Official/EzMinecraftLauncher)
 
 Please read this Agreement carefully before using the Software. By downloading, running, or using the Software, you acknowledge that you have read and understood the terms below.
 

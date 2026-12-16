@@ -1,9 +1,9 @@
 # EzMinecraftLauncher 最终用户使用协议与免责声明（EULA）
 
-**最后更新日期：** [2026-12-16]
-**适用软件：** EzMinecraftLauncher（以下简称“本软件”）
-**维护者：** [NoTuring_Steve](https://github.com/NTS-Official)
-**开源仓库：** [https://github.com/NTS-Official/EzMinecraftLauncher]
+**最后更新日期：** [2026-12-16]  
+**适用软件：** EzMinecraftLauncher（以下简称“本软件”）  
+**维护者：** [NoTuring_Steve](https://github.com/NTS-Official)  
+**开源仓库：** [EMCL 源代码](https://github.com/NTS-Official/EzMinecraftLauncher)
 
 在使用本软件前，请仔细阅读本协议。下载、运行或使用本软件即表示您已阅读并知晓以下条款。
 
