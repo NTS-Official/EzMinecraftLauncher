@@ -1,5 +1,31 @@
 # PROCESS
 
+## Linux Tokamak 七页交互预览（2026-12-26）
+
+已接入七页导航、响应式实例列表和详情、账户编辑、模拟下载和启动、调试、主题及键盘操作。默认打开交互预览，`--demo` 保留三层样例。示例数据只存在内存中。
+
+已修复 Wayland 分数缩放启动及切换缩放时画面裁切的问题。尺寸变化后补绘一次，静止后等待事件。Zig 0.17.1 的 13 项 Linux 测试及标准、实验、仅 KDE 协议、禁用 KWin 四种构建通过。
+
+QEMU/KVM 中三套 KWin Wayland 环境共 6 次 `--check` 及 5 组可见窗口最大化、还原和关闭检查通过。KWin 6.8.4 和 6.6.4 均通过两栏模糊开关、100%～200% 动态缩放和焦点切回后的配色检查。6.8.4 另验证了系统字号切换和空闲停绘。6.6.4 接收 Contrast v2 Frost 请求，单独切换 Frost 未测得像素差异。
+
+Tokamak KWin 6.8.80 上，实验版的 `focusveil` 窗口外衰减随焦点切换，最大化还原后恢复。标准版未绑定私有协议。WSLg 已覆盖 Wayland、XWayland 和 llvmpipe 回退。桌面合成检查使用虚拟输出，未覆盖完整 Plasma 登录会话或实体多屏热插拔。
+
+[操作和构建](docs/linux/root.md) · [验证范围及性能](docs/history/linux-tokamak.md)
+
+## Linux OpenGL 预览（2026-12-26）
+
+独立 Breeze 风格预览已在 WSLg 上完成验证。Wayland 和 XWayland 均通过四点像素回读，XWayland 可见窗口通过横竖缩放、窗口关闭和快速按下 Escape 退出测试。新增 `run-linux-gl` 从构建缓存直接运行，修复了同一批事件中按下和松开 Escape 时漏掉按键的问题。
+
+Zig 0.17.1 格式检查、Linux 两项单元测试、`debug` 和 `small` 预览构建均通过。本机使用临时运行库和 Linux 文件系统下的安装目录。预览独立于启动器页面。
+
+[构建与运行](docs/linux/root.md#构建和运行-opengl-预览) · [窗口、像素和内存实测](docs/history/linux-ui.md)
+
+## WSLg 窗口验证（2026-12-26）
+
+openSUSE Tumbleweed 下已通过 WSLg 显示 480 × 180 的 Ghostscript 测试窗口，回读确认了图形和文字，窗口正常关闭。Wayland 连接往返成功。启动器入口仍未接入 Linux 预览程序。
+
+[复现命令](docs/linux/root.md#在-wslg-上验证窗口) · [验证记录](docs/history/wslg.md)
+
 ## Java 版窗口与实例管理（2026-12-15）
 
 已接入外部实例、存档备份、模组启停、文件浏览、配置交换、窗口分辨率、日志转发、JVM 诊断、托盘和隐藏窗口。361 项测试通过。硬件版主页空闲私有工作集 34.65 MiB，切页返回 34.80 MiB。

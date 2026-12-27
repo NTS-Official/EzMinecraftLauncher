@@ -4,6 +4,28 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const linux_gl = b.option(bool, "linux-gl", "Build the standalone Linux OpenGL preview") orelse false;
+    if (target.result.os.tag == .linux) {
+        const linux_test_mod = b.createModule(.{
+            .root_source_file = b.path("src/platform/linux/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        const linux_test = b.addTest(.{
+            .root_module = linux_test_mod,
+        });
+        const tests = b.step("test", "Run Linux preview's dependency-free tests");
+        tests.dependOn(&b.addRunArtifact(linux_test).step);
+        const model = b.createModule(.{
+            .root_source_file = b.path("src/ui/plasma/model.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = model })).step);
+        if (linux_gl) buildLinuxPreview(b, target, optimize);
+        return;
+    }
+
     // The single Win32/DirectX translation unit. Zig 0.17 removed `@cImport`,
     // so the headers are translated ahead of time by the build system itself
     // and the result is exposed as the `win32_c` module. Every other module
@@ -94,9 +116,6 @@ pub fn build(b: *std.Build) void {
     const shader_step = b.step("shaders", "Compile Windows UI shaders");
     shader_step.dependOn(&shader_files.step);
 
-    // Linux platform (PLACEHOLDER)
-    const platform_linux_mod = b.createModule(.{ .root_source_file = b.path("src/platform/linux/root.zig"), .target = target, .optimize = optimize });
-
     // Reusable controls have no dependency on launcher pages, configuration or translations.
     const fluent = b.addModule("fluent", .{
         .root_source_file = b.path("src/ui/fluent/root.zig"),
@@ -139,15 +158,6 @@ pub fn build(b: *std.Build) void {
 
     linkWin32Ui(winui_mod);
 
-    // Gnome UI (PLACEHOLDER)
-    const gnome_ui_mod = b.createModule(.{
-        .root_source_file = b.path("src/ui/gnome/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    gnome_ui_mod.addImport("emcl", emcl_mod);
-    gnome_ui_mod.addImport("linux", platform_linux_mod);
-
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -155,7 +165,6 @@ pub fn build(b: *std.Build) void {
     });
     exe_mod.addImport("emcl", emcl_mod);
     exe_mod.addImport("winui", winui_mod);
-    exe_mod.addImport("gnome_ui", gnome_ui_mod);
     exe_mod.addImport("win32", platform_win32_mod);
 
     // Our own manifest, emitted as *numeric* RT_MANIFEST(24)/1, so the process
@@ -235,6 +244,108 @@ pub fn build(b: *std.Build) void {
     const ui_unit_tests = b.addTest(.{ .root_module = winui_mod });
     linkWin32Ui(ui_unit_tests.root_module);
     test_step.dependOn(&b.addRunArtifact(ui_unit_tests).step);
+}
+
+fn buildLinuxPreview(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
+    const gl = b.addTranslateC(.{
+        .root_source_file = b.path("src/platform/linux/opengl.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    gl.linkSystemLibrary("glfw3", .{ .use_pkg_config = .force });
+    gl.linkSystemLibrary("gl", .{ .use_pkg_config = .force });
+
+    inline for (.{ "fontconfig", "freetype2", "harfbuzz" }) |lib|
+        gl.linkSystemLibrary(lib, .{ .use_pkg_config = .force });
+
+    const linux_mod = b.createModule(.{
+        .root_source_file = b.path("src/platform/linux/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    linux_mod.addImport("gl", gl.createModule());
+
+    const kwin = b.option(bool, "kwin", "Enable KWin Wayland integration") orelse true;
+    const desktop = b.addOptions();
+    desktop.addOption(bool, "kwin", kwin);
+    linux_mod.addOptions("desktop", desktop);
+    if (kwin) {
+        const dir = b.option([]const u8, "kwin-protocols", "Absolute Plasma Wayland protocols directory") orelse "/usr/share/plasma-wayland-protocols";
+        linux_mod.linkSystemLibrary("wayland-client", .{ .use_pkg_config = .force });
+        inline for (.{ "blur", "contrast" }) |name| {
+            addWaylandProtocol(b, linux_mod, name, b.pathJoin(&.{ dir, name ++ ".xml" }));
+        }
+        // Keep builds with older wayland-protocols packages working.
+        const default_xml: []const u8 = "/usr/share/wayland-protocols/staging/ext-background-effect/ext-background-effect-v1.xml";
+        const background = b.option([]const u8, "background-protocol", "Absolute path to ext-background-effect-v1.xml") orelse
+            if (std.Io.Dir.accessAbsolute(b.graph.io, default_xml, .{})) |_| default_xml else |_| null;
+        if (background) |xml| {
+            addWaylandProtocol(b, linux_mod, "background", xml);
+            linux_mod.addCMacro("EMCL_BACKGROUND_EFFECT", "1");
+        }
+        // Only the experimental desktop integration build consumes this private XML.
+        const tokamak = b.option([]const u8, "tokamak-protocol", "Absolute path to Tokamak desktop surface effects v1 XML");
+        if (tokamak) |xml| addWaylandProtocol(b, linux_mod, "surface", xml);
+        linux_mod.addCSourceFile(.{
+            .file = b.path("src/platform/linux/kwin.c"),
+            .flags = if (tokamak != null) &.{"-DEMCL_TOKAMAK_DESKTOP"} else &.{},
+        });
+    }
+    const assets = b.addWriteFiles();
+    _ = assets.addCopyFile(b.path("resources/icon.svg"), "icon.svg");
+    _ = assets.addCopyFile(b.path("resources/i18n/zh_cn.json"), "zh.json");
+    _ = assets.addCopyFile(b.path("resources/i18n/en_us.json"), "en.json");
+    const data = assets.add("assets.zig",
+        \\pub const logo = @embedFile("icon.svg");
+        \\pub const zh = @embedFile("zh.json");
+        \\pub const en = @embedFile("en.json");
+    );
+    const resources = b.createModule(.{ .root_source_file = data, .target = target, .optimize = optimize });
+    linux_mod.addImport("assets", resources);
+    const plasma_ui_mod = b.createModule(.{
+        .root_source_file = b.path("src/ui/plasma/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    plasma_ui_mod.addImport("linux", linux_mod);
+    plasma_ui_mod.addImport("assets", resources);
+    const identity = b.addOptions();
+    identity.addOption([]const u8, "version", @import("build.zig.zon").version);
+    plasma_ui_mod.addOptions("identity", identity);
+
+    const preview_mod = b.createModule(.{
+        .root_source_file = b.path("src/ui/examples/plasma.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    preview_mod.link_libc = true;
+    preview_mod.addImport("plasma_ui", plasma_ui_mod);
+    const preview = b.addExecutable(.{
+        .name = "emcl-linux-gl",
+        .root_module = preview_mod,
+    });
+
+    const install = b.step("linux-gl", "Build the Linux OpenGL preview");
+    install.dependOn(&b.addInstallArtifact(preview, .{}).step);
+
+    const run = b.addRunArtifact(preview);
+    run.addPassthruArgs();
+    b.step("run-linux-gl", "Run the Linux OpenGL preview without installing it").dependOn(&run.step);
+
+    const check = b.addRunArtifact(preview);
+    check.addArg("--check");
+    check.has_side_effects = true;
+    b.step("check-linux-gl", "Render and verify the preview on a Linux display").dependOn(&check.step);
+}
+
+fn addWaylandProtocol(b: *std.Build, mod: *std.Build.Module, comptime name: []const u8, path: []const u8) void {
+    const xml: std.Build.LazyPath = .{ .cwd_relative = path };
+    const header = b.addSystemCommand(&.{ "wayland-scanner", "client-header" });
+    header.addFileArg(xml);
+    mod.addIncludePath(header.addOutputFileArg(name ++ ".h").dirname());
+    const code = b.addSystemCommand(&.{ "wayland-scanner", "private-code" });
+    code.addFileArg(xml);
+    mod.addCSourceFile(.{ .file = code.addOutputFileArg(name ++ ".c") });
 }
 
 /// System libraries used by the Windows UI and platform modules.

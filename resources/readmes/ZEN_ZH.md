@@ -14,7 +14,7 @@ Windows 版直接用 [Direct3D 11 和 DirectWrite](docs/win/renderer.md) 绘制�
 因此作者希望为不同平台深度定制其自己的界面体验：**
 
 - Windows: Fluent design / WinUI 3 （已实现）
-- Linux: GNOME / GTK （计划中）
+- Linux: [KDE Plasma / Breeze](../../docs/linux/root.md)（计划中）
 - Android: Material You 3 & Monet Palette （大饼）
 
 **最后，作者不追求在功能的花哨上能比得过其他启动器，但是在功能的深度调优上一定要做出一点行动。**

@@ -14,7 +14,7 @@ On Windows, the launcher uses [Direct3D 11 and DirectWrite](docs/win/renderer.md
 Therefore, the author hopes to deeply customize each platform's own interface experience:**
 
 - Windows: Fluent design / WinUI 3 (already implemented)
-- Linux: GNOME / GTK (planned)
+- Linux: [KDE Plasma / Breeze](../../docs/linux/root.md) (planned)
 - Android: Material You 3 & Monet Palette (pie in the sky)
 
 **Finally, the author does not seek to surpass other launchers in flashy features, but is determined to take some action in deep optimization of functionality.**

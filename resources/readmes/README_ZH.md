@@ -23,6 +23,10 @@ Windows x64 版可以安装和启动 Minecraft Java 原版 1.0～26.x 正式版�
 
 _想要赤石的可以来尝试。_
 
+## 贡献指南
+
+[详见此处](resources/contributings/CONTRIBUTING_ZH.md)
+
 ## 鸣谢
 
 本启动器的制作过程中，参考了如下优秀实践案例：

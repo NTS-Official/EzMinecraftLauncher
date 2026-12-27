@@ -12,6 +12,8 @@ Java 版支持离线账户、原版 1.0～26.x 正式版的安装与启动、实
 
 ## 构建与运行
 
+Linux 和 WSLg 可用 `zig build run-linux-gl -Dlinux-gl=true` 运行[独立的 OpenGL 界面预览](linux/root.md)。以下命令适用于 Windows 启动器。
+
 ```powershell
 zig build                 # 生成 zig-out\bin\EzMinecraftLauncher.exe
 zig build run             # 直接运行
@@ -92,7 +94,8 @@ src/
   ui/fluent/          Windows 控件库               → docs/ui/fluent.md
   ui/examples/        独立示例                     → docs/ui/fluent.md
   ui/winui3/          启动器页面与业务操作         → docs/ui/winui3.md
-  ui/gnome/、platform/linux/   非 Windows 占位       → docs/linux/root.md
+  ui/plasma/          Tokamak 七页交互预览       → docs/linux/root.md
+  platform/linux/     GLFW 窗口和 OpenGL 绘制       → docs/linux/root.md
 ```
 
 Windows 界面依赖方向：`app → winui → fluent → win32`。`winui` 另行导入 `core`，控件库不依赖启动器业务。
@@ -113,7 +116,7 @@ Windows 界面依赖方向：`app → winui → fluent → win32`。`winui` 另�
 | [ui/fluent](ui/fluent.md) | 可复用导航、页面边界、控件、动效与输入 |
 | [ui/winui3](ui/winui3.md) | 启动器页面、布局与语言 |
 | [win/platform](win/platform.md) | 平台层总览（win32/host/dcomp/renderer/system/mft 分文档） |
-| [linux/root](linux/root.md) | 非 Windows 占位后端 |
+| [linux/root](linux/root.md) | Tokamak 七页预览、OpenGL 样例和 WSLg 窗口验证 |
 
 ## 页面
 
