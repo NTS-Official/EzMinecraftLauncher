@@ -21,13 +21,35 @@ zig build test            # 核心、UI、DirectWrite 和 WARP 离屏绘制测�
 zig build test-vanilla    # 联网校验 Mojang 正式版清单、启动计划、资源索引和 Java 组件，不运行游戏
 zig build test-ui         # 单独测试 fluent 和双页示例
 zig build shaders         # 只编译 HLSL
-zig build -Doptimize=ReleaseSmall
-zig build -Doptimize=ReleaseSmall -Dd3d11-driver=warp --prefix zig-out/warp
+zig build -Doptimize=small -Dcpu=baseline
+zig build -Doptimize=small -Dd3d11-driver=warp --prefix zig-out/warp
 ```
 
 要求 **Zig 0.17.1**、Windows 10 1809+ / Windows 11。包依赖为 `jsonz`、`toml`
 （`build.zig.zon` 声明，构建时自动拉取）；Win32 头文件由构建系统自带的 `addTranslateC`
 在构建期翻译（`src/platform/win/win32.h` → `win32_c` 模块）。
+
+### GitHub Actions 构建与发布
+
+分支推送和拉取请求按改动路径运行 [Windows](../.github/workflows/windows.yml) 和 [Linux](../.github/workflows/linux.yml) 工作流。只改某个平台的界面、平台层或对应的工作流时，仅运行该平台。修改构建文件、共享语言资源或发布工作流时，两端都运行。仅修改 `docs/` 或根目录的 Markdown 文件时跳过构建。
+
+在 GitHub 的 **Actions** 中选择平台和 **Run workflow** 可以单独验证一个分支。运行成功后，从该次运行的 **Artifacts** 下载对应产物。手动验证不会创建 Release。
+
+| 产物 | 校验内容 | 解压后的入口 |
+| --- | --- | --- |
+| `windows-x86_64` | 核心、启动器、Fluent、DirectWrite 和 WARP 测试 | 解开 ZIP，保留同级的 `resources` 目录，运行 `EzMinecraftLauncher.exe`。 |
+| `linux-x86_64` | 预览逻辑测试，解包后用 Xvfb 和 Mesa 运行 `--check` | 解开 tar.gz，在 X11 或 XWayland 下运行 `./emcl-linux-gl`。这是使用模拟数据的[界面预览](linux/root.md)。 |
+
+发布时，先提交 `build.zig.zon` 中的 `.version`，再给该提交打上 `v<版本号>` 标签并推送。例如版本为 `0.5.0-alpha.1` 时，在目标提交执行以下命令。
+
+```sh
+git tag -a v0.5.0-alpha.1 -m "EzMinecraftLauncher v0.5.0-alpha.1"
+git push origin refs/tags/v0.5.0-alpha.1
+```
+
+[Release](../.github/workflows/release.yml) 核对标签和版本后并行构建两个平台。两端都通过且包内文件齐全时，自动生成发布说明，上传带标签名的 ZIP、tar.gz 和 `SHA256SUMS`。含 `-alpha.1`、`-rc.1` 等预发布标识的版本会标记为 **Pre-release**。仓库需允许发布作业使用 `GITHUB_TOKEN` 写入 Releases。
+
+从同一条 Release 下载两个压缩包和 `SHA256SUMS`，在下载目录运行 `sha256sum --check SHA256SUMS`。在 Windows 上可用 `Get-FileHash .\EzMinecraftLauncher-*-windows-x86_64.zip -Algorithm SHA256` 对照清单中的 ZIP 摘要。
 
 ### 编辑器（Zed）
 

@@ -1,0 +1,54 @@
+name: Windows
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore: &ignored-paths
+      - 'src/platform/linux/**'
+      - 'src/ui/plasma/**'
+      - 'src/ui/examples/plasma.zig'
+      - 'resources/install.sh'
+      - 'docs/**'
+      - '*.md'
+      - '.github/workflows/linux.yml'
+  pull_request:
+    paths-ignore: *ignored-paths
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2, reads build.zig.zon
+
+      - name: Test launcher, core and Windows UI
+        run: zig build test --summary all
+
+      - name: Build launcher
+        run: zig build -Doptimize=small -Dcpu=baseline --summary all
+
+      - name: Package Windows launcher
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path package/resources/i18n -Force
+          Copy-Item zig-out/bin/EzMinecraftLauncher.exe, LICENSE -Destination package
+          Copy-Item resources/eula -Destination package/resources -Recurse
+          Copy-Item zig-out/resources/i18n/en_us.json, zig-out/resources/i18n/zh_cn.json -Destination package/resources/i18n
+          Compress-Archive -Path package/* -DestinationPath EzMinecraftLauncher-windows-x86_64.zip
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-x86_64
+          path: EzMinecraftLauncher-windows-x86_64.zip
+          if-no-files-found: error
+          compression-level: 0

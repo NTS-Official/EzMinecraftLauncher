@@ -1,0 +1,70 @@
+name: Linux
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore: &ignored-paths
+      - 'src/platform/win/**'
+      - 'src/ui/fluent/**'
+      - 'src/ui/winui3/**'
+      - 'src/ui/examples/fluent.zig'
+      - 'src/main.zig'
+      - 'src/vanilla_test.zig'
+      - 'resources/examples/**'
+      - 'docs/**'
+      - '*.md'
+      - '.github/workflows/windows.yml'
+  pull_request:
+    paths-ignore: *ignored-paths
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2, reads build.zig.zon
+
+      - name: Test preview logic
+        run: zig build test --summary all
+
+      - name: Install OpenGL, Wayland and headless test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libglfw3-dev libgl-dev libfontconfig-dev libfreetype-dev libharfbuzz-dev \
+            libwayland-dev libwayland-bin wayland-protocols plasma-wayland-protocols \
+            libgl1-mesa-dri libglx-mesa0 fonts-noto-cjk xvfb xauth
+
+      - name: Build Linux preview
+        run: zig build linux-gl -Dlinux-gl=true -Doptimize=small -Dcpu=baseline --summary all
+
+      - name: Package Linux preview
+        run: tar -czf EzMinecraftLauncher-linux-x86_64.tar.gz LICENSE resources/eula -C zig-out/bin emcl-linux-gl
+
+      - name: Check the packaged executable with Mesa and Xvfb
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          XDG_SESSION_TYPE: x11
+        shell: bash
+        run: |
+          package=$(mktemp -d)
+          tar -xzf EzMinecraftLauncher-linux-x86_64.tar.gz -C "$package"
+          cd "$package"
+          xvfb-run -a -s "-screen 0 1920x1080x24" ./emcl-linux-gl --check
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-x86_64
+          path: EzMinecraftLauncher-linux-x86_64.tar.gz
+          if-no-files-found: error
+          compression-level: 0

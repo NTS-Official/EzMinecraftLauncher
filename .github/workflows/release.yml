@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  version:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: /build.zig.zon
+          sparse-checkout-cone-mode: false
+
+      - name: Match tag to the embedded application version
+        shell: bash
+        run: |
+          version=$(awk -F '"' '/^[[:space:]]*\.version[[:space:]]*=/ {print $2}' build.zig.zon)
+          if [[ -z "$version" || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected the tag v$version from build.zig.zon"
+            exit 1
+          fi
+
+  windows:
+    needs: version
+    uses: ./.github/workflows/windows.yml
+
+  linux:
+    needs: version
+    uses: ./.github/workflows/linux.yml
+
+  publish:
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: '*-x86_64'
+          path: dist
+
+      - name: Publish both packages and SHA-256 checksums
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          windows="EzMinecraftLauncher-$tag-windows-x86_64.zip"
+          linux="EzMinecraftLauncher-$tag-linux-x86_64.tar.gz"
+          mv windows-x86_64/EzMinecraftLauncher-windows-x86_64.zip "$windows"
+          mv linux-x86_64/EzMinecraftLauncher-linux-x86_64.tar.gz "$linux"
+          common=(LICENSE resources/eula/EULA.md resources/eula/EULA_ZH.md)
+          unzip -tq "$windows" EzMinecraftLauncher.exe resources/i18n/{en_us,zh_cn}.json "${common[@]}"
+          tar -tzf "$linux" emcl-linux-gl "${common[@]}" > /dev/null
+          sha256sum "$windows" "$linux" > SHA256SUMS
+          flags=()
+          if [[ ${tag%%+*} == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "EzMinecraftLauncher $tag" --generate-notes "${flags[@]}" \
+            --notes "Windows x86_64 includes the launcher. Linux x86_64 is an OpenGL UI preview with simulated data." \
+            "$windows" "$linux" SHA256SUMS

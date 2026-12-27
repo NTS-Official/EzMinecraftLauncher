@@ -1,5 +1,13 @@
 # PROCESS
 
+## GitHub Actions 分平台构建与自动发版（2026-12-26）
+
+Windows 和 Linux 独立测试、构建并上传 x86_64 压缩包。推送与 `build.zig.zon` 版本一致的 `v*` 标签后，Release 并行调用两端工作流，检查包内文件并发布压缩包和 `SHA256SUMS`。预发布版本自动标记为 Pre-release。
+
+三份工作流通过 actionlint。Linux 13 项测试和解包后的 Xvfb 图形检查通过。PowerShell 已用现有 Windows 程序验证打包。正式版、预发布和失败分支已在本地模拟。Windows 原生构建、托管运行器和真实发布尚未实测。
+
+[构建、下载与发版](docs/overview.md#github-actions-构建与发布) · [验证记录](docs/history/github-actions.md)
+
 ## Linux Tokamak 七页交互预览（2026-12-26）
 
 已接入七页导航、响应式实例列表和详情、账户编辑、模拟下载和启动、调试、主题及键盘操作。默认打开交互预览，`--demo` 保留三层样例。示例数据只存在内存中。
